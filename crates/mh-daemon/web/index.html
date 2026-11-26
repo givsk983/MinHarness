@@ -1,0 +1,664 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>MinHarness · Android Root AI GUI Harness</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #121826;
+    --panel-2: #182135;
+    --border: #25304a;
+    --text: #e6edf7;
+    --muted: #8a9bb8;
+    --accent: #4f8cff;
+    --accent-2: #22c55e;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    line-height: 1.5;
+  }
+  header {
+    position: sticky; top: 0; z-index: 10;
+    background: rgba(11, 15, 23, 0.92);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 16px;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .brand { font-weight: 700; font-size: 17px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pill {
+    font-size: 12px; padding: 3px 9px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--muted);
+  }
+  .pill.ok { color: #86efac; border-color: rgba(34,197,94,0.4); }
+  .pill.warn { color: #fde68a; border-color: rgba(245,158,11,0.4); }
+  .pill.err { color: #fca5a5; border-color: rgba(239,68,68,0.4); }
+
+  main { max-width: 1160px; margin: 0 auto; padding: 16px; display: grid; grid-template-columns: 1fr 320px; gap: 16px; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px;
+    margin-bottom: 14px;
+  }
+  .card h3 { margin: 0 0 10px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; display: flex; justify-content: space-between; align-items: center; }
+
+  textarea, input, select {
+    width: 100%; background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px; font-size: 14px;
+  }
+  textarea { resize: vertical; min-height: 76px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+  .row > select { flex: 1; min-width: 130px; }
+
+  button {
+    border: none; border-radius: 8px; padding: 8px 13px; font-weight: 600; font-size: 13px;
+    cursor: pointer; background: var(--accent); color: #fff;
+  }
+  button.secondary { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
+  button.danger { background: var(--danger); }
+  button.success { background: var(--accent-2); color: #052e16; }
+  button.sm { padding: 4px 8px; font-size: 11px; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+  #approval-box {
+    display: none; border: 1px solid var(--warn); background: rgba(245,158,11,0.1);
+    border-radius: 12px; padding: 14px; margin-bottom: 14px;
+  }
+  #approval-box.visible { display: block; }
+
+  #stream-box {
+    display: none; border: 1px solid rgba(79,140,255,0.4); background: rgba(79,140,255,0.06);
+    border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; font-size: 12px;
+  }
+  #stream-box.visible { display: block; }
+
+  .event {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
+    padding: 11px 13px; margin-bottom: 10px; font-size: 13px;
+  }
+  .event-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .badge { font-family: var(--mono); font-size: 11px; padding: 2px 7px; border-radius: 6px; background: #263554; color: #93c5fd; }
+  .badge.ok { background: rgba(34,197,94,0.18); color: #86efac; }
+  .badge.fail { background: rgba(239,68,68,0.18); color: #fca5a5; }
+  .badge.warn { background: rgba(245,158,11,0.18); color: #fde68a; }
+  pre {
+    margin: 6px 0 0; padding: 9px; border-radius: 8px; background: #0a0e16;
+    font-family: var(--mono); font-size: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-word;
+    max-height: 280px; overflow-y: auto;
+  }
+  details summary { cursor: pointer; color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .thumb { max-width: 180px; border-radius: 8px; border: 1px solid var(--border); margin-top: 8px; display: block; }
+
+  .session-item {
+    padding: 9px; border-radius: 8px; border: 1px solid var(--border); margin-bottom: 8px;
+    cursor: pointer; background: var(--panel-2); font-size: 12px;
+    display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;
+  }
+  .session-item:hover { border-color: var(--accent); }
+  .session-item.active { border-color: var(--accent-2); }
+  .muted { color: var(--muted); font-size: 12px; }
+  .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 10px; }
+  .stat { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px; text-align: center; }
+  .stat b { display: block; font-size: 15px; font-family: var(--mono); }
+
+  .modal-backdrop {
+    display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.68); z-index: 40;
+    align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    width: 100%; max-width: 480px; max-height: 88vh; overflow-y: auto; padding: 18px;
+  }
+  .field { margin-bottom: 10px; }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .chk { display: flex; align-items: center; gap: 8px; font-size: 13px; margin: 6px 0; }
+  .chk input { width: auto; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>⚡ MinHarness</span>
+    <span class="pill" id="device-pill">探测设备中...</span>
+    <span class="pill" id="ws-pill">WS 连接中</span>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    <span class="pill" id="run-pill">空闲</span>
+    <button class="secondary" onclick="observeNow()">👁️ 观察屏幕</button>
+    <button class="secondary" onclick="openSettings()">⚙️ 配置</button>
+  </div>
+</header>
+
+<main>
+  <section>
+    <div id="approval-box">
+      <h3 style="color:var(--warn);margin-top:0;">⚠️ 需要人工确认 / 接管 (HITL)</h3>
+      <div id="approval-reason" style="margin-bottom:8px;"></div>
+      <pre id="approval-action"></pre>
+      <div class="row">
+        <input id="approval-note" placeholder="可选：给 AI 的补充说明（例如：已完成登录，请继续）" />
+      </div>
+      <div class="row">
+        <button class="success" onclick="sendApproval(true)">✅ 批准 / 继续</button>
+        <button class="danger" onclick="sendApproval(false)">🛑 拒绝 / 取消</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span>下发手机自动化任务</span>
+        <span id="continue-badge" class="pill ok" style="display:none;">
+          多轮续聊中 <a href="#" onclick="clearContinue();return false;" style="color:#fca5a5;margin-left:6px;text-decoration:none;">× 新会话</a>
+        </span>
+      </h3>
+      <textarea id="task-input" placeholder="例如：打开系统设置，查一下当前安卓版本和电池电量，然后告诉我结果"></textarea>
+      <div class="row">
+        <select id="mode-select">
+          <option value="safe_gui">安全模式 (Safe GUI)</option>
+          <option value="observe_only">只读模式 (Observe Only)</option>
+          <option value="full_auto">全自动模式 (Full Auto)</option>
+        </select>
+        <input id="model-input" list="model-presets" style="flex:1;min-width:150px;" value="deepseek-flash" placeholder="模型名称" />
+        <datalist id="model-presets">
+          <option value="deepseek-flash">DeepSeek V4 Flash</option>
+          <option value="deepseek-v4-pro">DeepSeek V4 Pro</option>
+        </datalist>
+        <select id="effort-select" style="max-width:160px;">
+          <option value="off">思考：关闭</option>
+          <option value="low">思考：浅度 (low)</option>
+          <option value="high" selected>思考：深度 (high)</option>
+          <option value="max">思考：极限 (max)</option>
+        </select>
+        <button id="btn-start" onclick="startTask()">▶ 启动任务</button>
+        <button id="btn-stop" class="danger" onclick="stopTask()" disabled>⏹ 急停</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span id="timeline-title">实时轨迹流 (Trajectory)</span>
+        <button id="btn-live-view" class="secondary sm" style="display:none;" onclick="switchToLiveView()">返回实时流</button>
+      </h3>
+      <div class="stats-grid">
+        <div class="stat"><span class="muted">步数</span><b id="st-steps">0</b></div>
+        <div class="stat"><span class="muted">Prompt / 缓存命中</span><b id="st-cache">0 / 0%</b></div>
+        <div class="stat"><span class="muted">Completion</span><b id="st-comp">0</b></div>
+      </div>
+      <div id="stream-box">
+        <span class="badge">LIVE THINKING</span>
+        <pre id="stream-text" style="max-height:140px;"></pre>
+      </div>
+      <div id="timeline"><div class="muted">暂无事件。输入任务启动，或点击右上角「观察屏幕」测试设备连接。</div></div>
+    </div>
+  </section>
+
+  <aside>
+    <div class="card">
+      <h3>
+        <span>历史轨迹回放</span>
+        <button class="secondary sm" onclick="pruneSessions()">清理旧记录</button>
+      </h3>
+      <div id="sessions-list" class="muted">加载中...</div>
+    </div>
+    <div class="card">
+      <h3>安全提示</h3>
+      <div class="muted">
+        • 已启用本地 Bearer Token 鉴权与防跨站 Origin 校验。<br/>
+        • 破坏性 Shell 绕过变形与危险 KSU 脚本将被静态拦截。<br/>
+        • 手机本地运行时，<b>1.5秒内连按3次音量下键</b>触发物理急停。
+      </div>
+    </div>
+    <div class="card">
+      <h3>关于 MinHarness</h3>
+      <div class="muted" id="about-device">
+        MinHarness v0.1.0 · Rust Android Root AI GUI Harness
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <a href="https://github.com/givsk983/MinHarness" target="_blank" rel="noopener" style="color:var(--accent);font-size:12px;text-decoration:none;">GitHub 仓库 (MinHarness.git) ↗</a>
+        <a href="https://t.me/mbazhuan" target="_blank" rel="noopener" style="color:var(--accent-2);font-size:12px;text-decoration:none;">Telegram 频道 (@mbazhuan) ↗</a>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<!-- Settings Modal -->
+<div class="modal-backdrop" id="settings-modal">
+  <div class="modal">
+    <h3 style="margin-top:0;">⚙️ MinHarness 配置</h3>
+    <div class="field"><label>API Key（留空保持不变）</label><input id="cfg-key" type="password" placeholder="sk-..." /></div>
+    <div class="field"><label>API Base URL</label><input id="cfg-url" /></div>
+    <div class="field"><label>模型 ID</label><input id="cfg-model" /></div>
+    <div class="field">
+      <label>协议方言 (Provider Dialect)</label>
+      <select id="cfg-dialect">
+        <option value="auto">自动识别 (auto)</option>
+        <option value="deepseek">DeepSeek (thinking + reasoning_effort)</option>
+        <option value="openai">OpenAI / o-series / Gemini 兼容</option>
+        <option value="generic">通用 OpenAI 兼容 (generic)</option>
+      </select>
+    </div>
+    <div class="field"><label>GitHub 下载镜像前缀（可选，如 https://gh-proxy.com）</label><input id="cfg-gh-proxy" placeholder="留空直连 GitHub" /></div>
+    <div class="field"><label>单次任务最大步数</label><input id="cfg-steps" type="number" min="1" max="100" /></div>
+    <label class="chk"><input type="checkbox" id="cfg-shell" /> 启用 Root / KernelSU 极客工具链</label>
+    <label class="chk"><input type="checkbox" id="cfg-vision" /> 启用按需多模态视觉兜底（需多模态模型）</label>
+    <label class="chk"><input type="checkbox" id="cfg-ss" /> 保留每步屏幕截图</label>
+    <label class="chk"><input type="checkbox" id="cfg-ks" /> 启用音量下键 3 连按物理急停</label>
+    <div class="row" style="justify-content:flex-end;margin-top:14px;">
+      <button class="secondary" onclick="closeSettings()">取消</button>
+      <button onclick="saveSettings()">保存配置</button>
+    </div>
+  </div>
+</div>
+
+<script>
+let authToken = initAuthToken();
+let currentApprovalId = null;
+let viewingReplayId = null;
+let continueSessionId = null;
+let promptSum = 0, cacheSum = 0, compSum = 0;
+
+function initAuthToken() {
+  const params = new URLSearchParams(location.search);
+  const urlTok = params.get('token');
+  if (urlTok) {
+    sessionStorage.setItem('mh_token', urlTok);
+    params.delete('token');
+    const cleanUrl = location.pathname + (params.toString() ? '?' + params.toString() : '');
+    history.replaceState({}, '', cleanUrl);
+    return urlTok;
+  }
+  let saved = sessionStorage.getItem('mh_token') || '';
+  if (!saved) {
+    saved = window.prompt('请输入 MinHarness 启动日志中的 Auth Token：') || '';
+    if (saved) sessionStorage.setItem('mh_token', saved.trim());
+  }
+  return saved.trim();
+}
+
+function apiFetch(url, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (authToken) headers['Authorization'] = 'Bearer ' + authToken;
+  return fetch(url, Object.assign({}, opts, { headers }));
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function setContinueSession(sid) {
+  continueSessionId = sid;
+  const badge = document.getElementById('continue-badge');
+  badge.style.display = sid ? 'inline-block' : 'none';
+}
+function clearContinue() { setContinueSession(null); }
+
+function switchToLiveView() {
+  viewingReplayId = null;
+  document.getElementById('timeline-title').textContent = '实时轨迹流 (Trajectory)';
+  document.getElementById('btn-live-view').style.display = 'none';
+  document.getElementById('timeline').innerHTML = '';
+}
+
+async function fetchDevice() {
+  const pill = document.getElementById('device-pill');
+  try {
+    const r = await apiFetch('/api/device').then(x => x.json());
+    if (r.ok && r.device) {
+      const d = r.device;
+      const bridgeTag = d.dex_bridge_active ? ' · Bridge' : '';
+      pill.textContent = `${d.model} · Android ${d.android_version} · ${d.is_root_available ? 'ROOT' : 'Shell'}${bridgeTag} (${d.transport})`;
+      pill.className = 'pill ok';
+      const aboutEl = document.getElementById('about-device');
+      if (aboutEl) {
+        const scr = d.screen ? `${d.screen.width}×${d.screen.height}` : '';
+        aboutEl.innerHTML = `MinHarness v0.1.0 · Rust Root AI Harness<br/>本机：${esc(d.model)} · Android ${esc(d.android_version)} (SDK ${d.sdk_int}) · ${esc(d.abi)} ${esc(scr)}<br/>状态：${d.is_root_available ? 'Root 已就绪' : 'Shell 模式'} · ${d.dex_bridge_active ? 'DEX 桥接已连接' : '按需桥接'}`;
+      }
+    } else {
+      pill.textContent = '设备未连接: ' + (r.error || 'unknown');
+      pill.className = 'pill err';
+    }
+  } catch (e) {
+    pill.textContent = '设备查询失败';
+    pill.className = 'pill err';
+  }
+}
+
+async function fetchStatus() {
+  try {
+    const s = await apiFetch('/api/status').then(x => x.json());
+    if (s.model) document.getElementById('model-input').value = s.model;
+    if (s.reasoning_effort) document.getElementById('effort-select').value = s.reasoning_effort;
+    if (s.mode) document.getElementById('mode-select').value = s.mode;
+    setRunning(s.running);
+    if (s.pending_approvals && s.pending_approvals.length > 0) {
+      showApproval(s.pending_approvals[0]);
+    }
+  } catch {}
+}
+
+function setRunning(running) {
+  document.getElementById('btn-start').disabled = running;
+  document.getElementById('btn-stop').disabled = !running;
+  const rp = document.getElementById('run-pill');
+  rp.textContent = running ? '运行中' : '空闲';
+  rp.className = running ? 'pill warn' : 'pill';
+  if (!running) hideStreamBox();
+}
+
+function showStreamDelta(ev) {
+  const box = document.getElementById('stream-box');
+  const pre = document.getElementById('stream-text');
+  box.classList.add('visible');
+  if (ev.reasoning_delta) pre.textContent += ev.reasoning_delta;
+  if (ev.content_delta) pre.textContent += ev.content_delta;
+  pre.scrollTop = pre.scrollHeight;
+}
+function hideStreamBox() {
+  document.getElementById('stream-box').classList.remove('visible');
+  document.getElementById('stream-text').textContent = '';
+}
+
+async function startTask() {
+  const task = document.getElementById('task-input').value.trim();
+  if (!task) return alert('请先输入任务描述');
+  viewingReplayId = null;
+  document.getElementById('timeline-title').textContent = '实时轨迹流 (Trajectory)';
+  document.getElementById('btn-live-view').style.display = 'none';
+  if (!continueSessionId) {
+    promptSum = 0; cacheSum = 0; compSum = 0;
+    updateStats(0);
+    document.getElementById('timeline').innerHTML = '';
+  }
+  const payload = {
+    task,
+    mode: document.getElementById('mode-select').value,
+    model: document.getElementById('model-input').value.trim(),
+    reasoning_effort: document.getElementById('effort-select').value
+  };
+  if (continueSessionId) payload.session_id = continueSessionId;
+  const r = await apiFetch('/api/tasks', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  }).then(x => x.json());
+  if (!r.ok) { alert('启动失败: ' + r.error); return; }
+  document.getElementById('task-input').value = '';
+  setRunning(true);
+}
+
+async function stopTask() {
+  await apiFetch('/api/tasks/stop', { method: 'POST' });
+}
+
+async function observeNow() {
+  viewingReplayId = null;
+  const tl = document.getElementById('timeline');
+  tl.innerHTML = '<div class="muted">正在抓取手机界面...</div>';
+  const r = await apiFetch('/api/observe').then(x => x.json());
+  if (!r.ok) {
+    tl.innerHTML = `<div class="event"><span class="badge fail">ERROR</span><pre>${esc(r.error)}</pre></div>`;
+    return;
+  }
+  const mime = r.screenshot_mime || 'image/png';
+  const imgHtml = r.screenshot_b64 ? `<img class="thumb" src="data:${esc(mime)};base64,${r.screenshot_b64}" />` : '';
+  tl.innerHTML = `
+    <div class="event">
+      <div class="event-head">
+        <span class="badge ok">LIVE OBSERVE · ${r.capture_ms}ms</span>
+        <span class="muted">${esc(r.foreground_package)} (${r.node_count} nodes)</span>
+      </div>
+      ${imgHtml}
+      <pre>${esc(r.ui_text)}</pre>
+    </div>`;
+}
+
+function showApproval(req) {
+  currentApprovalId = req.request_id;
+  const riskTag = req.risk ? ` [${req.risk.toUpperCase()}]` : '';
+  document.getElementById('approval-reason').textContent = `[Step ${req.step}] (${req.kind})${riskTag} ${req.reason}`;
+  document.getElementById('approval-action').textContent = JSON.stringify(req.action, null, 2);
+  document.getElementById('approval-note').value = '';
+  document.getElementById('approval-box').classList.add('visible');
+}
+
+async function sendApproval(approved) {
+  if (!currentApprovalId) return;
+  const note = document.getElementById('approval-note').value.trim() || null;
+  await apiFetch('/api/approvals/' + encodeURIComponent(currentApprovalId), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ approved, note })
+  });
+  currentApprovalId = null;
+  document.getElementById('approval-box').classList.remove('visible');
+}
+
+function updateStats(step) {
+  if (step !== undefined) document.getElementById('st-steps').textContent = step;
+  const pct = promptSum > 0 ? Math.round((cacheSum / promptSum) * 100) : 0;
+  document.getElementById('st-cache').textContent = `${promptSum} / ${pct}%`;
+  document.getElementById('st-comp').textContent = compSum;
+}
+
+function renderEvent(ev, sessionId, isReplay) {
+  const tl = document.getElementById('timeline');
+  const t = ev.type;
+  if (t === 'action_starting') return;
+  if (t === 'model_delta') {
+    if (!isReplay) showStreamDelta(ev);
+    return;
+  }
+
+  const div = document.createElement('div');
+  div.className = 'event';
+
+  if (t === 'session_started') {
+    if (!isReplay) setContinueSession(sessionId);
+    div.innerHTML = `<div class="event-head"><span class="badge ok">START</span><span class="muted">${esc(ev.model)} · ${esc(ev.mode)}</span></div><div><b>${esc(ev.task)}</b></div>`;
+  } else if (t === 'turn_started') {
+    div.innerHTML = `<div class="event-head"><span class="badge ok">TURN #${ev.turn_index}</span></div><div><b>${esc(ev.task)}</b></div>`;
+  } else if (t === 'step_observed') {
+    const tokQ = authToken ? `?token=${encodeURIComponent(authToken)}` : '';
+    const img = ev.screenshot_file
+      ? `<img class="thumb" src="/api/sessions/${encodeURIComponent(sessionId)}/screenshots/${encodeURIComponent(ev.screenshot_file)}${tokQ}" loading="lazy" />`
+      : '';
+    div.innerHTML = `
+      <div class="event-head">
+        <span class="badge">OBSERVE #${ev.step}</span>
+        <span class="muted">${esc(ev.foreground_package)} · ${ev.node_count} nodes · ${ev.capture_ms}ms</span>
+      </div>
+      ${img}
+      <details><summary>展开精简 UI 树 (${ev.node_count} 节点)</summary><pre>${esc(ev.ui_text)}</pre></details>`;
+  } else if (t === 'model_responded') {
+    if (!isReplay) hideStreamBox();
+    if (ev.usage) {
+      promptSum += ev.usage.prompt_tokens || 0;
+      cacheSum += ev.usage.prompt_cache_hit_tokens || 0;
+      compSum += ev.usage.completion_tokens || 0;
+      updateStats(ev.step);
+    }
+    const calls = (ev.tool_calls || []).map(c => `${c.function.name}(${c.function.arguments})`).join('\n');
+    const reasonHtml = ev.reasoning ? `<details><summary>思考过程</summary><pre>${esc(ev.reasoning)}</pre></details>` : '';
+    const contentHtml = ev.content ? `<div style="margin-top:4px;">${esc(ev.content)}</div>` : '';
+    div.innerHTML = `
+      <div class="event-head">
+        <span class="badge">MODEL #${ev.step}</span>
+        <span class="muted">${ev.latency_ms}ms · cache_hit=${ev.usage?.prompt_cache_hit_tokens ?? 0}</span>
+      </div>
+      ${reasonHtml}${contentHtml}
+      ${calls ? `<pre>${esc(calls)}</pre>` : ''}`;
+  } else if (t === 'action_executed') {
+    div.innerHTML = `
+      <div class="event-head">
+        <span class="badge ${ev.ok ? 'ok' : 'fail'}">ACTION #${ev.step} · ${ev.ok ? 'OK' : 'ERR'}</span>
+        <span class="muted">${ev.duration_ms}ms</span>
+      </div>
+      <div style="white-space:pre-wrap;">${esc(ev.output)}</div>`;
+  } else if (t === 'approval_requested') {
+    if (!isReplay) showApproval({ ...ev, session_id: sessionId });
+    div.innerHTML = `<div class="event-head"><span class="badge warn">APPROVAL #${ev.step}</span></div><div>${esc(ev.reason)}</div>`;
+  } else if (t === 'retry_notice') {
+    div.innerHTML = `<div class="event-head"><span class="badge warn">RETRY #${ev.attempt}</span></div><div>${esc(ev.reason)}（${ev.wait_ms}ms 后重试）</div>`;
+  } else if (t === 'context_compacted') {
+    div.innerHTML = `<div class="event-head"><span class="badge">COMPACT #${ev.step}</span></div><div>已压缩 ${ev.compacted_messages} 条历史屏幕树，释放 ${ev.saved_chars} 字符</div>`;
+  } else if (t === 'stuck_warning') {
+    div.innerHTML = `<div class="event-head"><span class="badge warn">STUCK #${ev.step}</span></div><div>检测到界面停滞/循环（count=${ev.identical_count}），已自动注入策略切换提示</div>`;
+  } else if (t === 'session_finished') {
+    if (!isReplay) { setRunning(false); loadSessions(); }
+    div.innerHTML = `
+      <div class="event-head">
+        <span class="badge ${ev.status === 'completed' ? 'ok' : 'warn'}">FINISHED · ${esc(ev.status)}</span>
+        <span class="muted">steps=${ev.total_steps}</span>
+      </div>
+      <div style="white-space:pre-wrap;"><b>${esc(ev.summary)}</b></div>`;
+  } else {
+    div.innerHTML = `<pre>${esc(JSON.stringify(ev, null, 2))}</pre>`;
+  }
+
+  tl.appendChild(div);
+  if (!isReplay) div.scrollIntoView({ behavior: 'smooth', block: 'end' });
+}
+
+async function loadSessions() {
+  const box = document.getElementById('sessions-list');
+  try {
+    const r = await apiFetch('/api/sessions').then(x => x.json());
+    if (!r.ok || !r.sessions.length) { box.textContent = '暂无历史记录'; return; }
+    box.innerHTML = '';
+    for (const s of r.sessions.slice(0, 25)) {
+      const el = document.createElement('div');
+      el.className = 'session-item' + (viewingReplayId === s.session_id ? ' active' : '');
+      const info = document.createElement('div');
+      info.style.flex = '1';
+      info.innerHTML = `<div><b>${esc(s.task)}</b></div><div class="muted">${esc(s.status)} · ${s.turns || 1}轮 ${s.total_steps}步 · ${esc(s.model)}</div>`;
+      info.onclick = () => replaySession(s.session_id);
+      const delBtn = document.createElement('button');
+      delBtn.className = 'secondary sm';
+      delBtn.textContent = '删';
+      delBtn.onclick = async (e) => {
+        e.stopPropagation();
+        if (!confirm('确认删除该轨迹记录？')) return;
+        await apiFetch('/api/sessions/' + encodeURIComponent(s.session_id), { method: 'DELETE' });
+        if (continueSessionId === s.session_id) clearContinue();
+        loadSessions();
+      };
+      el.appendChild(info);
+      el.appendChild(delBtn);
+      box.appendChild(el);
+    }
+  } catch { box.textContent = '加载失败'; }
+}
+
+async function pruneSessions() {
+  const r = await apiFetch('/api/sessions/prune', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ max_sessions: 30, max_total_mb: 300 })
+  }).then(x => x.json());
+  if (r.ok) {
+    alert(`已清理 ${r.deleted} 条旧记录，释放 ${(r.freed_bytes / 1048576).toFixed(1)} MB`);
+    loadSessions();
+  }
+}
+
+async function replaySession(id) {
+  viewingReplayId = id;
+  setContinueSession(id);
+  document.getElementById('timeline-title').textContent = `历史回放 · ${id}（可直接在上方继续追问）`;
+  document.getElementById('btn-live-view').style.display = 'inline-block';
+  const tl = document.getElementById('timeline');
+  tl.innerHTML = '';
+  promptSum = 0; cacheSum = 0; compSum = 0;
+  const r = await apiFetch('/api/sessions/' + encodeURIComponent(id)).then(x => x.json());
+  if (r.ok && r.events) {
+    for (const ev of r.events) renderEvent(ev, id, true);
+  }
+  loadSessions();
+}
+
+async function openSettings() {
+  const r = await apiFetch('/api/config').then(x => x.json());
+  if (r.ok && r.config) {
+    const c = r.config;
+    document.getElementById('cfg-key').value = '';
+    document.getElementById('cfg-key').placeholder = c.api_key_preview ? `已配置 ${c.api_key_preview}（留空保持不变）` : 'sk-...';
+    document.getElementById('cfg-url').value = c.base_url || '';
+    document.getElementById('cfg-model').value = c.model || '';
+    document.getElementById('cfg-dialect').value = c.provider_dialect || 'auto';
+    document.getElementById('cfg-gh-proxy').value = c.github_proxy || '';
+    document.getElementById('cfg-steps').value = c.max_steps || 25;
+    document.getElementById('cfg-shell').checked = !!c.include_shell_tool;
+    document.getElementById('cfg-vision').checked = !!c.enable_vision;
+    document.getElementById('cfg-ss').checked = !!c.capture_screenshots;
+    document.getElementById('cfg-ks').checked = !!c.enable_volume_killswitch;
+  }
+  document.getElementById('settings-modal').classList.add('open');
+}
+function closeSettings() { document.getElementById('settings-modal').classList.remove('open'); }
+async function saveSettings() {
+  const body = {
+    base_url: document.getElementById('cfg-url').value.trim(),
+    model: document.getElementById('cfg-model').value.trim(),
+    provider_dialect: document.getElementById('cfg-dialect').value,
+    github_proxy: document.getElementById('cfg-gh-proxy').value.trim(),
+    max_steps: parseInt(document.getElementById('cfg-steps').value, 10) || 25,
+    include_shell_tool: document.getElementById('cfg-shell').checked,
+    enable_vision: document.getElementById('cfg-vision').checked,
+    capture_screenshots: document.getElementById('cfg-ss').checked,
+    enable_volume_killswitch: document.getElementById('cfg-ks').checked,
+  };
+  const key = document.getElementById('cfg-key').value.trim();
+  if (key) body.api_key = key;
+  const r = await apiFetch('/api/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  }).then(x => x.json());
+  if (r.ok) {
+    closeSettings();
+    fetchStatus();
+    alert('配置已保存并立即生效');
+  } else {
+    alert('保存失败: ' + r.error);
+  }
+}
+
+function connectWs() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const tokQ = authToken ? `?token=${encodeURIComponent(authToken)}` : '';
+  const ws = new WebSocket(`${proto}//${location.host}/ws${tokQ}`);
+  const pill = document.getElementById('ws-pill');
+  ws.onopen = () => { pill.textContent = 'WS 已连接'; pill.className = 'pill ok'; };
+  ws.onclose = () => { pill.textContent = 'WS 重连中...'; pill.className = 'pill warn'; setTimeout(connectWs, 2000); };
+  ws.onmessage = (m) => {
+    try {
+      const ev = JSON.parse(m.data);
+      // Do not mix live WS events into an unrelated historical session replay!
+      if (viewingReplayId && viewingReplayId !== ev.session_id) {
+        if (ev.type === 'approval_requested') showApproval(ev);
+        if (ev.type === 'session_finished') { setRunning(false); loadSessions(); }
+        return;
+      }
+      renderEvent(ev, ev.session_id, false);
+    } catch {}
+  };
+}
+
+fetchDevice();
+fetchStatus();
+loadSessions();
+connectWs();
+</script>
+</body>
+</html>

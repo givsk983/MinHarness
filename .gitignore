@@ -1,0 +1,14 @@
+/target
+/trajectories
+/.tools
+/dist
+/android-app/build
+/.cargo/config.toml
+minharness.toml
+.auth_token
+.DS_Store
+*.apk
+*.idsig
+*.dex
+*.keystore
+*.log

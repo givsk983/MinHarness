@@ -1,0 +1,309 @@
+use crate::apps::AppEntry;
+use crate::backend::{shell_single_quote, DeviceConfig, TransportMode};
+use crate::types::ScreenSize;
+use anyhow::{anyhow, Context, Result};
+use base64::Engine as _;
+use serde_json::{json, Value};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+use tracing::{debug, info, warn};
+
+const BRIDGE_CLASS: &str = "com.minharness.app.DeviceBridge";
+
+#[derive(Debug, Clone)]
+pub struct BridgeDisplayInfo {
+    pub screen: ScreenSize,
+    pub rotation: u8,
+    pub screen_on: bool,
+    pub screen_locked: bool,
+}
+
+struct BridgeProcess {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+/// Persistent resident `app_process` DEX bridge (`com.minharness.app.DeviceBridge`) over NDJSON stdio.
+/// Eliminates ~2s JVM cold-starts on `uiautomator dump`, `screencap`, `RootClipboard`, and app label lookup.
+/// Automatically falls back to shell commands when APK is absent or any OEM ROM blocks a reflection API.
+pub struct DeviceBridgeClient {
+    cfg: DeviceConfig,
+    proc: Mutex<Option<BridgeProcess>>,
+    disabled_until: Mutex<Option<Instant>>,
+}
+
+impl DeviceBridgeClient {
+    pub fn new(cfg: DeviceConfig) -> Self {
+        Self {
+            cfg,
+            proc: Mutex::new(None),
+            disabled_until: Mutex::new(None),
+        }
+    }
+
+    pub async fn is_connected(&self) -> bool {
+        self.proc.lock().await.is_some()
+    }
+
+    async fn is_in_cooldown(&self) -> bool {
+        if let Some(until) = *self.disabled_until.lock().await {
+            if Instant::now() < until {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn set_cooldown(&self, secs: u64) {
+        *self.disabled_until.lock().await = Some(Instant::now() + Duration::from_secs(secs));
+    }
+
+    async fn spawn_bridge(&self) -> Result<BridgeProcess> {
+        let launch_script = format!(
+            "APK=$(pm path com.minharness.app 2>/dev/null | head -n 1 | cut -d: -f2); \
+             [ -n \"$APK\" ] || exit 42; \
+             exec env CLASSPATH=\"$APK\" app_process / {}",
+            BRIDGE_CLASS
+        );
+
+        let mut cmd = match self.cfg.transport {
+            TransportMode::Adb => {
+                let mut c = Command::new(&self.cfg.adb_path);
+                if let Some(serial) = self.cfg.serial.as_deref().filter(|s| !s.is_empty()) {
+                    c.args(["-s", serial]);
+                }
+                c.arg("shell");
+                if self.cfg.use_root {
+                    c.arg(format!("su -c {}", shell_single_quote(&launch_script)));
+                } else {
+                    c.arg(&launch_script);
+                }
+                c
+            }
+            TransportMode::Local => {
+                let mut c = Command::new("/system/bin/sh");
+                c.args(["-c", &launch_script]);
+                c
+            }
+        };
+
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        let mut child = cmd
+            .spawn()
+            .context("failed to spawn persistent DeviceBridge process")?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("DeviceBridge missing stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("DeviceBridge missing stdout"))?;
+
+        let mut proc = BridgeProcess {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        };
+
+        // Wait for initial ready banner (within 4s)
+        let mut line = String::new();
+        let read_res = timeout(Duration::from_secs(4), proc.stdout.read_line(&mut line)).await;
+        match read_res {
+            Ok(Ok(n)) if n > 0 => {
+                let trimmed = line.trim();
+                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                    if v.get("ready").and_then(|b| b.as_bool()) == Some(true) {
+                        info!(
+                            ui_ok = v.get("ui_automation").and_then(|b| b.as_bool()).unwrap_or(false),
+                            "persistent DeviceBridge connected"
+                        );
+                        return Ok(proc);
+                    }
+                }
+                let _ = proc.child.kill().await;
+                Err(anyhow!("unexpected DeviceBridge handshake: {}", trimmed))
+            }
+            _ => {
+                let _ = proc.child.kill().await;
+                Err(anyhow!("DeviceBridge handshake timed out or exited"))
+            }
+        }
+    }
+
+    pub async fn call(&self, req: Value, timeout_ms: u64) -> Result<Value> {
+        if !self.cfg.enable_dex_bridge || self.is_in_cooldown().await {
+            return Err(anyhow!("DeviceBridge disabled or in cooldown"));
+        }
+
+        let mut guard = self.proc.lock().await;
+        if guard.is_none() {
+            match self.spawn_bridge().await {
+                Ok(p) => *guard = Some(p),
+                Err(err) => {
+                    debug!(error = %err, "DeviceBridge unavailable; falling back to shell for 60s");
+                    self.set_cooldown(60).await;
+                    return Err(err);
+                }
+            }
+        }
+
+        let proc = guard.as_mut().unwrap();
+        let mut payload = serde_json::to_string(&req)?;
+        payload.push('\n');
+
+        let rpc_res = timeout(Duration::from_millis(timeout_ms), async {
+            proc.stdin.write_all(payload.as_bytes()).await?;
+            proc.stdin.flush().await?;
+            let mut line = String::new();
+            let n = proc.stdout.read_line(&mut line).await?;
+            if n == 0 {
+                return Err(anyhow!("DeviceBridge EOF"));
+            }
+            let val: Value = serde_json::from_str(line.trim())
+                .with_context(|| format!("invalid JSON from DeviceBridge: {}", line.trim()))?;
+            Ok::<Value, anyhow::Error>(val)
+        })
+        .await;
+
+        match rpc_res {
+            Ok(Ok(val)) => {
+                if val.get("ok").and_then(|b| b.as_bool()) == Some(true) {
+                    Ok(val)
+                } else {
+                    let msg = val
+                        .get("error")
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("bridge op failed");
+                    Err(anyhow!("DeviceBridge error: {}", msg))
+                }
+            }
+            Ok(Err(err)) => {
+                warn!(error = %err, "DeviceBridge transport error; dropping connection");
+                if let Some(mut dead) = guard.take() {
+                    let _ = dead.child.kill().await;
+                }
+                self.set_cooldown(15).await;
+                Err(err)
+            }
+            Err(_) => {
+                warn!(timeout_ms, "DeviceBridge RPC timed out; resetting process");
+                if let Some(mut dead) = guard.take() {
+                    let _ = dead.child.kill().await;
+                }
+                self.set_cooldown(15).await;
+                Err(anyhow!("DeviceBridge RPC timed out after {}ms", timeout_ms))
+            }
+        }
+    }
+
+    pub async fn dump_ui(&self) -> Result<(String, Option<String>, Option<BridgeDisplayInfo>)> {
+        let v = self.call(json!({ "op": "dump_ui" }), 4000).await?;
+        let xml = v
+            .get("xml")
+            .and_then(|s| s.as_str())
+            .ok_or_else(|| anyhow!("missing xml in dump_ui"))?
+            .to_string();
+        let fg_pkg = v
+            .get("package")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let disp = parse_display_info(&v);
+        Ok((xml, fg_pkg, disp))
+    }
+
+    pub async fn screenshot(&self, jpeg_quality: u8) -> Result<(Vec<u8>, String)> {
+        let v = self
+            .call(
+                json!({ "op": "screenshot", "quality": jpeg_quality }),
+                4500,
+            )
+            .await?;
+        let b64 = v
+            .get("b64")
+            .and_then(|s| s.as_str())
+            .ok_or_else(|| anyhow!("missing b64 in screenshot"))?;
+        let mime = v
+            .get("mime")
+            .and_then(|s| s.as_str())
+            .unwrap_or("image/jpeg")
+            .to_string();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .context("invalid base64 screenshot from bridge")?;
+        Ok((bytes, mime))
+    }
+
+    pub async fn clip_get(&self) -> Result<String> {
+        let v = self.call(json!({ "op": "clip_get" }), 2000).await?;
+        Ok(v.get("text")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string())
+    }
+
+    pub async fn clip_set(&self, text: &str) -> Result<()> {
+        let _ = self
+            .call(json!({ "op": "clip_set", "text": text }), 2000)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_apps(&self) -> Result<Vec<AppEntry>> {
+        let v = self.call(json!({ "op": "list_apps" }), 6000).await?;
+        let arr = v
+            .get("apps")
+            .and_then(|a| a.as_array())
+            .ok_or_else(|| anyhow!("missing apps array from bridge"))?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let pkg = item.get("package").and_then(|s| s.as_str()).unwrap_or("");
+            let label = item.get("label").and_then(|s| s.as_str()).unwrap_or("");
+            let act = item
+                .get("activity")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            if !pkg.is_empty() {
+                out.push(AppEntry {
+                    package: pkg.to_string(),
+                    label: label.to_string(),
+                    launcher_activity: act,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn display_info(&self) -> Result<BridgeDisplayInfo> {
+        let v = self.call(json!({ "op": "display_info" }), 2000).await?;
+        parse_display_info(&v).ok_or_else(|| anyhow!("incomplete display_info"))
+    }
+}
+
+fn parse_display_info(v: &Value) -> Option<BridgeDisplayInfo> {
+    let width = v.get("width").and_then(|x| x.as_u64())? as u32;
+    let height = v.get("height").and_then(|x| x.as_u64())? as u32;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(BridgeDisplayInfo {
+        screen: ScreenSize { width, height },
+        rotation: v.get("rotation").and_then(|x| x.as_u64()).unwrap_or(0) as u8,
+        screen_on: v.get("screen_on").and_then(|x| x.as_bool()).unwrap_or(true),
+        screen_locked: v
+            .get("screen_locked")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+    })
+}

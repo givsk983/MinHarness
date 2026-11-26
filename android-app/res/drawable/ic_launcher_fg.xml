@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Signal mint-teal GUI targeting harness brackets -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#14E3A8"
+        android:strokeWidth="3.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M29,40 L29,34 Q29,29 34,29 L40,29 M68,29 L74,29 Q79,29 79,34 L79,40 M79,68 L79,74 Q79,79 74,79 L68,79 M40,79 L34,79 Q29,79 29,74 L29,68" />
+    <!-- Bold architectural M monogram for MinHarness -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F8FAFC"
+        android:strokeWidth="5.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M39,67 L39,42 L54,55 L69,42 L69,67" />
+    <!-- Precision tactile touch-node accent -->
+    <path
+        android:fillColor="#14E3A8"
+        android:pathData="M54,63.2 A3.8,3.8 0 1,0 54,70.8 A3.8,3.8 0 1,0 54,63.2 Z" />
+</vector>

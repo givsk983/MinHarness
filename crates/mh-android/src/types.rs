@@ -1,0 +1,589 @@
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScreenSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Default for ScreenSize {
+    fn default() -> Self {
+        Self {
+            width: 1080,
+            height: 2400,
+        }
+    }
+}
+
+impl ScreenSize {
+    /// Return effective oriented dimensions given Android Surface rotation (0, 1, 2, 3).
+    pub fn oriented(self, rotation: u8) -> Self {
+        let is_landscape = matches!(rotation % 4, 1 | 3);
+        if is_landscape && self.width < self.height {
+            Self {
+                width: self.height,
+                height: self.width,
+            }
+        } else if !is_landscape && self.width > self.height {
+            // Preserve native landscape panels (tablets) unless explicitly rotated; only swap when
+            // rotation is 1/3 and raw size was portrait.
+            self
+        } else {
+            self
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Bounds {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Bounds {
+    pub fn width(&self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+
+    pub fn height(&self) -> i32 {
+        (self.bottom - self.top).max(0)
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.right > self.left && self.bottom > self.top
+    }
+
+    pub fn center(&self) -> (i32, i32) {
+        ((self.left + self.right) / 2, (self.top + self.bottom) / 2)
+    }
+
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
+    }
+
+    pub fn to_normalized(&self, screen: ScreenSize) -> [u16; 4] {
+        let w = screen.width.max(1) as f64;
+        let h = screen.height.max(1) as f64;
+        let norm = |val: i32, max_dim: f64| -> u16 {
+            ((val as f64 / max_dim) * 1000.0).round().clamp(0.0, 1000.0) as u16
+        };
+        [
+            norm(self.left, w),
+            norm(self.top, h),
+            norm(self.right, w),
+            norm(self.bottom, h),
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiNode {
+    pub id: u32,
+    pub class_short: String,
+    pub text: String,
+    pub content_desc: String,
+    pub resource_id: String,
+    pub bounds: Bounds,
+    pub norm_bounds: [u16; 4],
+    pub clickable: bool,
+    pub long_clickable: bool,
+    pub scrollable: bool,
+    pub checkable: bool,
+    pub checked: bool,
+    pub editable: bool,
+    pub focused: bool,
+    pub password: bool,
+    pub enabled: bool,
+}
+
+impl UiNode {
+    pub fn display_label(&self) -> String {
+        if self.password {
+            return "***(password)***".to_string();
+        }
+        match (!self.text.is_empty(), !self.content_desc.is_empty()) {
+            (true, true) if self.text != self.content_desc => {
+                format!("{} | {}", self.text, self.content_desc)
+            }
+            (true, _) => self.text.clone(),
+            (false, true) => self.content_desc.clone(),
+            (false, false) => String::new(),
+        }
+    }
+
+    pub fn norm_center(&self) -> (u16, u16) {
+        let [x1, y1, x2, y2] = self.norm_bounds;
+        (((x1 as u32 + x2 as u32) / 2) as u16, ((y1 as u32 + y2 as u32) / 2) as u16)
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiSnapshot {
+    pub foreground_package: String,
+    pub foreground_activity: String,
+    pub screen: ScreenSize,
+    #[serde(default)]
+    pub rotation: u8,
+    #[serde(default = "default_true")]
+    pub screen_on: bool,
+    #[serde(default)]
+    pub screen_locked: bool,
+    pub keyboard_visible: bool,
+    pub nodes: Vec<UiNode>,
+    pub state_hash: String,
+    pub capture_ms: u64,
+    #[serde(skip)]
+    pub screenshot_png: Option<Vec<u8>>,
+    /// MIME type of `screenshot_png` (defaults to `"image/png"`, bridge may return `"image/jpeg"`).
+    #[serde(skip)]
+    pub screenshot_mime: Option<String>,
+}
+
+impl UiSnapshot {
+    pub fn empty_unavailable(reason: &str) -> Self {
+        Self {
+            foreground_package: "unavailable".to_string(),
+            foreground_activity: reason.to_string(),
+            screen: ScreenSize::default(),
+            rotation: 0,
+            screen_on: false,
+            screen_locked: true,
+            keyboard_visible: false,
+            nodes: Vec::new(),
+            state_hash: "unavailable".to_string(),
+            capture_ms: 0,
+            screenshot_png: None,
+            screenshot_mime: None,
+        }
+    }
+
+    pub fn screenshot_mime_type(&self) -> &str {
+        self.screenshot_mime.as_deref().unwrap_or("image/png")
+    }
+
+    pub fn find_node(&self, id: u32) -> Option<&UiNode> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    pub fn find_node_at_norm(&self, x: u16, y: u16) -> Option<&UiNode> {
+        let px = ((x as f64 / 1000.0) * self.screen.width as f64).round() as i32;
+        let py = ((y as f64 / 1000.0) * self.screen.height as f64).round() as i32;
+        // Prefer smallest bounding box containing (px, py)
+        self.nodes
+            .iter()
+            .filter(|n| n.bounds.contains(px, py))
+            .min_by_key(|n| (n.bounds.width() as i64) * (n.bounds.height() as i64))
+    }
+
+    pub fn norm_to_pixel(&self, x: u16, y: u16) -> (i32, i32) {
+        let px = ((x.min(1000) as f64 / 1000.0) * self.screen.width as f64).round() as i32;
+        let py = ((y.min(1000) as f64 / 1000.0) * self.screen.height as f64).round() as i32;
+        (px, py)
+    }
+
+    /// Compact single-line summary used during context compaction of historical turns.
+    pub fn to_compact_summary(&self) -> String {
+        let labels: Vec<String> = self
+            .nodes
+            .iter()
+            .filter_map(|n| {
+                let l = n.display_label();
+                if l.is_empty() {
+                    None
+                } else {
+                    Some(truncate_str(&l.replace('\n', " "), 24))
+                }
+            })
+            .take(8)
+            .collect();
+        format!(
+            "[CompactScreen] App: {}/{} | {} nodes | Key text: {}",
+            self.foreground_package,
+            self.foreground_activity,
+            self.nodes.len(),
+            labels.join(" · ")
+        )
+    }
+
+    /// Render a token-efficient structured text representation optimized for LLM reasoning.
+    pub fn to_llm_text(&self) -> String {
+        let mut out = String::with_capacity(self.nodes.len() * 72 + 200);
+        let ime = if self.keyboard_visible {
+            "visible"
+        } else {
+            "hidden"
+        };
+        let orient = if self.screen.width > self.screen.height {
+            "landscape"
+        } else {
+            "portrait"
+        };
+        let lock_note = if !self.screen_on {
+            " | SCREEN_OFF"
+        } else if self.screen_locked {
+            " | LOCKED"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "[Screen] {}x{} ({}) | App: {}/{} | IME: {}{} | Hash: {}",
+            self.screen.width,
+            self.screen.height,
+            orient,
+            self.foreground_package,
+            self.foreground_activity,
+            ime,
+            lock_note,
+            &self.state_hash[..self.state_hash.len().min(12)]
+        );
+        let _ = writeln!(
+            out,
+            "[Elements] ({} nodes, coords normalized 0..1000)",
+            self.nodes.len()
+        );
+
+        for n in &self.nodes {
+            let mut flags = Vec::with_capacity(6);
+            if n.clickable {
+                flags.push("click");
+            }
+            if n.long_clickable {
+                flags.push("long");
+            }
+            if n.editable {
+                flags.push("edit");
+            }
+            if n.scrollable {
+                flags.push("scroll");
+            }
+            if n.checkable {
+                flags.push(if n.checked { "checked" } else { "unchecked" });
+            }
+            if n.focused {
+                flags.push("focused");
+            }
+            if n.password {
+                flags.push("password");
+            }
+            if !n.enabled {
+                flags.push("disabled");
+            }
+
+            let label = n.display_label();
+            let _ = write!(out, "[{}] {}", n.id, n.class_short);
+            if !label.is_empty() {
+                let compact = truncate_str(&label.replace('\n', " "), 80);
+                let _ = write!(out, " \"{}\"", compact);
+            }
+            if !n.resource_id.is_empty() {
+                let _ = write!(out, " id={}", n.resource_id);
+            }
+            let [x1, y1, x2, y2] = n.norm_bounds;
+            let _ = write!(out, " ({},{},{},{})", x1, y1, x2, y2);
+            if !flags.is_empty() {
+                let _ = write!(out, " [{}]", flags.join(","));
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub model: String,
+    pub android_version: String,
+    pub sdk_int: u32,
+    pub abi: String,
+    pub screen: ScreenSize,
+    pub is_root_available: bool,
+    pub transport: String,
+    #[serde(default)]
+    pub dex_bridge_active: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AndroidKey {
+    Back,
+    Home,
+    Enter,
+    Recents,
+    Delete,
+    Tab,
+    Power,
+    VolumeUp,
+    VolumeDown,
+}
+
+impl AndroidKey {
+    pub fn keycode(&self) -> &'static str {
+        match self {
+            AndroidKey::Back => "KEYCODE_BACK",
+            AndroidKey::Home => "KEYCODE_HOME",
+            AndroidKey::Enter => "KEYCODE_ENTER",
+            AndroidKey::Recents => "KEYCODE_APP_SWITCH",
+            AndroidKey::Delete => "KEYCODE_DEL",
+            AndroidKey::Tab => "KEYCODE_TAB",
+            AndroidKey::Power => "KEYCODE_POWER",
+            AndroidKey::VolumeUp => "KEYCODE_VOLUME_UP",
+            AndroidKey::VolumeDown => "KEYCODE_VOLUME_DOWN",
+        }
+    }
+
+    pub fn keycode_int(&self) -> i32 {
+        match self {
+            AndroidKey::Back => 4,
+            AndroidKey::Home => 3,
+            AndroidKey::Enter => 66,
+            AndroidKey::Recents => 187,
+            AndroidKey::Delete => 67,
+            AndroidKey::Tab => 61,
+            AndroidKey::Power => 26,
+            AndroidKey::VolumeUp => 24,
+            AndroidKey::VolumeDown => 25,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum GuiAction {
+    LaunchApp {
+        query: String,
+    },
+    OpenUri {
+        uri: String,
+    },
+    Tap {
+        element_id: Option<u32>,
+        x: Option<u16>,
+        y: Option<u16>,
+    },
+    DoubleTap {
+        element_id: Option<u32>,
+        x: Option<u16>,
+        y: Option<u16>,
+    },
+    LongPress {
+        element_id: Option<u32>,
+        x: Option<u16>,
+        y: Option<u16>,
+        duration_ms: Option<u64>,
+    },
+    Swipe {
+        x1: u16,
+        y1: u16,
+        x2: u16,
+        y2: u16,
+        duration_ms: Option<u64>,
+    },
+    ScrollElement {
+        #[serde(default)]
+        element_id: Option<u32>,
+        direction: String,
+        #[serde(default)]
+        amount: Option<f32>,
+    },
+    TypeText {
+        text: String,
+        #[serde(default)]
+        clear_first: bool,
+        #[serde(default)]
+        press_enter: bool,
+    },
+    PressKey {
+        key: AndroidKey,
+    },
+    WakeScreen,
+    InspectVisual {
+        #[serde(default)]
+        reason: String,
+    },
+    ReadNotifications {
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    Clipboard {
+        operation: String,
+        #[serde(default)]
+        text: Option<String>,
+    },
+    Wait {
+        seconds: f32,
+    },
+    AskUser {
+        reason: String,
+    },
+    Done {
+        summary: String,
+    },
+    Fail {
+        reason: String,
+    },
+    Shell {
+        command: String,
+        #[serde(default)]
+        as_root: bool,
+    },
+    ProbeSystem {
+        #[serde(default = "default_probe_scope")]
+        scope: String,
+    },
+    CreateKsuModule {
+        id: String,
+        name: String,
+        version: String,
+        #[serde(default)]
+        version_code: Option<u32>,
+        #[serde(default)]
+        author: Option<String>,
+        description: String,
+        #[serde(default)]
+        service_sh: Option<String>,
+        #[serde(default)]
+        post_fs_data_sh: Option<String>,
+        #[serde(default)]
+        action_sh: Option<String>,
+        #[serde(default)]
+        sepolicy_rule: Option<String>,
+        #[serde(default)]
+        system_prop: Option<String>,
+        #[serde(default)]
+        output_path: Option<String>,
+    },
+    KsuModule {
+        operation: String,
+        #[serde(default)]
+        target: Option<String>,
+    },
+    DownloadGithubRelease {
+        repo: String,
+        #[serde(default)]
+        asset_pattern: Option<String>,
+        #[serde(default)]
+        dest_dir: Option<String>,
+    },
+}
+
+fn default_probe_scope() -> String {
+    "all".to_string()
+}
+
+impl GuiAction {
+    /// Returns true for non-GUI system/root tools that do not mutate the screen hierarchy,
+    /// so the agent loop can skip settle sleep & UI dump and avoid false stuck-GUI warnings.
+    pub fn is_system_tool(&self) -> bool {
+        matches!(
+            self,
+            GuiAction::Shell { .. }
+                | GuiAction::ProbeSystem { .. }
+                | GuiAction::CreateKsuModule { .. }
+                | GuiAction::KsuModule { .. }
+                | GuiAction::DownloadGithubRelease { .. }
+                | GuiAction::ReadNotifications { .. }
+                | GuiAction::Clipboard { .. }
+        )
+    }
+
+    /// Returns true if this action references an element_id from a snapshot.
+    pub fn uses_element_id(&self) -> bool {
+        matches!(
+            self,
+            GuiAction::Tap {
+                element_id: Some(_),
+                ..
+            } | GuiAction::DoubleTap {
+                element_id: Some(_),
+                ..
+            } | GuiAction::LongPress {
+                element_id: Some(_),
+                ..
+            } | GuiAction::ScrollElement {
+                element_id: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// Returns true if this action physically touches the screen (used for floating overlay avoidance).
+    pub fn target_norm_point(&self, snap: &UiSnapshot) -> Option<(u16, u16)> {
+        match self {
+            GuiAction::Tap { element_id, x, y }
+            | GuiAction::DoubleTap { element_id, x, y }
+            | GuiAction::LongPress {
+                element_id, x, y, ..
+            } => {
+                if let Some(id) = element_id {
+                    snap.find_node(*id).map(|n| n.norm_center())
+                } else {
+                    x.zip(*y)
+                }
+            }
+            GuiAction::Swipe { x1, y1, .. } => Some((*x1, *y1)),
+            GuiAction::ScrollElement { element_id, .. } => element_id
+                .and_then(|id| snap.find_node(id))
+                .map(|n| n.norm_center())
+                .or(Some((500, 500))),
+            _ => None,
+        }
+    }
+
+    /// Compact signature string for cycle / repetition detection.
+    pub fn action_signature(&self) -> String {
+        match self {
+            GuiAction::LaunchApp { query } => format!("launch:{}", query.to_lowercase()),
+            GuiAction::OpenUri { uri } => format!("uri:{}", uri),
+            GuiAction::Tap { element_id, x, y } => format!("tap:{:?}:{:?},{:?}", element_id, x, y),
+            GuiAction::DoubleTap { element_id, x, y } => {
+                format!("dtap:{:?}:{:?},{:?}", element_id, x, y)
+            }
+            GuiAction::LongPress {
+                element_id, x, y, ..
+            } => format!("lpress:{:?}:{:?},{:?}", element_id, x, y),
+            GuiAction::Swipe { x1, y1, x2, y2, .. } => {
+                format!("swipe:{},{},{},{}", x1, y1, x2, y2)
+            }
+            GuiAction::ScrollElement {
+                element_id,
+                direction,
+                ..
+            } => format!("scroll:{:?}:{}", element_id, direction),
+            GuiAction::TypeText { text, .. } => format!("type:{}", text.len()),
+            GuiAction::PressKey { key } => format!("key:{:?}", key),
+            GuiAction::Wait { .. } => "wait".to_string(),
+            GuiAction::InspectVisual { .. } => "visual".to_string(),
+            GuiAction::WakeScreen => "wake".to_string(),
+            GuiAction::ReadNotifications { .. } => "notifs".to_string(),
+            GuiAction::Clipboard { operation, .. } => format!("clip:{}", operation),
+            GuiAction::Shell { command, .. } => format!("shell:{}", command),
+            GuiAction::ProbeSystem { scope } => format!("probe:{}", scope),
+            GuiAction::CreateKsuModule { id, .. } => format!("mkmod:{}", id),
+            GuiAction::KsuModule { operation, target } => {
+                format!("ksumod:{}:{:?}", operation, target)
+            }
+            GuiAction::DownloadGithubRelease { repo, .. } => format!("gh:{}", repo),
+            GuiAction::AskUser { .. } => "ask_user".to_string(),
+            GuiAction::Done { .. } => "done".to_string(),
+            GuiAction::Fail { .. } => "fail".to_string(),
+        }
+    }
+}

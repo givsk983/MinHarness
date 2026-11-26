@@ -1,0 +1,522 @@
+use anyhow::{anyhow, Context, Result};
+use mh_android::{AndroidKey, GuiAction};
+use mh_model::{FunctionDefinition, ToolDefinition};
+use serde_json::{json, Value};
+
+fn tool(name: &str, description: &str, parameters: Value) -> ToolDefinition {
+    ToolDefinition {
+        kind: "function".to_string(),
+        function: FunctionDefinition {
+            name: name.to_string(),
+            description: description.to_string(),
+            parameters,
+        },
+    }
+}
+
+/// Convenience wrapper preserving original signature.
+pub fn build_gui_tools(include_shell: bool) -> Vec<ToolDefinition> {
+    build_gui_tools_with_caps(include_shell, false)
+}
+
+/// Build the orthogonal GUI & Root/System tool definitions passed to the LLM.
+pub fn build_gui_tools_with_caps(include_shell: bool, enable_vision: bool) -> Vec<ToolDefinition> {
+    let mut tools = vec![
+        tool(
+            "launch_app",
+            "Launch an installed Android app directly by Chinese/English app name or package name (e.g. '设置', '微信', '美团', 'com.android.settings'). Prefer this over returning home and hunting for icons.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "App name (Chinese or English) or exact package name." }
+                },
+                "required": ["query"]
+            }),
+        ),
+        tool(
+            "open_uri",
+            "Open a URL or Android DeepLink URI via VIEW Intent (e.g. https://... or app-specific scheme).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "uri": { "type": "string", "description": "Target URI or URL." }
+                },
+                "required": ["uri"]
+            }),
+        ),
+        tool(
+            "tap",
+            "Tap a UI element by its [element_id] from the latest element list (preferred), OR by normalized (x, y) coordinates in 0..1000 when an element is missing from the tree.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "element_id": { "type": "integer", "description": "Element number [id] from the current UI list." },
+                    "x": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "Optional fallback normalized X (0..1000)." },
+                    "y": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "Optional fallback normalized Y (0..1000)." }
+                }
+            }),
+        ),
+        tool(
+            "double_tap",
+            "Double tap a UI element by element_id or normalized (x, y) coordinates (e.g. like a video, zoom an image).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "element_id": { "type": "integer" },
+                    "x": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                    "y": { "type": "integer", "minimum": 0, "maximum": 1000 }
+                }
+            }),
+        ),
+        tool(
+            "long_press",
+            "Long press a UI element by element_id or normalized (x, y) coordinates.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "element_id": { "type": "integer" },
+                    "x": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                    "y": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                    "duration_ms": { "type": "integer", "default": 700 }
+                }
+            }),
+        ),
+        tool(
+            "scroll_element",
+            "Scroll inside a specific scrollable container [element_id] (or the whole screen if omitted) in a semantic direction ('down' reveals content below, 'up' reveals content above, 'left'/'right' scrolls horizontal carousels).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "element_id": { "type": "integer", "description": "Optional scrollable container [id]." },
+                    "direction": { "type": "string", "enum": ["down", "up", "left", "right"] },
+                    "amount": { "type": "number", "minimum": 0.2, "maximum": 0.85, "default": 0.6 }
+                },
+                "required": ["direction"]
+            }),
+        ),
+        tool(
+            "swipe",
+            "Swipe on screen using normalized 0..1000 coordinates for custom gestures (prefer scroll_element for regular scrolling).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "x1": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                    "y1": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                    "x2": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                    "y2": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                    "duration_ms": { "type": "integer", "default": 320 }
+                },
+                "required": ["x1", "y1", "x2", "y2"]
+            }),
+        ),
+        tool(
+            "type_text",
+            "Type text into the currently focused input field. Always tap the EditText first to focus it if it is not already focused.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "Text to input." },
+                    "clear_first": { "type": "boolean", "default": false, "description": "Clear existing text before typing." },
+                    "press_enter": { "type": "boolean", "default": false, "description": "Press Enter/Search after typing." }
+                },
+                "required": ["text"]
+            }),
+        ),
+        tool(
+            "press_key",
+            "Press an Android hardware/navigation key: BACK, HOME, ENTER, RECENTS, DELETE, TAB.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "key": {
+                        "type": "string",
+                        "enum": ["BACK", "HOME", "ENTER", "RECENTS", "DELETE", "TAB"]
+                    }
+                },
+                "required": ["key"]
+            }),
+        ),
+        tool(
+            "wake_screen",
+            "Turn on / wake up the phone display when SCREEN_OFF is reported (if PIN/biometric locked, follow with ask_user).",
+            json!({
+                "type": "object",
+                "properties": {}
+            }),
+        ),
+        tool(
+            "wait",
+            "Wait for page loading, network requests, or animations before re-observing the screen.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "seconds": { "type": "number", "minimum": 0.5, "maximum": 10.0, "default": 2.0 }
+                },
+                "required": ["seconds"]
+            }),
+        ),
+        tool(
+            "ask_user",
+            "Pause and ask the human user to take over or clarify (REQUIRED for login, SMS OTP, CAPTCHA, payment confirmation, passwords, lock screen unlock, or ambiguous personal choices).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "reason": { "type": "string", "description": "Clear explanation of what the user needs to do or confirm." }
+                },
+                "required": ["reason"]
+            }),
+        ),
+        tool(
+            "done",
+            "Finish the task and report the final answer or result summary to the user.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "summary": { "type": "string", "description": "Concise final summary or extracted information." }
+                },
+                "required": ["summary"]
+            }),
+        ),
+        tool(
+            "fail",
+            "Abort the task when it is genuinely impossible or blocked.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "reason": { "type": "string", "description": "Why the task cannot be completed." }
+                },
+                "required": ["reason"]
+            }),
+        ),
+    ];
+
+    if enable_vision {
+        tools.push(tool(
+            "inspect_screen_visual",
+            "Attach a real visual screenshot of the current screen when UI elements are missing from the text tree (e.g. Mini-Programs, WebView, Flutter, games, unlabeled icon buttons, or image content).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "reason": { "type": "string", "description": "What visual detail you need to inspect." }
+                },
+                "required": ["reason"]
+            }),
+        ));
+    }
+
+    if include_shell {
+        tools.push(tool(
+            "read_notifications",
+            "Read active Android notification summaries (titles & texts) without switching apps. Requires human confirmation in safe_gui mode.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 30, "default": 10 }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "clipboard",
+            "Read ('get') or write ('set') the Android system clipboard. Reading requires confirmation in safe_gui mode.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "enum": ["get", "set"] },
+                    "text": { "type": "string", "description": "Text to copy (required when operation='set')." }
+                },
+                "required": ["operation"]
+            }),
+        ));
+        tools.push(tool(
+            "probe_system",
+            "Read-only root kernel/hardware/KernelSU probe (auto-allowed, zero UI clicks). Use scope='battery' for true fuel-gauge battery health (charge_full, charge_full_design, cycle_count, qcom-battery soh/resistance), 'hardware' for SoC/CPU cluster freq tables/GPU devfreq/thermal/uclamp, 'ksu' for KernelSU version, installed modules, Zygisk/LSPosed and Download zips, or 'all'.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scope": {
+                        "type": "string",
+                        "enum": ["all", "battery", "hardware", "ksu"],
+                        "default": "all"
+                    }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "create_ksu_module",
+            "Generate and package a standard flashable Magisk/KernelSU/APatch module .zip natively in Rust and save it to /sdcard/Download/MinHarness/<id>.zip. Always run probe_system(scope='hardware') first when creating performance/scheduler modules so CPU policies, frequencies, and GPU paths match this exact device. Scripts are statically audited; service.sh should wait for sys.boot_completed=1 and guard every sysfs write with [ -w ... ].",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Module ID (2..48 chars, a-zA-Z0-9_.-, e.g. 'mh_sched_sm8650')." },
+                    "name": { "type": "string", "description": "Human-readable module title." },
+                    "version": { "type": "string", "description": "Version string (e.g. 'v1.0.0')." },
+                    "version_code": { "type": "integer", "description": "Optional integer versionCode (defaults to 1)." },
+                    "author": { "type": "string", "description": "Optional author name (defaults to MinHarness)." },
+                    "description": { "type": "string", "description": "Short summary of what this module tunes." },
+                    "service_sh": { "type": "string", "description": "Optional late_start service.sh script body (boot-time tuning)." },
+                    "post_fs_data_sh": { "type": "string", "description": "Optional early post-fs-data.sh script body (never block)." },
+                    "action_sh": { "type": "string", "description": "Optional KernelSU manager Action button script (action.sh)." },
+                    "sepolicy_rule": { "type": "string", "description": "Optional sepolicy.rule lines." },
+                    "system_prop": { "type": "string", "description": "Optional resetprop system.prop lines." },
+                    "output_path": { "type": "string", "description": "Optional destination .zip path under /sdcard/ (defaults to /sdcard/Download/MinHarness/<id>.zip)." }
+                },
+                "required": ["id", "name", "version", "description"]
+            }),
+        ));
+        tools.push(tool(
+            "ksu_module",
+            "Manage KernelSU modules via `ksud module` (list, install, enable, disable, uninstall, undo-uninstall). 'list' is auto-allowed; 'install' ALWAYS pauses for explicit human confirmation before flashing a verified module .zip. Never auto-reboot; instruct the user to reboot after flashing.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "operation": {
+                        "type": "string",
+                        "enum": ["list", "install", "enable", "disable", "uninstall", "undo-uninstall"]
+                    },
+                    "target": {
+                        "type": "string",
+                        "description": "Path to .zip file (for 'install') or module id (for enable/disable/uninstall/undo-uninstall)."
+                    }
+                },
+                "required": ["operation"]
+            }),
+        ));
+        tools.push(tool(
+            "download_github_release",
+            "Fetch the latest official GitHub release asset (e.g. Zygisk Next, LSPosed, PIF, Tricky Store) and save it to /sdcard/Download/MinHarness/ with SHA-256 verification. Requires approval in safe_gui mode.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string", "description": "GitHub repository in 'owner/repo' format (e.g. 'Dr-TSNG/ZygiskNext' or 'JingMatrix/LSPosed')." },
+                    "asset_pattern": { "type": "string", "description": "Optional case-insensitive substring to select the right release zip (e.g. 'zygisk' or 'release')." },
+                    "dest_dir": { "type": "string", "description": "Optional directory under /sdcard/ (defaults to /sdcard/Download/MinHarness)." }
+                },
+                "required": ["repo"]
+            }),
+        ));
+        tools.push(tool(
+            "shell",
+            "Run a custom Android shell command when specialized tools above do not cover the query (root commands require human approval; destructive commands & bypasses are hard-blocked).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "as_root": { "type": "boolean", "default": false }
+                },
+                "required": ["command"]
+            }),
+        ));
+    }
+
+    tools
+}
+
+pub fn parse_tool_call(name: &str, raw_args: &str) -> Result<GuiAction> {
+    let v: Value = if raw_args.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(raw_args)
+            .with_context(|| format!("invalid JSON arguments for tool '{}': {}", name, raw_args))?
+    };
+
+    let get_str = |k: &str| -> Result<String> {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| anyhow!("tool '{}' missing string field '{}'", name, k))
+    };
+    let get_u16 = |k: &str| -> Option<u16> {
+        v.get(k)
+            .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f.round() as u64)))
+            .map(|n| n.min(1000) as u16)
+    };
+    let get_u32 = |k: &str| -> Option<u32> {
+        v.get(k)
+            .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f.round() as u64)))
+            .map(|n| n as u32)
+    };
+
+    match name {
+        "launch_app" => Ok(GuiAction::LaunchApp {
+            query: get_str("query")?,
+        }),
+        "open_uri" => Ok(GuiAction::OpenUri {
+            uri: get_str("uri")?,
+        }),
+        "tap" => {
+            let element_id = get_u32("element_id");
+            let x = get_u16("x");
+            let y = get_u16("y");
+            if element_id.is_none() && (x.is_none() || y.is_none()) {
+                return Err(anyhow!("tap requires either element_id or both x and y"));
+            }
+            Ok(GuiAction::Tap { element_id, x, y })
+        }
+        "double_tap" => {
+            let element_id = get_u32("element_id");
+            let x = get_u16("x");
+            let y = get_u16("y");
+            if element_id.is_none() && (x.is_none() || y.is_none()) {
+                return Err(anyhow!(
+                    "double_tap requires either element_id or both x and y"
+                ));
+            }
+            Ok(GuiAction::DoubleTap { element_id, x, y })
+        }
+        "long_press" => {
+            let element_id = get_u32("element_id");
+            let x = get_u16("x");
+            let y = get_u16("y");
+            if element_id.is_none() && (x.is_none() || y.is_none()) {
+                return Err(anyhow!(
+                    "long_press requires either element_id or both x and y"
+                ));
+            }
+            let duration_ms = v.get("duration_ms").and_then(|x| x.as_u64());
+            Ok(GuiAction::LongPress {
+                element_id,
+                x,
+                y,
+                duration_ms,
+            })
+        }
+        "scroll_element" => Ok(GuiAction::ScrollElement {
+            element_id: get_u32("element_id"),
+            direction: get_str("direction")?,
+            amount: v.get("amount").and_then(|x| x.as_f64()).map(|f| f as f32),
+        }),
+        "swipe" => Ok(GuiAction::Swipe {
+            x1: get_u16("x1").ok_or_else(|| anyhow!("swipe missing x1"))?,
+            y1: get_u16("y1").ok_or_else(|| anyhow!("swipe missing y1"))?,
+            x2: get_u16("x2").ok_or_else(|| anyhow!("swipe missing x2"))?,
+            y2: get_u16("y2").ok_or_else(|| anyhow!("swipe missing y2"))?,
+            duration_ms: v.get("duration_ms").and_then(|x| x.as_u64()),
+        }),
+        "type_text" => Ok(GuiAction::TypeText {
+            text: get_str("text")?,
+            clear_first: v
+                .get("clear_first")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            press_enter: v
+                .get("press_enter")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+        }),
+        "press_key" => {
+            let k = get_str("key")?.to_uppercase();
+            let key = match k.as_str() {
+                "BACK" => AndroidKey::Back,
+                "HOME" => AndroidKey::Home,
+                "ENTER" => AndroidKey::Enter,
+                "RECENTS" => AndroidKey::Recents,
+                "DELETE" | "DEL" => AndroidKey::Delete,
+                "TAB" => AndroidKey::Tab,
+                "POWER" => AndroidKey::Power,
+                "VOLUME_UP" => AndroidKey::VolumeUp,
+                "VOLUME_DOWN" => AndroidKey::VolumeDown,
+                _ => return Err(anyhow!("unsupported key '{}'", k)),
+            };
+            Ok(GuiAction::PressKey { key })
+        }
+        "wake_screen" => Ok(GuiAction::WakeScreen),
+        "inspect_screen_visual" => Ok(GuiAction::InspectVisual {
+            reason: v
+                .get("reason")
+                .and_then(|x| x.as_str())
+                .unwrap_or("visual check")
+                .to_string(),
+        }),
+        "read_notifications" => Ok(GuiAction::ReadNotifications {
+            limit: get_u32("limit"),
+        }),
+        "clipboard" => Ok(GuiAction::Clipboard {
+            operation: get_str("operation")?,
+            text: v
+                .get("text")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+        }),
+        "wait" => Ok(GuiAction::Wait {
+            seconds: v.get("seconds").and_then(|x| x.as_f64()).unwrap_or(2.0) as f32,
+        }),
+        "ask_user" => Ok(GuiAction::AskUser {
+            reason: get_str("reason")?,
+        }),
+        "done" => Ok(GuiAction::Done {
+            summary: get_str("summary")?,
+        }),
+        "fail" => Ok(GuiAction::Fail {
+            reason: get_str("reason")?,
+        }),
+        "shell" => Ok(GuiAction::Shell {
+            command: get_str("command")?,
+            as_root: v.get("as_root").and_then(|x| x.as_bool()).unwrap_or(false),
+        }),
+        "probe_system" => Ok(GuiAction::ProbeSystem {
+            scope: v
+                .get("scope")
+                .and_then(|x| x.as_str())
+                .unwrap_or("all")
+                .to_string(),
+        }),
+        "create_ksu_module" => Ok(GuiAction::CreateKsuModule {
+            id: get_str("id")?,
+            name: get_str("name")?,
+            version: v
+                .get("version")
+                .and_then(|x| x.as_str())
+                .unwrap_or("v1.0.0")
+                .to_string(),
+            version_code: get_u32("version_code"),
+            author: v
+                .get("author")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+            description: get_str("description")?,
+            service_sh: v
+                .get("service_sh")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+            post_fs_data_sh: v
+                .get("post_fs_data_sh")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+            action_sh: v
+                .get("action_sh")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+            sepolicy_rule: v
+                .get("sepolicy_rule")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+            system_prop: v
+                .get("system_prop")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+            output_path: v
+                .get("output_path")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+        }),
+        "ksu_module" => Ok(GuiAction::KsuModule {
+            operation: get_str("operation")?,
+            target: v
+                .get("target")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+        }),
+        "download_github_release" => Ok(GuiAction::DownloadGithubRelease {
+            repo: get_str("repo")?,
+            asset_pattern: v
+                .get("asset_pattern")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+            dest_dir: v
+                .get("dest_dir")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+        }),
+        other => Err(anyhow!("unknown tool '{}'", other)),
+    }
+}

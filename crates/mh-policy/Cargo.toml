@@ -1,0 +1,8 @@
+[package]
+name = "mh-policy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mh-android.workspace = true
+serde.workspace = true

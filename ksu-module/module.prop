@@ -1,0 +1,6 @@
+id=minharness
+name=MinHarness AI GUI Daemon
+version=v0.1.0
+versionCode=1
+author=MinHarness
+description=Lightweight Rust AI GUI automation harness for rooted Android 16 (KernelSU)
