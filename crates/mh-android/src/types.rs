@@ -443,6 +443,8 @@ pub enum GuiAction {
         command: String,
         #[serde(default)]
         as_root: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        purpose: Option<String>,
     },
     ProbeSystem {
         #[serde(default = "default_probe_scope")]
@@ -482,6 +484,31 @@ pub enum GuiAction {
         #[serde(default)]
         dest_dir: Option<String>,
     },
+    ListSkills {
+        #[serde(default)]
+        query: Option<String>,
+    },
+    LoadSkill {
+        skill_id: String,
+    },
+    SaveSkill {
+        id: String,
+        name: String,
+        description: String,
+        instructions: String,
+        #[serde(default)]
+        triggers: Vec<String>,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        change_note: Option<String>,
+    },
+    RecordSkillLesson {
+        skill_id: String,
+        lesson: String,
+        #[serde(default)]
+        kind: String,
+    },
 }
 
 fn default_probe_scope() -> String {
@@ -501,6 +528,10 @@ impl GuiAction {
                 | GuiAction::DownloadGithubRelease { .. }
                 | GuiAction::ReadNotifications { .. }
                 | GuiAction::Clipboard { .. }
+                | GuiAction::ListSkills { .. }
+                | GuiAction::LoadSkill { .. }
+                | GuiAction::SaveSkill { .. }
+                | GuiAction::RecordSkillLesson { .. }
         )
     }
 
@@ -581,6 +612,12 @@ impl GuiAction {
                 format!("ksumod:{}:{:?}", operation, target)
             }
             GuiAction::DownloadGithubRelease { repo, .. } => format!("gh:{}", repo),
+            GuiAction::ListSkills { query } => format!("skills:list:{:?}", query),
+            GuiAction::LoadSkill { skill_id } => format!("skills:load:{}", skill_id),
+            GuiAction::SaveSkill { id, .. } => format!("skills:save:{}", id),
+            GuiAction::RecordSkillLesson { skill_id, .. } => {
+                format!("skills:lesson:{}", skill_id)
+            }
             GuiAction::AskUser { .. } => "ask_user".to_string(),
             GuiAction::Done { .. } => "done".to_string(),
             GuiAction::Fail { .. } => "fail".to_string(),

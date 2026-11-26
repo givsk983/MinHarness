@@ -399,8 +399,28 @@ for p in /sys/devices/system/cpu/cpufreq/policy*; do
   echo "$(basename "$p"): cpus=$(cat "$p/related_cpus" 2>/dev/null) gov=$(cat "$p/scaling_governor" 2>/dev/null) min=$(cat "$p/cpuinfo_min_freq" 2>/dev/null) max=$(cat "$p/cpuinfo_max_freq" 2>/dev/null)"
   echo "  avail_govs=$(cat "$p/scaling_available_governors" 2>/dev/null)"
   echo "  avail_freqs=$(cat "$p/scaling_available_frequencies" 2>/dev/null)"
+  if [ -d "$p/walt" ]; then
+    walt_vals=""
+    for wf in hispeed_freq hispeed_load pl down_rate_limit_us up_rate_limit_us rtg_boost_freq; do
+      [ -r "$p/walt/$wf" ] && walt_vals="$walt_vals $wf=$(cat "$p/walt/$wf" 2>/dev/null)"
+    done
+    [ -n "$walt_vals" ] && echo "  walt:$walt_vals"
+    echo "  walt_nodes=$(ls "$p/walt" 2>/dev/null | tr '\n' ' ')"
+  fi
 done
-echo "--- GPU DEVFREQ ---"
+if [ -d /proc/sys/walt ]; then
+  echo "--- WALT GLOBAL ---"
+  for wf in sched_upmigrate sched_downmigrate sched_group_upmigrate sched_group_downmigrate sched_boost sched_ravg_window_nr_ticks; do
+    [ -r "/proc/sys/walt/$wf" ] && echo "  $wf=$(cat "/proc/sys/walt/$wf" 2>/dev/null)"
+  done
+fi
+if [ -d /sys/devices/system/cpu/cpu_boost ] || [ -d /sys/kernel/msm_performance/parameters ]; then
+  echo "--- CPU BOOST / MSM_PERF ---"
+  [ -d /sys/devices/system/cpu/cpu_boost ] && echo "  cpu_boost_nodes=$(ls /sys/devices/system/cpu/cpu_boost 2>/dev/null | tr '\n' ' ')"
+  [ -r /sys/devices/system/cpu/cpu_boost/input_boost_freq ] && echo "  input_boost_freq=$(cat /sys/devices/system/cpu/cpu_boost/input_boost_freq 2>/dev/null)"
+  [ -d /sys/kernel/msm_performance/parameters ] && echo "  msm_perf=$(ls /sys/kernel/msm_performance/parameters 2>/dev/null | tr '\n' ' ')"
+fi
+echo "--- GPU DEVFREQ & KGSL ---"
 for g in /sys/class/kgsl/kgsl-3d0/devfreq /sys/class/misc/mali0/device/devfreq/*; do
   if [ -d "$g" ]; then
     echo "gpu_path=$g gov=$(cat "$g/governor" 2>/dev/null) cur=$(cat "$g/cur_freq" 2>/dev/null) min=$(cat "$g/min_freq" 2>/dev/null) max=$(cat "$g/max_freq" 2>/dev/null)"
@@ -408,11 +428,21 @@ for g in /sys/class/kgsl/kgsl-3d0/devfreq /sys/class/misc/mali0/device/devfreq/*
     echo "  avail_freqs=$(cat "$g/available_frequencies" 2>/dev/null)"
   fi
 done
+if [ -d /sys/class/kgsl/kgsl-3d0 ]; then
+  echo "  kgsl: min_pwrlevel=$(cat /sys/class/kgsl/kgsl-3d0/min_pwrlevel 2>/dev/null) max_pwrlevel=$(cat /sys/class/kgsl/kgsl-3d0/max_pwrlevel 2>/dev/null) default_pwrlevel=$(cat /sys/class/kgsl/kgsl-3d0/default_pwrlevel 2>/dev/null) force_clk=$(cat /sys/class/kgsl/kgsl-3d0/force_clk_on 2>/dev/null) idle_timer=$(cat /sys/class/kgsl/kgsl-3d0/idle_timer 2>/dev/null) bus_split=$(cat /sys/class/kgsl/kgsl-3d0/bus_split 2>/dev/null) throttling=$(cat /sys/class/kgsl/kgsl-3d0/throttling 2>/dev/null)"
+fi
+echo "--- IO SCHEDULER ---"
+for d in /sys/block/sda/queue /sys/block/sdb/queue /sys/block/dm-0/queue; do
+  if [ -d "$d" ]; then
+    echo "  $d: sched=$(cat "$d/scheduler" 2>/dev/null) nr_req=$(cat "$d/nr_requests" 2>/dev/null) rq_aff=$(cat "$d/rq_affinity" 2>/dev/null) nomerges=$(cat "$d/nomerges" 2>/dev/null) ra_kb=$(cat "$d/read_ahead_kb" 2>/dev/null)"
+  fi
+done
 echo "--- SCHEDULER & UCLAMP ---"
 for k in /proc/sys/kernel/sched_util_clamp_min /proc/sys/kernel/sched_util_clamp_max /proc/sys/kernel/sched_util_clamp_min_rt_default /dev/cpuctl/top-app/cpu.uclamp.min /dev/cpuctl/top-app/cpu.uclamp.max /dev/cpuctl/foreground/cpu.uclamp.min; do
   [ -r "$k" ] && echo "  $k=$(cat "$k" 2>/dev/null)"
 done
 echo "--- THERMAL ZONES (top 20) ---"
+[ -r /sys/class/thermal/thermal_zone0/policy ] && echo "  thermal_zone0_policy=$(cat /sys/class/thermal/thermal_zone0/policy 2>/dev/null)"
 c=0
 for z in /sys/class/thermal/thermal_zone*; do
   [ -d "$z" ] || continue

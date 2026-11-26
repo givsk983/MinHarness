@@ -1,5 +1,8 @@
 use crate::events::{HarnessEvent, SessionStatus, TimestampedEvent};
-use crate::tools::{build_gui_tools_with_caps, parse_tool_call};
+use crate::skills::{
+    render_catalog_for_prompt, render_skill_for_agent, SaveSkillInput, SkillMeta, SkillStore,
+};
+use crate::tools::{build_gui_tools_full, parse_tool_call};
 use crate::trajectory::{ConversationState, SessionMeta, TrajectoryStore};
 use anyhow::Result;
 use base64::Engine as _;
@@ -8,7 +11,7 @@ use mh_android::{DeviceBackend, GuiAction, UiSnapshot};
 use mh_model::{ChatMessage, DeltaSink, MessageContent, ModelProvider, RetrySink};
 use mh_policy::{PolicyDecision, PolicyEngine, RiskLevel};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{broadcast, oneshot, Mutex};
@@ -17,7 +20,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-fn build_system_prompt(include_shell: bool, enable_vision: bool) -> String {
+fn build_system_prompt(
+    include_shell: bool,
+    enable_vision: bool,
+    skill_catalog: &[SkillMeta],
+) -> String {
     let mut prompt = String::from(
         r#"You are MinHarness, a precise, fast, safety-conscious Android GUI automation harness running natively on an Android device.
 
@@ -54,8 +61,13 @@ Root & KernelSU Power-User Rules:
   1) First call `probe_system(scope="hardware")` to inspect EXACT real CPU policies, frequency tables, governors, GPU devfreq, uclamp, and thermal zones.
   2) Generate a conservative, hardware-matched, bootloop-safe module using `create_ksu_module`: `service.sh` MUST wait until `sys.boot_completed=1`, sleep a few seconds, guard every sysfs write with `[ -w <path> ]`, never block inside `post-fs-data.sh`, and never disable critical thermal safety.
   3) Unless explicitly asked to flash immediately, save the ZIP to `/sdcard/Download/MinHarness/<id>.zip` and report what it tunes; if asked to flash, call `ksu_module(operation="install", target=...)` (human-approved) and remind the user to reboot manually.
-- When installing community modules (Zygisk Next, LSPosed, PlayIntegrityFix, Tricky Store): first call `probe_system(scope="ksu")`, then `download_github_release` + `ksu_module(operation="install", target=...)`. Never auto-reboot."#,
+- When installing community modules (Zygisk Next, LSPosed, PlayIntegrityFix, Tricky Store): first call `probe_system(scope="ksu")`, then `download_github_release` + `ksu_module(operation="install", target=...)`. Never auto-reboot.
+- If you must call `shell` (when `probe_system` does not cover what you need), ALWAYS fill `purpose` with a clear, plain-language explanation in the user's language (default Chinese) stating what the command reads or modifies so the user can decide whether to approve it."#,
         );
+    }
+
+    if !skill_catalog.is_empty() {
+        prompt.push_str(&render_catalog_for_prompt(skill_catalog));
     }
 
     prompt
@@ -92,6 +104,9 @@ pub struct AgentConfig {
     /// Automatic trajectory retention limit (0 = unlimited).
     #[serde(default = "default_max_sessions")]
     pub max_sessions: usize,
+    /// Enable Skill discovery, loading, and self-cultivation tools.
+    #[serde(default = "default_true")]
+    pub enable_skills: bool,
 }
 
 impl Default for AgentConfig {
@@ -107,8 +122,17 @@ impl Default for AgentConfig {
             max_context_chars: default_max_context_chars(),
             max_prompt_tokens: 0,
             max_sessions: default_max_sessions(),
+            enable_skills: true,
         }
     }
+}
+
+/// Optional per-run overrides (session continuation, preloaded skills, or practice-cultivation mode).
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions {
+    pub continue_session_id: Option<String>,
+    pub skill_ids: Vec<String>,
+    pub practice_skill_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,6 +224,7 @@ pub struct AgentRunner {
     model: Arc<dyn ModelProvider>,
     policy: Arc<PolicyEngine>,
     store: TrajectoryStore,
+    skills: Option<SkillStore>,
     approvals: Arc<ApprovalBroker>,
     events_tx: broadcast::Sender<TimestampedEvent>,
 }
@@ -220,9 +245,15 @@ impl AgentRunner {
             model,
             policy,
             store,
+            skills: None,
             approvals,
             events_tx,
         }
+    }
+
+    pub fn with_skills(mut self, skills: SkillStore) -> Self {
+        self.skills = Some(skills);
+        self
     }
 
     async fn emit(&self, session_id: &str, event: HarnessEvent) {
@@ -237,7 +268,8 @@ impl AgentRunner {
 
     /// Run a fresh single-turn session.
     pub async fn run(&self, task: &str, cancel: CancellationToken) -> Result<AgentRunResult> {
-        self.run_with_session(task, None, cancel).await
+        self.run_with_options(task, RunOptions::default(), cancel)
+            .await
     }
 
     /// Run a new session OR continue an existing multi-turn conversation session!
@@ -247,10 +279,38 @@ impl AgentRunner {
         continue_session_id: Option<&str>,
         cancel: CancellationToken,
     ) -> Result<AgentRunResult> {
+        self.run_with_options(
+            task,
+            RunOptions {
+                continue_session_id: continue_session_id.map(String::from),
+                ..Default::default()
+            },
+            cancel,
+        )
+        .await
+    }
+
+    /// Full entry point supporting multi-turn continuation, explicit skill preloading, and practice cultivation.
+    pub async fn run_with_options(
+        &self,
+        task: &str,
+        opts: RunOptions,
+        cancel: CancellationToken,
+    ) -> Result<AgentRunResult> {
         let now = Utc::now();
+        let skills_active = self.cfg.enable_skills && self.skills.is_some();
+        let catalog = if let Some(ref sk) = self.skills.as_ref().filter(|_| skills_active) {
+            sk.list_skills().await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         // Try loading existing conversation state when continuing a session
-        let existing = match continue_session_id.filter(|s| !s.trim().is_empty()) {
+        let existing = match opts
+            .continue_session_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
             Some(sid) => match (
                 self.store.read_meta(sid).await,
                 self.store.load_conversation_state(sid).await,
@@ -312,12 +372,64 @@ impl AgentRunner {
                     },
                 )
                 .await;
-                let sys_prompt =
-                    build_system_prompt(self.cfg.include_shell_tool, self.cfg.enable_vision);
+                let sys_prompt = build_system_prompt(
+                    self.cfg.include_shell_tool,
+                    self.cfg.enable_vision,
+                    &catalog,
+                );
                 (sid, m, vec![ChatMessage::system(sys_prompt)], 0u32)
             };
 
-        let tools = build_gui_tools_with_caps(self.cfg.include_shell_tool, self.cfg.enable_vision);
+        let tools = build_gui_tools_full(
+            self.cfg.include_shell_tool,
+            self.cfg.enable_vision,
+            skills_active,
+        );
+        let mut activated_skill_ids: HashSet<String> = HashSet::new();
+
+        // Preload explicitly selected or practice-mode skills
+        let mut skill_preamble = String::new();
+        if let Some(ref sk_store) = self.skills.as_ref().filter(|_| skills_active) {
+            let mut preload_ids: Vec<String> = opts.skill_ids.clone();
+            if let Some(ref pid) = opts.practice_skill_id {
+                if !pid.trim().is_empty() && !preload_ids.contains(pid) {
+                    preload_ids.push(pid.clone());
+                }
+            }
+            for sid in &preload_ids {
+                if let Ok(skill) = sk_store.get_skill(sid).await {
+                    activated_skill_ids.insert(skill.meta.id.clone());
+                    self.emit(
+                        &session_id,
+                        HarnessEvent::SkillActivated {
+                            step: step_offset,
+                            skill_id: skill.meta.id.clone(),
+                            skill_name: skill.meta.name.clone(),
+                        },
+                    )
+                    .await;
+                    skill_preamble.push_str("\n\n");
+                    skill_preamble.push_str(&render_skill_for_agent(&skill));
+                }
+            }
+            if opts.practice_skill_id.is_some() {
+                skill_preamble.push_str(
+                    "\n\n[Skill Practice Mode]: Follow the preloaded skill carefully. If you encounter any UI change, popup, or pitfall not documented in the skill, call `record_skill_lesson` so this skill learns and levels up.",
+                );
+            } else if preload_ids.is_empty() {
+                let matched = sk_store.match_skills_for_task(task, 3).await;
+                if !matched.is_empty() {
+                    let names: Vec<String> = matched
+                        .iter()
+                        .map(|m| format!("`{}` ({})", m.id, m.name))
+                        .collect();
+                    skill_preamble.push_str(&format!(
+                        "\n\n[Matched Cultivated Skills]: {} — call `load_skill(skill_id)` if relevant before acting.",
+                        names.join(", ")
+                    ));
+                }
+            }
+        }
 
         // Initial observation — graceful degradation if screen is locked/off and root tools are enabled!
         let init_obs_step = step_offset;
@@ -335,6 +447,7 @@ impl AgentRunner {
                         &session_id,
                         &mut meta,
                         &messages,
+                        &activated_skill_ids,
                         SessionStatus::Cancelled,
                         "cancelled during initial observation".to_string(),
                         step_offset,
@@ -356,6 +469,7 @@ impl AgentRunner {
                             &session_id,
                             &mut meta,
                             &messages,
+                            &activated_skill_ids,
                             SessionStatus::Failed,
                             format!("initial screen observation failed: {}", err),
                             step_offset,
@@ -366,8 +480,8 @@ impl AgentRunner {
         };
 
         messages.push(ChatMessage::user(format!(
-            "User Goal: {}\n\nCurrent Screen State:\n{}",
-            task, init_obs_text
+            "User Goal: {}{}\n\nCurrent Screen State:\n{}",
+            task, skill_preamble, init_obs_text
         )));
 
         let mut prev_hash = last_snap.state_hash.clone();
@@ -746,6 +860,234 @@ impl AgentRunner {
                     }
                 }
 
+                // Skill tools handled natively in mh-core (after policy evaluation)
+                match &action {
+                    GuiAction::ListSkills { query } => {
+                        let out = if let Some(ref sk_store) = self.skills {
+                            let all = sk_store.list_skills().await.unwrap_or_default();
+                            let q_lower = query
+                                .as_deref()
+                                .map(|s| s.trim().to_lowercase())
+                                .unwrap_or_default();
+                            let filtered: Vec<_> = all
+                                .into_iter()
+                                .filter(|s| {
+                                    if q_lower.is_empty() {
+                                        true
+                                    } else {
+                                        s.id.to_lowercase().contains(&q_lower)
+                                            || s.name.to_lowercase().contains(&q_lower)
+                                            || s.description.to_lowercase().contains(&q_lower)
+                                            || s.triggers
+                                                .iter()
+                                                .any(|t| t.to_lowercase().contains(&q_lower))
+                                            || s.tags
+                                                .iter()
+                                                .any(|t| t.to_lowercase().contains(&q_lower))
+                                    }
+                                })
+                                .collect();
+                            if filtered.is_empty() {
+                                "No matching skills found.".to_string()
+                            } else {
+                                filtered
+                                    .iter()
+                                    .map(|s| {
+                                        format!(
+                                            "- {} | {} (v{}, {}, enabled={}, uses={}): {} [triggers: {}]",
+                                            s.id,
+                                            s.name,
+                                            s.version,
+                                            s.stage.label_zh(),
+                                            s.enabled,
+                                            s.use_count,
+                                            s.description,
+                                            s.triggers.join(", ")
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            }
+                        } else {
+                            "Skills subsystem is not enabled.".to_string()
+                        };
+                        self.emit(
+                            &session_id,
+                            HarnessEvent::ActionExecuted {
+                                step,
+                                action: action.clone(),
+                                ok: true,
+                                output: out.clone(),
+                                duration_ms: 0,
+                            },
+                        )
+                        .await;
+                        messages.push(ChatMessage::tool_result(&tc.id, out));
+                        continue;
+                    }
+                    GuiAction::LoadSkill { skill_id } => {
+                        let (ok, out) = if let Some(ref sk_store) = self.skills {
+                            match sk_store.get_skill(skill_id).await {
+                                Ok(skill) => {
+                                    activated_skill_ids.insert(skill.meta.id.clone());
+                                    self.emit(
+                                        &session_id,
+                                        HarnessEvent::SkillActivated {
+                                            step,
+                                            skill_id: skill.meta.id.clone(),
+                                            skill_name: skill.meta.name.clone(),
+                                        },
+                                    )
+                                    .await;
+                                    (true, render_skill_for_agent(&skill))
+                                }
+                                Err(err) => (false, format!("Failed to load skill: {}", err)),
+                            }
+                        } else {
+                            (false, "Skills subsystem is not enabled.".to_string())
+                        };
+                        self.emit(
+                            &session_id,
+                            HarnessEvent::ActionExecuted {
+                                step,
+                                action: action.clone(),
+                                ok,
+                                output: out.clone(),
+                                duration_ms: 0,
+                            },
+                        )
+                        .await;
+                        messages.push(ChatMessage::tool_result(&tc.id, out));
+                        continue;
+                    }
+                    GuiAction::SaveSkill {
+                        id,
+                        name,
+                        description,
+                        instructions,
+                        triggers,
+                        tags,
+                        change_note,
+                    } => {
+                        let (ok, out) = if let Some(ref sk_store) = self.skills {
+                            let existed = sk_store.get_skill(id).await.is_ok();
+                            match sk_store
+                                .save_skill(SaveSkillInput {
+                                    id: Some(id.clone()),
+                                    name: name.clone(),
+                                    description: description.clone(),
+                                    instructions: instructions.clone(),
+                                    triggers: triggers.clone(),
+                                    tags: tags.clone(),
+                                    enabled: Some(true),
+                                    change_note: change_note.clone(),
+                                    source_session_id: Some(session_id.clone()),
+                                    bonus_xp: if existed { 20 } else { 25 },
+                                })
+                                .await
+                            {
+                                Ok(saved) => {
+                                    activated_skill_ids.insert(saved.meta.id.clone());
+                                    self.emit(
+                                        &session_id,
+                                        HarnessEvent::SkillCultivated {
+                                            skill_id: saved.meta.id.clone(),
+                                            skill_name: saved.meta.name.clone(),
+                                            version: saved.meta.version,
+                                            action: if existed {
+                                                "evolved".to_string()
+                                            } else {
+                                                "created".to_string()
+                                            },
+                                        },
+                                    )
+                                    .await;
+                                    (
+                                        true,
+                                        format!(
+                                            "Saved skill `{}` ({}) at v{} ({}, XP={}).",
+                                            saved.meta.id,
+                                            saved.meta.name,
+                                            saved.meta.version,
+                                            saved.meta.stage.label_zh(),
+                                            saved.meta.xp
+                                        ),
+                                    )
+                                }
+                                Err(err) => (false, format!("Failed to save skill: {}", err)),
+                            }
+                        } else {
+                            (false, "Skills subsystem is not enabled.".to_string())
+                        };
+                        self.emit(
+                            &session_id,
+                            HarnessEvent::ActionExecuted {
+                                step,
+                                action: action.clone(),
+                                ok,
+                                output: out.clone(),
+                                duration_ms: 0,
+                            },
+                        )
+                        .await;
+                        messages.push(ChatMessage::tool_result(&tc.id, out));
+                        continue;
+                    }
+                    GuiAction::RecordSkillLesson {
+                        skill_id,
+                        lesson,
+                        kind,
+                    } => {
+                        let (ok, out) = if let Some(ref sk_store) = self.skills {
+                            match sk_store
+                                .add_lesson(skill_id, lesson, kind, Some(session_id.clone()))
+                                .await
+                            {
+                                Ok(updated) => {
+                                    self.emit(
+                                        &session_id,
+                                        HarnessEvent::SkillCultivated {
+                                            skill_id: updated.meta.id.clone(),
+                                            skill_name: updated.meta.name.clone(),
+                                            version: updated.meta.version,
+                                            action: "lesson_added".to_string(),
+                                        },
+                                    )
+                                    .await;
+                                    (
+                                        true,
+                                        format!(
+                                            "Recorded lesson on skill `{}` (XP={}, {}).",
+                                            updated.meta.id,
+                                            updated.meta.xp,
+                                            updated.meta.stage.label_zh()
+                                        ),
+                                    )
+                                }
+                                Err(err) => {
+                                    (false, format!("Failed to record lesson: {}", err))
+                                }
+                            }
+                        } else {
+                            (false, "Skills subsystem is not enabled.".to_string())
+                        };
+                        self.emit(
+                            &session_id,
+                            HarnessEvent::ActionExecuted {
+                                step,
+                                action: action.clone(),
+                                ok,
+                                output: out.clone(),
+                                duration_ms: 0,
+                            },
+                        )
+                        .await;
+                        messages.push(ChatMessage::tool_result(&tc.id, out));
+                        continue;
+                    }
+                    _ => {}
+                }
+
                 // On-demand visual screenshot inspection
                 if let GuiAction::InspectVisual { ref reason } = action {
                     let t_vis = Instant::now();
@@ -985,6 +1327,7 @@ impl AgentRunner {
             &session_id,
             &mut meta,
             &messages,
+            &activated_skill_ids,
             final_status,
             final_summary,
             total_steps,
@@ -997,6 +1340,7 @@ impl AgentRunner {
         session_id: &str,
         meta: &mut SessionMeta,
         messages: &[ChatMessage],
+        activated_skill_ids: &HashSet<String>,
         final_status: SessionStatus,
         final_summary: String,
         total_steps: u32,
@@ -1006,6 +1350,14 @@ impl AgentRunner {
         meta.updated_at = Utc::now();
         meta.total_steps = total_steps;
         let _ = self.store.write_meta(meta).await;
+
+        // Reward XP & track real-world success rate for any cultivated skill used during this run
+        if let Some(ref sk_store) = self.skills {
+            let succeeded = final_status == SessionStatus::Completed;
+            for sid in activated_skill_ids {
+                let _ = sk_store.record_run_outcome(sid, succeeded, session_id).await;
+            }
+        }
 
         // Save multi-turn conversation checkpoint (strip base64 image blobs so state.json stays tiny)
         let slim_messages = strip_images_for_checkpoint(messages);

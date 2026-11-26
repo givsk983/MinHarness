@@ -951,14 +951,18 @@ impl DeviceBackend for ShellDeviceBackend {
                 sleep(Duration::from_secs_f32(clamped)).await;
                 Ok(format!("waited {:.1}s", clamped))
             }
-            GuiAction::Shell { command, as_root } => {
+            GuiAction::Shell {
+                command,
+                as_root,
+                ..
+            } => {
                 let out = self.exec_text_timeout(command, *as_root, 60).await?;
                 Ok(clip_utf8_output(&out, 6000))
             }
             GuiAction::ProbeSystem { scope } => {
                 let script = build_probe_script(scope);
                 let out = self.exec_text_timeout(&script, true, 30).await?;
-                Ok(clip_utf8_output(&out, 7500))
+                Ok(clip_utf8_output(&out, 9500))
             }
             GuiAction::CreateKsuModule {
                 id,
@@ -1061,6 +1065,12 @@ impl DeviceBackend for ShellDeviceBackend {
                     if sha.is_empty() { "(unavailable)" } else { &sha },
                     verify_note
                 ))
+            }
+            GuiAction::ListSkills { .. }
+            | GuiAction::LoadSkill { .. }
+            | GuiAction::SaveSkill { .. }
+            | GuiAction::RecordSkillLesson { .. } => {
+                Ok("skill actions are handled by mh-core AgentRunner".to_string())
             }
             GuiAction::AskUser { reason } => Ok(format!("asked user: {}", reason)),
             GuiAction::Done { summary } => Ok(format!("done: {}", summary)),

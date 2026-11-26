@@ -35,10 +35,10 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Consumer-grade conversational mobile AI interface inspired by ChatGPT / Claude / Gemini.
@@ -48,9 +48,8 @@ public class MainActivity extends Activity {
     private static final int REQ_NOTIF = 2002;
 
     private final ExecutorService io = Executors.newFixedThreadPool(4);
-    private final ExecutorService sseExecutor = Executors.newSingleThreadExecutor();
-    private final AtomicBoolean sseRunning = new AtomicBoolean(true);
     private final List<Bitmap> trackedBitmaps = new ArrayList<>();
+    private final HashSet<String> appliedEventKeys = new HashSet<>();
 
     // Top bar
     private View statusDot;
@@ -68,6 +67,7 @@ public class MainActivity extends Activity {
     private EditText composerInput;
     private TextView modeChip;
     private TextView thinkingChip;
+    private TextView skillChip;
     private TextView overlayChip;
     private FrameLayout sendBtnCircle;
     private ImageView sendBtnIcon;
@@ -83,12 +83,40 @@ public class MainActivity extends Activity {
 
     // Active turn state
     private AssistantTurnView activeTurn;
+    private boolean activeTurnHasEvents = false;
+    private volatile boolean initialBootDone = false;
+    private volatile boolean taskLaunchInFlight = false;
+    private volatile String pendingLaunchTask = null;
+    private boolean sseListenerRegistered = false;
     private boolean daemonAlive = false;
     private boolean taskRunning = false;
+    private final HarnessApi.EventCallback sseListener = new HarnessApi.EventCallback() {
+        @Override
+        public void onConnectionState(boolean connected) {
+            daemonAlive = connected;
+            if (connected) {
+                io.execute(MainActivity.this::syncDaemonState);
+            } else {
+                updateEngineStatus(false, "正在重连本机引擎…");
+            }
+        }
+
+        @Override
+        public void onEvent(JSONObject ev) {
+            runOnUiThread(() -> handleLiveEvent(ev));
+        }
+    };
+    private String currentProviderId = "deepseek";
+    private String currentProviderName = "DeepSeek";
     private String currentModel = "deepseek-flash";
     private String currentThinking = "high";
     private String currentMode = "safe_gui";
     private String activeSessionId = null;
+    private JSONArray cachedProviders = new JSONArray();
+    private String cachedCodexAuthPath = "";
+    private JSONArray cachedSkills = new JSONArray();
+    private String selectedSkillId = null;
+    private String selectedSkillName = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -96,6 +124,8 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         HarnessApi.setAuthToken(DaemonManager.getOrCreateAuthToken(this));
         if (savedInstanceState != null) {
+            currentProviderId = savedInstanceState.getString("currentProviderId", currentProviderId);
+            currentProviderName = savedInstanceState.getString("currentProviderName", currentProviderName);
             currentModel = savedInstanceState.getString("currentModel", currentModel);
             currentThinking = savedInstanceState.getString("currentThinking", currentThinking);
             currentMode = savedInstanceState.getString("currentMode", currentMode);
@@ -116,6 +146,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
+        outState.putString("currentProviderId", currentProviderId);
+        outState.putString("currentProviderName", currentProviderName);
         outState.putString("currentModel", currentModel);
         outState.putString("currentThinking", currentThinking);
         outState.putString("currentMode", currentMode);
@@ -124,10 +156,23 @@ public class MainActivity extends Activity {
         }
     }
 
+    public static volatile boolean isInForeground = false;
+
     @Override
     protected void onResume() {
         super.onResume();
+        isInForeground = true;
         syncOverlayIndicators();
+        if (initialBootDone) {
+            HarnessEventHub.ensureHealthy();
+            io.execute(this::syncDaemonState);
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        isInForeground = false;
+        super.onPause();
     }
 
     @Override
@@ -141,8 +186,10 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        sseRunning.set(false);
-        sseExecutor.shutdownNow();
+        if (sseListenerRegistered) {
+            HarnessEventHub.removeListener(sseListener);
+            sseListenerRegistered = false;
+        }
         io.shutdownNow();
         recycleTrackedBitmaps();
         super.onDestroy();
@@ -469,9 +516,15 @@ public class MainActivity extends Activity {
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
 
+        HorizontalScrollView chipScroll = new HorizontalScrollView(this);
+        chipScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout chipRow = new LinearLayout(this);
+        chipRow.setOrientation(LinearLayout.HORIZONTAL);
+        chipRow.setGravity(Gravity.CENTER_VERTICAL);
+
         modeChip = Theme.pillChip(this, "安全模式", Theme.SURFACE_2, 0, Theme.TEXT_SOFT);
         modeChip.setOnClickListener(v -> openModelModeSheet());
-        bar.addView(modeChip);
+        chipRow.addView(modeChip);
 
         thinkingChip = Theme.pillChip(this, "思考:深", Theme.SURFACE_2, Theme.BRAND, Theme.BRAND);
         thinkingChip.setOnClickListener(v -> openModelModeSheet());
@@ -479,7 +532,15 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
         tcLp.leftMargin = Theme.dp(this, 6);
-        bar.addView(thinkingChip, tcLp);
+        chipRow.addView(thinkingChip, tcLp);
+
+        skillChip = Theme.pillChip(this, "Skill", Theme.SURFACE_2, 0, Theme.TEXT_SOFT);
+        skillChip.setOnClickListener(v -> openSkillsHub());
+        LinearLayout.LayoutParams skLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        skLp.leftMargin = Theme.dp(this, 6);
+        chipRow.addView(skillChip, skLp);
 
         overlayChip = Theme.pillChip(this, "悬浮控", Theme.SURFACE_2, 0, Theme.MUTED);
         overlayChip.setOnClickListener(v -> toggleOverlay());
@@ -487,10 +548,12 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
         ocLp.leftMargin = Theme.dp(this, 6);
-        bar.addView(overlayChip, ocLp);
+        chipRow.addView(overlayChip, ocLp);
 
-        View spacer = new View(this);
-        bar.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+        chipScroll.addView(chipRow);
+        LinearLayout.LayoutParams csLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        csLp.rightMargin = Theme.dp(this, 8);
+        bar.addView(chipScroll, csLp);
 
         // Iconic circular white Send / Stop button
         sendBtnCircle = new FrameLayout(this);
@@ -571,6 +634,24 @@ public class MainActivity extends Activity {
         divLp.topMargin = Theme.dp(this, 10);
         divLp.bottomMargin = Theme.dp(this, 12);
         panel.addView(div, divLp);
+
+        // Quick Skill Workshop entry in drawer
+        TextView skillDrawerBtn = new TextView(this);
+        skillDrawerBtn.setText("🌱  Skill 工坊与自主培养");
+        skillDrawerBtn.setTextColor(Theme.TEXT);
+        skillDrawerBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        skillDrawerBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        skillDrawerBtn.setBackground(Theme.rounded(this, Theme.SURFACE, Theme.HAIRLINE, 14));
+        skillDrawerBtn.setPadding(Theme.dp(this, 14), Theme.dp(this, 11), Theme.dp(this, 14), Theme.dp(this, 11));
+        skillDrawerBtn.setOnClickListener(v -> {
+            closeDrawer();
+            openSkillsHub();
+        });
+        LinearLayout.LayoutParams sdLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        sdLp.bottomMargin = Theme.dp(this, 8);
+        panel.addView(skillDrawerBtn, sdLp);
 
         // Single clean Settings hub entry at drawer footer (all non-chat features live inside Settings)
         LinearLayout settingsEntry = new LinearLayout(this);
@@ -675,6 +756,9 @@ public class MainActivity extends Activity {
         }
         activeSessionId = null;
         activeTurn = null;
+        activeTurnHasEvents = false;
+        pendingLaunchTask = null;
+        appliedEventKeys.clear();
         chatContainer.removeAllViews();
         recycleTrackedBitmaps();
         chatScroll.setVisibility(View.GONE);
@@ -708,8 +792,20 @@ public class MainActivity extends Activity {
                 if (!HarnessApi.isAlive()) {
                     updateEngineStatus(false, "正在拉起本机 Rust Root 引擎…");
                     DaemonManager.startDaemon(this);
+                } else {
+                    try {
+                        JSONObject st = HarnessApi.getStatus();
+                        boolean isRunning = st.optBoolean("running", false);
+                        if (!isRunning && DaemonManager.isRunningDaemonOutdated(this, st)) {
+                            updateEngineStatus(false, "检测到新版引擎，正在自动重启…");
+                            DaemonManager.startDaemon(this);
+                            HarnessEventHub.forceReconnect();
+                        }
+                    } catch (Exception ignored) {
+                    }
                 }
                 syncDaemonState();
+                initialBootDone = true;
                 startSseListener();
             } catch (Exception e) {
                 updateEngineStatus(false, "需要 KernelSU 授权 Root（点左上角菜单重启）");
@@ -722,6 +818,7 @@ public class MainActivity extends Activity {
             try {
                 updateEngineStatus(false, "正在重启引擎…");
                 String msg = DaemonManager.startDaemon(this);
+                HarnessEventHub.forceReconnect();
                 syncDaemonState();
                 runOnUiThread(() -> toast(msg));
             } catch (Exception e) {
@@ -736,29 +833,54 @@ public class MainActivity extends Activity {
             JSONObject status = HarnessApi.getStatus();
             JSONObject devResp = HarnessApi.getDevice();
             JSONObject dev = devResp.optJSONObject("device");
+            try {
+                JSONObject provResp = HarnessApi.listProviders();
+                if (provResp.optJSONArray("providers") != null) {
+                    cachedProviders = provResp.getJSONArray("providers");
+                }
+                cachedCodexAuthPath = provResp.optString("codex_auth_path", "");
+            } catch (Exception ignored) {
+            }
+            try {
+                cachedSkills = HarnessApi.listSkills();
+            } catch (Exception ignored) {
+            }
             daemonAlive = true;
+            currentProviderId = status.optString("active_provider", currentProviderId);
+            currentProviderName = status.optString("active_provider_name", currentProviderName);
             currentModel = status.optString("model", "deepseek-flash");
             currentThinking = status.optString("reasoning_effort", "high");
             currentMode = status.optString("mode", "safe_gui");
             boolean hasKey = status.optBoolean("has_api_key", false);
             boolean running = status.optBoolean("running", false);
             String runningSid = status.optString("active_session_id", "");
+            String lastSid = status.optString("last_session_id", "");
 
             String devLine = dev != null
                 ? dev.optString("model") + " · Android " + dev.optString("android_version")
                     + (dev.optBoolean("is_root_available") ? " · Root 已就绪" : " · Shell 模式")
                     + (dev.optBoolean("dex_bridge_active") ? " · 高速桥接" : "")
-                    + (hasKey ? "" : " · 未配置 API Key")
+                    + (hasKey ? "" : " · 未配置凭证")
                 : "本机 Rust 引擎在线";
 
             updateEngineStatus(hasKey, devLine);
             runOnUiThread(() -> {
                 refreshModelModePills();
-                setTaskRunning(running);
-                // Re-hydrate active running session if UI reconnected/recreated mid-task
-                if (running && activeTurn == null && !runningSid.isEmpty() && !"null".equals(runningSid)) {
-                    activeSessionId = runningSid;
-                    hydrateLiveSession(runningSid);
+                if (!taskLaunchInFlight) {
+                    setTaskRunning(running);
+                    // Re-hydrate active running session if UI reconnected/recreated mid-task or missed events
+                    if (running && !runningSid.isEmpty() && !"null".equals(runningSid)) {
+                        if (activeTurn == null || !runningSid.equals(activeSessionId) || !activeTurnHasEvents) {
+                            activeSessionId = runningSid;
+                            hydrateLiveSession(runningSid, true);
+                        }
+                    } else if (!running && activeTurn != null) {
+                        // Task already finished while SSE was paused/reconnecting: reconcile from saved session events
+                        String candidateSid = (activeSessionId != null && !activeSessionId.isEmpty() && !"null".equals(activeSessionId))
+                            ? activeSessionId
+                            : lastSid;
+                        reconcileFinishedTurn(candidateSid, pendingLaunchTask);
+                    }
                 }
                 JSONArray pending = status.optJSONArray("pending_approvals");
                 if (pending != null && pending.length() > 0) {
@@ -785,12 +907,20 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void hydrateLiveSession(String sessionId) {
+    private void hydrateLiveSession(String sessionId, boolean replaceStuckTurn) {
         io.execute(() -> {
             try {
                 JSONArray events = HarnessApi.loadSessionEvents(sessionId);
+                if (events.length() == 0) return;
                 runOnUiThread(() -> {
-                    if (activeTurn != null) return;
+                    if (!replaceStuckTurn && activeTurn != null) return;
+                    if (replaceStuckTurn && activeTurn != null && activeTurnHasEvents && sessionId.equals(activeSessionId)) {
+                        return;
+                    }
+                    activeSessionId = sessionId;
+                    activeTurn = null;
+                    activeTurnHasEvents = false;
+                    appliedEventKeys.clear();
                     chatContainer.removeAllViews();
                     recycleTrackedBitmaps();
                     showChatLayer();
@@ -805,23 +935,71 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void startSseListener() {
-        sseExecutor.execute(() -> HarnessApi.streamEvents(new HarnessApi.EventCallback() {
-            @Override
-            public void onConnectionState(boolean connected) {
-                daemonAlive = connected;
-                if (connected) {
-                    syncDaemonState();
-                } else {
-                    updateEngineStatus(false, "正在重连本机引擎…");
+    private void reconcileFinishedTurn(String candidateSid, String expectedTask) {
+        io.execute(() -> {
+            try {
+                String sid = (candidateSid != null && !candidateSid.isEmpty() && !"null".equals(candidateSid))
+                    ? candidateSid
+                    : "";
+                if (sid.isEmpty()) {
+                    JSONArray sessions = HarnessApi.listSessions();
+                    if (sessions.length() > 0) {
+                        JSONObject latest = sessions.optJSONObject(0);
+                        if (latest != null) {
+                            String latestTask = latest.optString("task", "");
+                            if (expectedTask == null || expectedTask.isEmpty() || expectedTask.equals(latestTask)) {
+                                sid = latest.optString("session_id", "");
+                            }
+                        }
+                    }
                 }
-            }
+                if (sid.isEmpty()) return;
 
-            @Override
-            public void onEvent(JSONObject ev) {
-                runOnUiThread(() -> handleLiveEvent(ev));
+                JSONArray events = HarnessApi.loadSessionEvents(sid);
+                if (events.length() == 0) return;
+
+                boolean matches = sid.equals(activeSessionId) || expectedTask == null || expectedTask.isEmpty();
+                if (!matches) {
+                    for (int i = 0; i < events.length(); i++) {
+                        JSONObject ev = events.optJSONObject(i);
+                        if (ev == null) continue;
+                        String t = ev.optString("type");
+                        if (("session_started".equals(t) || "turn_started".equals(t))
+                            && expectedTask.equals(ev.optString("task", ""))) {
+                            matches = true;
+                            break;
+                        }
+                    }
+                }
+                if (!matches) return;
+
+                final String finalSid = sid;
+                runOnUiThread(() -> {
+                    if (activeTurn == null) return;
+                    activeSessionId = finalSid;
+                    activeTurn = null;
+                    activeTurnHasEvents = false;
+                    pendingLaunchTask = null;
+                    appliedEventKeys.clear();
+                    chatContainer.removeAllViews();
+                    recycleTrackedBitmaps();
+                    showChatLayer();
+                    for (int i = 0; i < events.length(); i++) {
+                        JSONObject ev = events.optJSONObject(i);
+                        if (ev != null) applyEventToChat(ev, finalSid, true);
+                    }
+                    setTaskRunning(false);
+                    scrollToBottom();
+                });
+            } catch (Exception ignored) {
             }
-        }, sseRunning));
+        });
+    }
+
+    private void startSseListener() {
+        if (sseListenerRegistered) return;
+        sseListenerRegistered = true;
+        HarnessEventHub.addListener(sseListener);
     }
 
     private void updateEngineStatus(boolean healthy, String subtitle) {
@@ -839,6 +1017,10 @@ public class MainActivity extends Activity {
     private String formatModelDisplay(String m) {
         if ("deepseek-flash".equals(m) || "deepseek-v4-flash".equals(m)) return "DeepSeek V4 Flash";
         if ("deepseek-v4-pro".equals(m)) return "DeepSeek V4 Pro";
+        String shortProv = UiSheets.shortProviderLabel(currentProviderName);
+        if (shortProv != null && !shortProv.isEmpty() && !m.toLowerCase().startsWith(shortProv.toLowerCase())) {
+            return shortProv + " · " + m;
+        }
         return m;
     }
 
@@ -876,6 +1058,21 @@ public class MainActivity extends Activity {
                 99
             ));
         }
+        if (skillChip != null) {
+            boolean hasSel = selectedSkillId != null && !selectedSkillId.isEmpty();
+            String label = hasSel
+                ? ("🌱 " + (selectedSkillName != null ? selectedSkillName : selectedSkillId))
+                : ("🌱 Skill" + (cachedSkills.length() > 0 ? ("·" + cachedSkills.length()) : ""));
+            if (label.length() > 14) label = label.substring(0, 13) + "…";
+            skillChip.setText(label);
+            skillChip.setTextColor(hasSel ? Theme.BRAND : Theme.TEXT_SOFT);
+            skillChip.setBackground(Theme.rounded(
+                this,
+                hasSel ? Theme.GREEN_BG : Theme.SURFACE_2,
+                hasSel ? Theme.BRAND : 0,
+                99
+            ));
+        }
     }
 
     private void updateSendButtonState() {
@@ -906,6 +1103,10 @@ public class MainActivity extends Activity {
     // === Actions ===
 
     private void sendTask(String task) {
+        sendTaskWithPractice(task, null);
+    }
+
+    private void sendTaskWithPractice(String task, String practiceSkillId) {
         if (!daemonAlive) {
             toast("本机引擎未就绪，请打开左侧菜单点「重启」");
             return;
@@ -917,30 +1118,64 @@ public class MainActivity extends Activity {
         showChatLayer();
         appendUserBubble(task);
         activeTurn = appendAssistantTurn();
-        activeTurn.setRunningStatus("正在连接 DeepSeek 并感知屏幕…");
+        activeTurnHasEvents = false;
+        pendingLaunchTask = task;
+        taskLaunchInFlight = true;
+        activeTurn.setRunningStatus("正在连接 " + UiSheets.shortProviderLabel(currentProviderName) + " 并感知屏幕…");
         setTaskRunning(true);
         scrollToBottom();
+
+        HarnessEventHub.ensureHealthy();
 
         // Auto-open floating orb if overlay permission is already granted so user can watch/stop in other apps
         if (!FloatingControlService.isRunning && Settings.canDrawOverlays(this)) {
             startOverlayService();
         }
 
+        final AssistantTurnView launchedTurn = activeTurn;
         final String continueSid = activeSessionId;
+        final String chosenSkillId = selectedSkillId;
         io.execute(() -> {
             try {
-                JSONObject r = HarnessApi.startTask(task, currentModel, currentMode, currentThinking, continueSid);
+                JSONObject r = HarnessApi.startTask(
+                    task,
+                    currentProviderId,
+                    currentModel,
+                    currentMode,
+                    currentThinking,
+                    continueSid,
+                    chosenSkillId,
+                    practiceSkillId
+                );
+                taskLaunchInFlight = false;
                 if (!r.optBoolean("ok", false)) {
                     String err = r.optString("error", "启动失败");
                     runOnUiThread(() -> {
                         setTaskRunning(false);
-                        if (activeTurn != null) activeTurn.finishError(err);
+                        pendingLaunchTask = null;
+                        if (activeTurn != null) {
+                            activeTurn.finishError(err);
+                            activeTurn = null;
+                        }
                     });
+                } else {
+                    // Safety net: if SSE was momentarily reconnecting and missed initial events, reconcile automatically
+                    chatScroll.postDelayed(() -> {
+                        if (activeTurn == launchedTurn && !activeTurnHasEvents && !taskLaunchInFlight) {
+                            HarnessEventHub.ensureHealthy();
+                            io.execute(this::syncDaemonState);
+                        }
+                    }, 3500);
                 }
             } catch (Exception e) {
+                taskLaunchInFlight = false;
                 runOnUiThread(() -> {
                     setTaskRunning(false);
-                    if (activeTurn != null) activeTurn.finishError("无法连接本机引擎：" + e.getMessage());
+                    pendingLaunchTask = null;
+                    if (activeTurn != null) {
+                        activeTurn.finishError("无法连接本机引擎：" + e.getMessage());
+                        activeTurn = null;
+                    }
                 });
             }
         });
@@ -996,37 +1231,409 @@ public class MainActivity extends Activity {
     }
 
     private void openModelModeSheet() {
-        UiSheets.showModelModeSheet(this, currentModel, currentThinking, currentMode, new UiSheets.ModelModeCallback() {
+        io.execute(() -> {
+            try {
+                JSONObject provResp = HarnessApi.listProviders();
+                if (provResp.optJSONArray("providers") != null) {
+                    cachedProviders = provResp.getJSONArray("providers");
+                }
+                cachedCodexAuthPath = provResp.optString("codex_auth_path", "");
+            } catch (Exception ignored) {
+            }
+            runOnUiThread(() -> UiSheets.showModelModeSheet(
+                this,
+                cachedProviders,
+                currentProviderId,
+                currentModel,
+                currentThinking,
+                currentMode,
+                new UiSheets.ModelModeCallback() {
+                    @Override
+                    public void onSelected(String providerId, String model, String mode, String thinkingEffort) {
+                        currentProviderId = providerId;
+                        currentModel = model;
+                        currentMode = mode;
+                        currentThinking = thinkingEffort;
+                        // Resolve display name from cache
+                        for (int i = 0; i < cachedProviders.length(); i++) {
+                            JSONObject p = cachedProviders.optJSONObject(i);
+                            if (p != null && providerId.equals(p.optString("id"))) {
+                                currentProviderName = p.optString("name", providerId);
+                                break;
+                            }
+                        }
+                        refreshModelModePills();
+                        io.execute(() -> {
+                            try {
+                                HarnessApi.switchProvider(providerId, model, thinkingEffort);
+                                HarnessApi.saveConfig(null, null, null, mode, null, null);
+                                syncDaemonState();
+                            } catch (Exception ignored) {
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onThinkingChanged(String thinkingEffort) {
+                        currentThinking = thinkingEffort;
+                        refreshModelModePills();
+                        io.execute(() -> {
+                            try {
+                                HarnessApi.saveConfig(null, null, null, null, null, null, null, null, thinkingEffort);
+                            } catch (Exception ignored) {
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onOpenProviderManager() {
+                        openProviderManager();
+                    }
+
+                    @Override
+                    public void onOpenFullSettings() {
+                        openFullSettings();
+                    }
+                }
+            ));
+        });
+    }
+
+    private void openProviderManager() {
+        io.execute(() -> {
+            try {
+                JSONObject r = HarnessApi.listProviders();
+                if (r.optJSONArray("providers") != null) {
+                    cachedProviders = r.getJSONArray("providers");
+                }
+                cachedCodexAuthPath = r.optString("codex_auth_path", "");
+            } catch (Exception ignored) {
+            }
+            runOnUiThread(() -> FeatureSheets.showProviderManagerSheet(
+                this,
+                cachedProviders,
+                currentProviderId,
+                cachedCodexAuthPath,
+                new FeatureSheets.ProviderManagerCallback() {
+                    @Override
+                    public void onEditProvider(JSONObject provider) {
+                        openProviderEditor(provider);
+                    }
+
+                    @Override
+                    public void onAddCustomProvider() {
+                        openProviderEditor(null);
+                    }
+
+                    @Override
+                    public void onImportCodexAuto() {
+                        io.execute(() -> {
+                            try {
+                                JSONObject res = HarnessApi.importCodexAuth(null, null, true);
+                                if (res.optBoolean("ok", false)) {
+                                    syncDaemonState();
+                                    runOnUiThread(() -> toast("已导入本机 Codex OAuth 并切换！"));
+                                } else {
+                                    runOnUiThread(() -> toast("导入失败: " + res.optString("error")));
+                                }
+                            } catch (Exception e) {
+                                runOnUiThread(() -> toast("导入失败: " + e.getMessage()));
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onImportCodexRaw(String rawJson) {
+                        io.execute(() -> {
+                            try {
+                                JSONObject res = HarnessApi.importCodexAuth(rawJson, null, true);
+                                if (res.optBoolean("ok", false)) {
+                                    syncDaemonState();
+                                    runOnUiThread(() -> toast("Codex 凭证导入成功并已切换！"));
+                                } else {
+                                    runOnUiThread(() -> toast("导入失败: " + res.optString("error")));
+                                }
+                            } catch (Exception e) {
+                                runOnUiThread(() -> toast("导入失败: " + e.getMessage()));
+                            }
+                        });
+                    }
+                }
+            ));
+        });
+    }
+
+    private void openProviderEditor(JSONObject providerOrNull) {
+        FeatureSheets.showProviderEditSheet(this, providerOrNull, new FeatureSheets.ProviderEditCallback() {
             @Override
-            public void onSelected(String model, String mode, String thinkingEffort) {
-                currentModel = model;
-                currentMode = mode;
-                currentThinking = thinkingEffort;
-                refreshModelModePills();
+            public void onSave(JSONObject payload, boolean setActive) {
                 io.execute(() -> {
                     try {
-                        HarnessApi.saveConfig(null, model, null, mode, null, null, null, null, thinkingEffort);
-                    } catch (Exception ignored) {
+                        JSONObject res = HarnessApi.saveProvider(payload);
+                        if (res.optBoolean("ok", false)) {
+                            syncDaemonState();
+                            runOnUiThread(() -> toast(setActive ? "已保存并切换 AI 接入" : "AI 接入已保存"));
+                        } else {
+                            runOnUiThread(() -> toast("保存失败: " + res.optString("error")));
+                        }
+                    } catch (Exception e) {
+                        runOnUiThread(() -> toast("保存失败: " + e.getMessage()));
                     }
                 });
             }
 
             @Override
-            public void onThinkingChanged(String thinkingEffort) {
-                currentThinking = thinkingEffort;
-                refreshModelModePills();
+            public void onFetchModels(String providerId, EditText modelsEt) {
+                toast("正在在线拉取模型列表…");
                 io.execute(() -> {
                     try {
-                        HarnessApi.saveConfig(null, null, null, null, null, null, null, null, thinkingEffort);
-                    } catch (Exception ignored) {
+                        JSONObject res = HarnessApi.fetchProviderModels(providerId);
+                        if (res.optBoolean("ok", false) && res.optJSONArray("models") != null) {
+                            JSONArray arr = res.getJSONArray("models");
+                            StringBuilder sb = new StringBuilder();
+                            for (int i = 0; i < arr.length(); i++) {
+                                if (i > 0) sb.append(", ");
+                                sb.append(arr.optString(i));
+                            }
+                            runOnUiThread(() -> {
+                                modelsEt.setText(sb.toString());
+                                toast("成功拉取 " + arr.length() + " 个模型");
+                            });
+                        } else {
+                            runOnUiThread(() -> toast("拉取失败: " + res.optString("error")));
+                        }
+                    } catch (Exception e) {
+                        runOnUiThread(() -> toast("拉取失败: " + e.getMessage()));
                     }
                 });
             }
 
             @Override
-            public void onOpenFullSettings() {
-                openFullSettings();
+            public void onDelete(String providerId) {
+                io.execute(() -> {
+                    try {
+                        JSONObject res = HarnessApi.deleteProvider(providerId);
+                        if (res.optBoolean("ok", false)) {
+                            syncDaemonState();
+                            runOnUiThread(() -> toast("已删除 AI 接入"));
+                        } else {
+                            runOnUiThread(() -> toast("删除失败: " + res.optString("error")));
+                        }
+                    } catch (Exception e) {
+                        runOnUiThread(() -> toast("删除失败: " + e.getMessage()));
+                    }
+                });
             }
+        });
+    }
+
+    private void openSkillsHub() {
+        io.execute(() -> {
+            try {
+                cachedSkills = HarnessApi.listSkills();
+            } catch (Exception ignored) {
+            }
+            runOnUiThread(() -> {
+                refreshModelModePills();
+                FeatureSheets.showSkillsHubSheet(this, cachedSkills, selectedSkillId, new FeatureSheets.SkillsHubCallback() {
+                    @Override
+                    public void onSelectSkillForChat(String skillId, String skillName) {
+                        selectedSkillId = skillId;
+                        selectedSkillName = skillName;
+                        refreshModelModePills();
+                        toast(skillId != null ? ("已选用技能：" + skillName) : "已恢复自动匹配 Skill");
+                    }
+
+                    @Override
+                    public void onOpenSkillDetail(String skillId) {
+                        openSkillDetail(skillId);
+                    }
+
+                    @Override
+                    public void onOpenCultivateNew() {
+                        openSkillCultivate(null);
+                    }
+
+                    @Override
+                    public void onOpenManualEditor(JSONObject existingOrNull, String instOrNull) {
+                        openSkillEditor(existingOrNull, instOrNull);
+                    }
+
+                    @Override
+                    public void onImportSkillMd(String rawMd) {
+                        io.execute(() -> {
+                            try {
+                                JSONObject res = HarnessApi.importSkillMd(rawMd, null);
+                                if (res.optBoolean("ok", false)) {
+                                    cachedSkills = HarnessApi.listSkills();
+                                    runOnUiThread(() -> {
+                                        refreshModelModePills();
+                                        toast("导入 SKILL.md 成功！");
+                                    });
+                                } else {
+                                    runOnUiThread(() -> toast("导入失败: " + res.optString("error")));
+                                }
+                            } catch (Exception e) {
+                                runOnUiThread(() -> toast("导入失败: " + e.getMessage()));
+                            }
+                        });
+                    }
+                });
+            });
+        });
+    }
+
+    private void openSkillDetail(String skillId) {
+        io.execute(() -> {
+            try {
+                JSONObject res = HarnessApi.getSkill(skillId);
+                if (!res.optBoolean("ok", false)) {
+                    runOnUiThread(() -> toast("加载 Skill 失败: " + res.optString("error")));
+                    return;
+                }
+                JSONObject meta = res.getJSONObject("skill");
+                String inst = res.optString("instructions", "");
+                String md = res.optString("skill_md", "");
+                runOnUiThread(() -> FeatureSheets.showSkillDetailSheet(this, meta, inst, md, new FeatureSheets.SkillDetailCallback() {
+                    @Override
+                    public void onPracticeSkill(String sid, String sname) {
+                        startNewChat();
+                        sendTaskWithPractice("按照技能「" + sname + "」执行一次实战演练验证", sid);
+                    }
+
+                    @Override
+                    public void onEvolveWithFeedback(String sid, String feedback) {
+                        toast("🌱 AI 正在吸收反馈并进化此 Skill…");
+                        io.execute(() -> {
+                            try {
+                                JSONObject req = new JSONObject();
+                                req.put("target_skill_id", sid);
+                                req.put("goal", feedback);
+                                JSONObject r = HarnessApi.cultivateSkill(req);
+                                if (r.optBoolean("ok", false)) {
+                                    cachedSkills = HarnessApi.listSkills();
+                                    JSONObject sk = r.optJSONObject("skill");
+                                    runOnUiThread(() -> {
+                                        refreshModelModePills();
+                                        toast("已进化至 v" + (sk != null ? sk.optInt("version", 2) : 2) + "！");
+                                        openSkillDetail(sid);
+                                    });
+                                } else {
+                                    runOnUiThread(() -> toast("进化失败: " + r.optString("error")));
+                                }
+                            } catch (Exception e) {
+                                runOnUiThread(() -> toast("进化失败: " + e.getMessage()));
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onEditSkill(JSONObject skillMeta, String instructions) {
+                        openSkillEditor(skillMeta, instructions);
+                    }
+
+                    @Override
+                    public void onToggleEnabled(String sid, boolean enabled) {
+                        io.execute(() -> {
+                            try {
+                                HarnessApi.toggleSkill(sid, enabled);
+                                cachedSkills = HarnessApi.listSkills();
+                                runOnUiThread(() -> {
+                                    refreshModelModePills();
+                                    toast(enabled ? "已启用 Skill" : "已停用 Skill");
+                                });
+                            } catch (Exception e) {
+                                runOnUiThread(() -> toast("操作失败: " + e.getMessage()));
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onDeleteSkill(String sid) {
+                        io.execute(() -> {
+                            try {
+                                HarnessApi.deleteSkill(sid);
+                                cachedSkills = HarnessApi.listSkills();
+                                if (sid.equals(selectedSkillId)) {
+                                    selectedSkillId = null;
+                                    selectedSkillName = null;
+                                }
+                                runOnUiThread(() -> {
+                                    refreshModelModePills();
+                                    toast("已删除 Skill");
+                                });
+                            } catch (Exception e) {
+                                runOnUiThread(() -> toast("删除失败: " + e.getMessage()));
+                            }
+                        });
+                    }
+                }));
+            } catch (Exception e) {
+                runOnUiThread(() -> toast("加载失败: " + e.getMessage()));
+            }
+        });
+    }
+
+    private void openSkillCultivate(String preselectedSessionId) {
+        io.execute(() -> {
+            try {
+                cachedSkills = HarnessApi.listSkills();
+            } catch (Exception ignored) {
+            }
+            runOnUiThread(() -> FeatureSheets.showSkillCultivateSheet(
+                this,
+                preselectedSessionId,
+                cachedSkills,
+                (sessionIdOrNull, targetSkillIdOrNull, goal, feedback) -> {
+                    toast("🌱 AI 正在培养 Skill，请稍候…");
+                    io.execute(() -> {
+                        try {
+                            JSONObject req = new JSONObject();
+                            if (sessionIdOrNull != null && !sessionIdOrNull.isEmpty()) req.put("session_id", sessionIdOrNull);
+                            if (targetSkillIdOrNull != null && !targetSkillIdOrNull.isEmpty()) req.put("target_skill_id", targetSkillIdOrNull);
+                            if (goal != null && !goal.isEmpty()) req.put("goal", goal);
+                            if (feedback != null && !feedback.isEmpty()) req.put("feedback", feedback);
+                            JSONObject res = HarnessApi.cultivateSkill(req);
+                            if (res.optBoolean("ok", false)) {
+                                cachedSkills = HarnessApi.listSkills();
+                                JSONObject sk = res.optJSONObject("skill");
+                                String newId = sk != null ? sk.optString("id") : "";
+                                String newName = sk != null ? sk.optString("name", newId) : "Skill";
+                                runOnUiThread(() -> {
+                                    refreshModelModePills();
+                                    toast("🌱 培育成功：「" + newName + "」");
+                                    if (!newId.isEmpty()) openSkillDetail(newId);
+                                });
+                            } else {
+                                runOnUiThread(() -> toast("培育失败: " + res.optString("error")));
+                            }
+                        } catch (Exception e) {
+                            runOnUiThread(() -> toast("培育失败: " + e.getMessage()));
+                        }
+                    });
+                }
+            ));
+        });
+    }
+
+    private void openSkillEditor(JSONObject existingMetaOrNull, String existingInstructionsOrNull) {
+        FeatureSheets.showSkillEditorSheet(this, existingMetaOrNull, existingInstructionsOrNull, payload -> {
+            io.execute(() -> {
+                try {
+                    JSONObject res = HarnessApi.saveSkill(payload);
+                    if (res.optBoolean("ok", false)) {
+                        cachedSkills = HarnessApi.listSkills();
+                        runOnUiThread(() -> {
+                            refreshModelModePills();
+                            toast("Skill 已保存");
+                        });
+                    } else {
+                        runOnUiThread(() -> toast("保存失败: " + res.optString("error")));
+                    }
+                } catch (Exception e) {
+                    runOnUiThread(() -> toast("保存失败: " + e.getMessage()));
+                }
+            });
         });
     }
 
@@ -1036,16 +1643,20 @@ public class MainActivity extends Activity {
             try {
                 JSONObject r = HarnessApi.getConfig();
                 if (r.optJSONObject("config") != null) cur = r.getJSONObject("config");
+                cachedSkills = HarnessApi.listSkills();
             } catch (Exception ignored) {
             }
             final JSONObject cfg = cur;
             runOnUiThread(() -> {
                 UiSheets.SettingsHubState st = new UiSheets.SettingsHubState();
+                st.providerName = currentProviderName;
                 st.modelLabel = formatModelDisplay(cfg.optString("model", currentModel));
                 st.thinkingLabel = formatThinkingDisplay(cfg.optString("reasoning_effort", currentThinking));
                 st.modeLabel = formatModeDisplay(cfg.optString("mode", currentMode));
                 String keyPrev = cfg.optString("api_key_preview", "");
-                st.apiKeySummary = keyPrev.isEmpty() ? "未配置 API Key" : "已配置 " + keyPrev;
+                st.apiKeySummary = keyPrev.isEmpty() ? "未配置凭证" : "已配置 " + keyPrev;
+                st.skillsCount = cachedSkills.length();
+                st.skillsEnabled = cfg.optBoolean("enable_skills", true);
                 st.daemonAlive = daemonAlive;
                 st.overlayRunning = FloatingControlService.isRunning;
                 st.geekToolsEnabled = cfg.optBoolean("include_shell_tool", true);
@@ -1053,6 +1664,28 @@ public class MainActivity extends Activity {
                 st.volumeKillswitchEnabled = cfg.optBoolean("enable_volume_killswitch", true);
 
                 UiSheets.showSettingsHub(this, st, new UiSheets.SettingsHubCallback() {
+                    @Override
+                    public void onOpenProviderManager() {
+                        openProviderManager();
+                    }
+
+                    @Override
+                    public void onOpenSkillsHub() {
+                        openSkillsHub();
+                    }
+
+                    @Override
+                    public void onToggleSkills(boolean enabled) {
+                        io.execute(() -> {
+                            try {
+                                HarnessApi.saveConfig(null, null, null, null, null, null, null, null, null, null, null, null, enabled);
+                                runOnUiThread(() -> toast(enabled ? "已开启 Skill 技能库" : "已关闭 Skill 技能库"));
+                            } catch (Exception e) {
+                                runOnUiThread(() -> toast("保存失败: " + e.getMessage()));
+                            }
+                        });
+                    }
+
                     @Override
                     public void onOpenApiSettings() {
                         openFullSettings();
@@ -1142,7 +1775,7 @@ public class MainActivity extends Activity {
                 long verCode = Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
                 info.appVersion = pi.versionName + " (" + verCode + ")";
             } catch (Exception e) {
-                info.appVersion = "0.1.0";
+                info.appVersion = "0.2.0";
             }
 
             String manufacturer = Build.MANUFACTURER != null ? Build.MANUFACTURER : "";
@@ -1363,7 +1996,10 @@ public class MainActivity extends Activity {
         activeSessionId = sessionId;
         chatContainer.removeAllViews();
         recycleTrackedBitmaps();
+        appliedEventKeys.clear();
         activeTurn = null;
+        activeTurnHasEvents = false;
+        pendingLaunchTask = null;
         showChatLayer();
 
         io.execute(() -> {
@@ -1394,6 +2030,14 @@ public class MainActivity extends Activity {
 
     private void applyEventToChat(JSONObject ev, String sessionId, boolean isReplay) {
         String type = ev.optString("type");
+        boolean isTransient = "model_delta".equals(type) || "action_starting".equals(type);
+        String ts = ev.optString("ts", "");
+        if (!isTransient && !ts.isEmpty()) {
+            String key = (sessionId != null ? sessionId : "") + "|" + ts + "|" + type;
+            if (!appliedEventKeys.add(key)) {
+                return;
+            }
+        }
 
         if ("session_started".equals(type) || "turn_started".equals(type)) {
             showChatLayer();
@@ -1401,10 +2045,12 @@ public class MainActivity extends Activity {
                 appendUserBubble(ev.optString("task"));
                 activeTurn = appendAssistantTurn();
             }
+            activeTurnHasEvents = true;
             if (!isReplay) setTaskRunning(true);
             activeTurn.setRunningStatus("正在感知手机屏幕…");
         } else if ("model_delta".equals(type)) {
             if (!isReplay && activeTurn != null) {
+                activeTurnHasEvents = true;
                 activeTurn.appendStreamingDelta(
                     ev.optString("reasoning_delta", ""),
                     ev.optString("content_delta", "")
@@ -1415,15 +2061,17 @@ public class MainActivity extends Activity {
             return;
         } else if ("retry_notice".equals(type)) {
             if (activeTurn != null) {
+                activeTurnHasEvents = true;
                 activeTurn.addStepRow(
                     "网络重试 #" + ev.optInt("attempt"),
                     ev.optLong("wait_ms") + "ms",
                     ev.optString("reason")
                 );
-                if (!isReplay) activeTurn.setRunningStatus("网络波动，正在自动重试…");
+                activeTurn.setRunningStatus("网络波动，正在自动重试…");
             }
         } else if ("context_compacted".equals(type)) {
             if (activeTurn != null) {
+                activeTurnHasEvents = true;
                 activeTurn.addStepRow(
                     "上下文自动压缩",
                     "折叠 " + ev.optInt("compacted_messages") + " 页历史树",
@@ -1432,12 +2080,11 @@ public class MainActivity extends Activity {
             }
         } else if ("step_observed".equals(type)) {
             if (activeTurn == null) return;
+            activeTurnHasEvents = true;
             int step = ev.optInt("step");
             String pkg = ev.optString("foreground_package");
             String shortPkg = shortAppLabel(pkg);
-            if (!isReplay) {
-                activeTurn.setRunningStatus("第 " + step + " 步 · 正在阅读「" + shortPkg + "」界面…");
-            }
+            activeTurn.setRunningStatus("第 " + step + " 步 · 正在阅读「" + shortPkg + "」界面…");
             activeTurn.addStepRow(
                 "观察屏幕 #" + step + " · " + shortPkg,
                 ev.optInt("node_count") + " 节点 · " + ev.optLong("capture_ms") + "ms",
@@ -1458,6 +2105,7 @@ public class MainActivity extends Activity {
             }
         } else if ("model_responded".equals(type)) {
             if (activeTurn == null) return;
+            activeTurnHasEvents = true;
             activeTurn.clearStreamingPreview();
             int step = ev.optInt("step");
             JSONObject usage = ev.optJSONObject("usage");
@@ -1477,16 +2125,26 @@ public class MainActivity extends Activity {
                     JSONObject callObj = calls.optJSONObject(i);
                     JSONObject fn = callObj != null ? callObj.optJSONObject("function") : null;
                     if (fn != null) {
-                        String human = formatActionHuman(fn.optString("name"), fn.optString("arguments"));
-                        if (!isReplay) {
-                            activeTurn.setRunningStatus("第 " + step + " 步 · " + human);
+                        String fnName = fn.optString("name");
+                        String fnArgs = fn.optString("arguments");
+                        String human = formatActionHuman(fnName, fnArgs);
+                        String inspect = null;
+                        if ("shell".equals(fnName)) {
+                            try {
+                                JSONObject sa = new JSONObject(fnArgs);
+                                inspect = (sa.optBoolean("as_root", false) ? "[ROOT] $ " : "$ ")
+                                    + sa.optString("command", "");
+                            } catch (Exception ignored) {
+                            }
                         }
-                        activeTurn.addStepRow("执行动作 #" + step + " · " + human, ev.optLong("latency_ms") + "ms", null);
+                        activeTurn.setRunningStatus("第 " + step + " 步 · " + human);
+                        activeTurn.addStepRow("执行动作 #" + step + " · " + human, ev.optLong("latency_ms") + "ms", inspect);
                     }
                 }
             }
         } else if ("action_executed".equals(type)) {
             if (activeTurn == null) return;
+            activeTurnHasEvents = true;
             boolean ok = ev.optBoolean("ok", true);
             String out = ev.optString("output", "");
             JSONObject actObj = ev.optJSONObject("action");
@@ -1508,6 +2166,7 @@ public class MainActivity extends Activity {
                 showChatLayer();
                 activeTurn = appendAssistantTurn();
             }
+            activeTurnHasEvents = true;
             activeTurn.setRunningStatus("等待你确认敏感操作…");
             if (!isReplay) {
                 activeTurn.showApproval(
@@ -1522,7 +2181,31 @@ public class MainActivity extends Activity {
             if (activeTurn != null) activeTurn.hideApproval();
         } else if ("stuck_warning".equals(type)) {
             if (activeTurn != null) {
+                activeTurnHasEvents = true;
                 activeTurn.addStepRow("防卡死修正", "界面连续无变化，正在切换操作策略", null);
+            }
+        } else if ("skill_activated".equals(type)) {
+            if (activeTurn != null) {
+                activeTurnHasEvents = true;
+                activeTurn.addStepRow("载入 Skill · " + ev.optString("skill_name"), ev.optString("skill_id"), null);
+            }
+        } else if ("skill_cultivated".equals(type)) {
+            if (activeTurn != null) {
+                activeTurnHasEvents = true;
+                activeTurn.addStepRow(
+                    "🌱 Skill " + ev.optString("action") + " · " + ev.optString("skill_name"),
+                    "v" + ev.optInt("version", 1),
+                    null
+                );
+            }
+            if (!isReplay) {
+                io.execute(() -> {
+                    try {
+                        cachedSkills = HarnessApi.listSkills();
+                        runOnUiThread(this::refreshModelModePills);
+                    } catch (Exception ignored) {
+                    }
+                });
             }
         } else if ("session_finished".equals(type)) {
             if (!isReplay) setTaskRunning(false);
@@ -1533,14 +2216,14 @@ public class MainActivity extends Activity {
                 long pTok = ev.optLong("total_prompt_tokens");
                 long cHit = ev.optLong("total_cache_hit_tokens");
                 if ("completed".equals(st)) {
-                    activeTurn.finishSuccess(summary, steps, pTok, cHit);
+                    activeTurn.finishSuccess(summary, steps, pTok, cHit, sessionId);
                 } else {
                     activeTurn.finishError("[" + st + "] " + summary);
                 }
-                if (!isReplay) {
-                    activeTurn = null;
-                }
             }
+            activeTurn = null;
+            activeTurnHasEvents = false;
+            pendingLaunchTask = null;
         }
         if (!isReplay) scrollToBottom();
     }
@@ -1597,14 +2280,21 @@ public class MainActivity extends Activity {
         final HorizontalScrollView screenshotStrip;
         final LinearLayout screenshotRow;
         final LinearLayout approvalCard;
+        final ImageView approvalShield;
+        final TextView approvalTitle;
+        final TextView approvalRiskPill;
         final TextView approvalText;
         final TextView approvalActionDetail;
+        final TextView approvalExpandHint;
         final EditText approvalNote;
         final TextView streamPreview;
         final TextView answerView;
+        final TextView cultivateBtn;
 
         boolean stepsExpanded = false;
         String pendingReqId = null;
+        String pendingFullReason = "";
+        String pendingFullActionDetail = "";
         long promptTokens = 0;
         long cacheHitTokens = 0;
         int thumbCount = 0;
@@ -1707,28 +2397,47 @@ public class MainActivity extends Activity {
             LinearLayout apprHead = new LinearLayout(MainActivity.this);
             apprHead.setOrientation(LinearLayout.HORIZONTAL);
             apprHead.setGravity(Gravity.CENTER_VERTICAL);
-            ImageView shield = new ImageView(MainActivity.this);
-            shield.setImageResource(R.drawable.ic_shield);
-            shield.setColorFilter(Theme.AMBER);
+            approvalShield = new ImageView(MainActivity.this);
+            approvalShield.setImageResource(R.drawable.ic_shield);
+            approvalShield.setColorFilter(Theme.AMBER);
             LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(Theme.dp(MainActivity.this, 18), Theme.dp(MainActivity.this, 18));
             shLp.rightMargin = Theme.dp(MainActivity.this, 8);
-            apprHead.addView(shield, shLp);
+            apprHead.addView(approvalShield, shLp);
 
-            TextView apprTitle = new TextView(MainActivity.this);
-            apprTitle.setText("需要你确认或手动接管");
-            apprTitle.setTextColor(Theme.AMBER);
-            apprTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            apprTitle.setTypeface(Typeface.DEFAULT_BOLD);
-            apprHead.addView(apprTitle);
+            approvalTitle = new TextView(MainActivity.this);
+            approvalTitle.setText("需要你确认或手动接管");
+            approvalTitle.setTextColor(Theme.AMBER);
+            approvalTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            approvalTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            apprHead.addView(approvalTitle, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+            approvalRiskPill = Theme.pillChip(MainActivity.this, "", Theme.SURFACE, Theme.AMBER, Theme.AMBER);
+            approvalRiskPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            approvalRiskPill.setTypeface(Typeface.DEFAULT_BOLD);
+            approvalRiskPill.setPadding(Theme.dp(MainActivity.this, 9), Theme.dp(MainActivity.this, 3), Theme.dp(MainActivity.this, 9), Theme.dp(MainActivity.this, 3));
+            approvalRiskPill.setVisibility(View.GONE);
+            LinearLayout.LayoutParams rpLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            rpLp.leftMargin = Theme.dp(MainActivity.this, 8);
+            apprHead.addView(approvalRiskPill, rpLp);
             approvalCard.addView(apprHead);
 
             approvalText = new TextView(MainActivity.this);
             approvalText.setTextColor(Theme.TEXT);
-            approvalText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            approvalText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            approvalText.setLineSpacing(0f, 1.32f);
+            approvalText.setMaxLines(8);
+            approvalText.setEllipsize(TextUtils.TruncateAt.END);
+            approvalText.setOnClickListener(v -> {
+                if (pendingFullReason != null && pendingFullReason.length() > 160) {
+                    UiSheets.showTextSheet(MainActivity.this, "操作确认说明", pendingFullReason);
+                }
+            });
             LinearLayout.LayoutParams atLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             );
-            atLp.topMargin = Theme.dp(MainActivity.this, 6);
+            atLp.topMargin = Theme.dp(MainActivity.this, 7);
             approvalCard.addView(approvalText, atLp);
 
             approvalActionDetail = new TextView(MainActivity.this);
@@ -1737,14 +2446,28 @@ public class MainActivity extends Activity {
             approvalActionDetail.setTypeface(Typeface.MONOSPACE);
             approvalActionDetail.setBackground(Theme.rounded(MainActivity.this, Theme.CODE_BG, Theme.HAIRLINE, 10));
             approvalActionDetail.setPadding(Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 7), Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 7));
-            approvalActionDetail.setMaxLines(6);
+            approvalActionDetail.setMaxLines(5);
             approvalActionDetail.setEllipsize(TextUtils.TruncateAt.END);
             approvalActionDetail.setVisibility(View.GONE);
+            View.OnClickListener openDetailSheet = v -> {
+                if (pendingFullActionDetail != null && !pendingFullActionDetail.isEmpty()) {
+                    UiSheets.showTextSheet(MainActivity.this, "完整操作命令 / 参数", pendingFullActionDetail);
+                }
+            };
+            approvalActionDetail.setOnClickListener(openDetailSheet);
             LinearLayout.LayoutParams adLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             );
-            adLp.topMargin = Theme.dp(MainActivity.this, 6);
+            adLp.topMargin = Theme.dp(MainActivity.this, 7);
             approvalCard.addView(approvalActionDetail, adLp);
+
+            approvalExpandHint = new TextView(MainActivity.this);
+            approvalExpandHint.setTextColor(Theme.BRAND);
+            approvalExpandHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            approvalExpandHint.setPadding(Theme.dp(MainActivity.this, 2), Theme.dp(MainActivity.this, 4), 0, 0);
+            approvalExpandHint.setVisibility(View.GONE);
+            approvalExpandHint.setOnClickListener(openDetailSheet);
+            approvalCard.addView(approvalExpandHint);
 
             approvalNote = new EditText(MainActivity.this);
             approvalNote.setHint("可选说明（如：已输入验证码，请继续）");
@@ -1813,6 +2536,15 @@ public class MainActivity extends Activity {
             );
             ansLp.topMargin = Theme.dp(MainActivity.this, 10);
             root.addView(answerView, ansLp);
+
+            // Subtle one-tap "Distill into Skill" action pill shown after task completion
+            cultivateBtn = Theme.pillChip(MainActivity.this, "🌱 提炼为可复用 Skill", Theme.SURFACE, Theme.HAIRLINE, Theme.BRAND);
+            cultivateBtn.setVisibility(View.GONE);
+            LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            cbLp.topMargin = Theme.dp(MainActivity.this, 10);
+            root.addView(cultivateBtn, cbLp);
         }
 
         void setRunningStatus(String text) {
@@ -1897,18 +2629,67 @@ public class MainActivity extends Activity {
 
         void showApproval(String reqId, int step, String reason, String risk, JSONObject actionObj) {
             pendingReqId = reqId;
-            liveDot.setBackground(Theme.circle(Theme.AMBER));
-            approvalText.setText("第 " + step + " 步" + formatRiskBadge(risk) + "：" + reason);
+            pendingFullReason = reason == null ? "" : reason;
+            String r = risk == null ? "" : risk.toLowerCase();
+            if ("low".equals(r)) {
+                liveDot.setBackground(Theme.circle(Theme.GREEN));
+                approvalCard.setBackground(Theme.rounded(MainActivity.this, Theme.GREEN_BG, Theme.GREEN, 16));
+                approvalShield.setColorFilter(Theme.GREEN);
+                approvalTitle.setText("只读探测 · 请确认");
+                approvalTitle.setTextColor(Theme.GREEN);
+                approvalRiskPill.setText("低危 · 只读");
+                approvalRiskPill.setTextColor(Theme.GREEN);
+                approvalRiskPill.setBackground(Theme.rounded(MainActivity.this, Theme.SURFACE, Theme.GREEN, 99));
+                approvalRiskPill.setVisibility(View.VISIBLE);
+            } else if ("critical".equals(r)) {
+                liveDot.setBackground(Theme.circle(Theme.RED));
+                approvalCard.setBackground(Theme.rounded(MainActivity.this, Theme.RED_BG, Theme.RED, 16));
+                approvalShield.setColorFilter(Theme.RED);
+                approvalTitle.setText("高权限变更 · 请仔细核对");
+                approvalTitle.setTextColor(Theme.RED);
+                approvalRiskPill.setText("极高危");
+                approvalRiskPill.setTextColor(Theme.RED);
+                approvalRiskPill.setBackground(Theme.rounded(MainActivity.this, Theme.SURFACE, Theme.RED, 99));
+                approvalRiskPill.setVisibility(View.VISIBLE);
+            } else if ("high".equals(r) || "medium".equals(r)) {
+                liveDot.setBackground(Theme.circle(Theme.AMBER));
+                approvalCard.setBackground(Theme.rounded(MainActivity.this, Theme.AMBER_BG, Theme.AMBER, 16));
+                approvalShield.setColorFilter(Theme.AMBER);
+                approvalTitle.setText("需要你确认后继续");
+                approvalTitle.setTextColor(Theme.AMBER);
+                approvalRiskPill.setText("high".equals(r) ? "高危" : "中危");
+                approvalRiskPill.setTextColor(Theme.AMBER);
+                approvalRiskPill.setBackground(Theme.rounded(MainActivity.this, Theme.SURFACE, Theme.AMBER, 99));
+                approvalRiskPill.setVisibility(View.VISIBLE);
+            } else {
+                liveDot.setBackground(Theme.circle(Theme.AMBER));
+                approvalCard.setBackground(Theme.rounded(MainActivity.this, Theme.AMBER_BG, Theme.AMBER, 16));
+                approvalShield.setColorFilter(Theme.AMBER);
+                approvalTitle.setText("需要你确认或手动接管");
+                approvalTitle.setTextColor(Theme.AMBER);
+                approvalRiskPill.setVisibility(View.GONE);
+            }
+
+            approvalText.setText("第 " + step + " 步：" + pendingFullReason);
             String detail = formatApprovalActionPreview(actionObj);
+            pendingFullActionDetail = detail;
             if (!detail.isEmpty()) {
                 approvalActionDetail.setText(detail);
                 approvalActionDetail.setVisibility(View.VISIBLE);
+                if (detail.length() > 110 || detail.indexOf('\n') >= 0) {
+                    approvalExpandHint.setText("点击查看完整命令（共 " + detail.length() + " 字）›");
+                    approvalExpandHint.setVisibility(View.VISIBLE);
+                } else {
+                    approvalExpandHint.setVisibility(View.GONE);
+                }
             } else {
                 approvalActionDetail.setVisibility(View.GONE);
+                approvalExpandHint.setVisibility(View.GONE);
             }
             approvalNote.setText("");
             approvalCard.setVisibility(View.VISIBLE);
             scrollToBottom();
+            chatScroll.postDelayed(() -> chatScroll.fullScroll(View.FOCUS_DOWN), 80);
         }
 
         void hideApproval() {
@@ -1930,6 +2711,10 @@ public class MainActivity extends Activity {
         }
 
         void finishSuccess(String summary, int steps, long totalPrompt, long totalCacheHit) {
+            finishSuccess(summary, steps, totalPrompt, totalCacheHit, null);
+        }
+
+        void finishSuccess(String summary, int steps, long totalPrompt, long totalCacheHit, String sid) {
             clearStreamingPreview();
             long p = totalPrompt > 0 ? totalPrompt : promptTokens;
             long c = totalCacheHit > 0 ? totalCacheHit : cacheHitTokens;
@@ -1939,6 +2724,10 @@ public class MainActivity extends Activity {
             answerView.setText(MarkdownRenderer.render(summary));
             answerView.setTextColor(Theme.TEXT);
             answerView.setVisibility(View.VISIBLE);
+            if (sid != null && !sid.isEmpty() && !"null".equals(sid)) {
+                cultivateBtn.setVisibility(View.VISIBLE);
+                cultivateBtn.setOnClickListener(v -> openSkillCultivate(sid));
+            }
         }
 
         void finishError(String msg) {
@@ -1959,6 +2748,7 @@ public class MainActivity extends Activity {
         if ("critical".equals(r)) return " [极高危]";
         if ("high".equals(r)) return " [高危]";
         if ("medium".equals(r)) return " [中危]";
+        if ("low".equals(r)) return " [低危·只读]";
         return "";
     }
 
@@ -2036,7 +2826,22 @@ public class MainActivity extends Activity {
                 case "download_github_release":
                     return "下载 GitHub Release (" + a.optString("repo") + ")";
                 case "shell":
-                    return (a.optBoolean("as_root", false) ? "执行 Root Shell：" : "执行 Shell：") + a.optString("command");
+                    String purpose = a.optString("purpose", "").trim();
+                    String prefix = a.optBoolean("as_root", false) ? "Root Shell：" : "Shell：";
+                    if (!purpose.isEmpty()) {
+                        return prefix + purpose;
+                    }
+                    String cmd = a.optString("command", "");
+                    if (cmd.length() > 64) cmd = cmd.substring(0, 63) + "…";
+                    return prefix + cmd;
+                case "list_skills":
+                    return "检索技能库";
+                case "load_skill":
+                    return "载入 Skill「" + a.optString("skill_id") + "」";
+                case "save_skill":
+                    return "保存/进化 Skill「" + a.optString("name", a.optString("id")) + "」";
+                case "record_skill_lesson":
+                    return "记录 Skill 避坑经验";
                 case "ask_user": return "请求人工接管";
                 case "done": return "整理结果并完成";
                 case "fail": return "中止任务";

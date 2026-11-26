@@ -101,6 +101,17 @@ pub enum HarnessEvent {
         step: u32,
         identical_count: u32,
     },
+    SkillActivated {
+        step: u32,
+        skill_id: String,
+        skill_name: String,
+    },
+    SkillCultivated {
+        skill_id: String,
+        skill_name: String,
+        version: u32,
+        action: String, // "created" | "evolved" | "lesson_added"
+    },
     SessionFinished {
         status: SessionStatus,
         summary: String,

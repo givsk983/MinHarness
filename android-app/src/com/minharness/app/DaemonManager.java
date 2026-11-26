@@ -1,6 +1,7 @@
 package com.minharness.app;
 
 import android.content.Context;
+import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
@@ -42,6 +43,42 @@ public final class DaemonManager {
 
     public static File getBinaryFile(Context ctx) {
         return new File(ctx.getApplicationInfo().nativeLibraryDir, "libminharness.so");
+    }
+
+    /**
+     * Detect whether the running local daemon was launched from an older/replaced APK binary
+     * so MainActivity can restart it seamlessly after an APK upgrade.
+     */
+    public static boolean isRunningDaemonOutdated(Context ctx, JSONObject status) {
+        if (status == null) return false;
+        File bin = getBinaryFile(ctx);
+        if (!bin.exists()) return false;
+
+        String runningBin = status.optString("daemon_binary", "").trim();
+        if (runningBin.isEmpty() || runningBin.contains("(deleted)")) {
+            return true;
+        }
+        try {
+            String expected = bin.getCanonicalPath();
+            String normalizedRunning = new File(runningBin).getCanonicalPath();
+            if (!expected.equals(normalizedRunning)) {
+                return true;
+            }
+        } catch (Exception e) {
+            if (!bin.getAbsolutePath().equals(runningBin)) {
+                return true;
+            }
+        }
+
+        long runningSize = status.optLong("daemon_binary_size", -1L);
+        if (runningSize > 0 && bin.length() != runningSize) {
+            return true;
+        }
+        long runningMtime = status.optLong("daemon_binary_mtime_ms", -1L);
+        if (runningMtime > 0 && Math.abs(bin.lastModified() - runningMtime) > 2000L) {
+            return true;
+        }
+        return false;
     }
 
     /**

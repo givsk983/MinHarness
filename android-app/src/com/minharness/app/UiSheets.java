@@ -23,11 +23,13 @@ import android.view.WindowManager;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
@@ -37,8 +39,9 @@ import org.json.JSONObject;
  */
 public final class UiSheets {
     public interface ModelModeCallback {
-        void onSelected(String model, String mode, String thinkingEffort);
+        void onSelected(String providerId, String model, String mode, String thinkingEffort);
         void onThinkingChanged(String thinkingEffort);
+        void onOpenProviderManager();
         void onOpenFullSettings();
     }
 
@@ -55,10 +58,13 @@ public final class UiSheets {
     }
 
     public static final class SettingsHubState {
+        public String providerName;
         public String modelLabel;
         public String thinkingLabel;
         public String modeLabel;
         public String apiKeySummary;
+        public int skillsCount;
+        public boolean skillsEnabled;
         public boolean daemonAlive;
         public boolean overlayRunning;
         public boolean geekToolsEnabled;
@@ -67,6 +73,9 @@ public final class UiSheets {
     }
 
     public interface SettingsHubCallback {
+        void onOpenProviderManager();
+        void onOpenSkillsHub();
+        void onToggleSkills(boolean enabled);
         void onOpenApiSettings();
         void onOpenModelMode();
         void onToggleGeekTools(boolean enabled);
@@ -107,11 +116,33 @@ public final class UiSheets {
         body.setOrientation(LinearLayout.VERTICAL);
 
         // === Section 1: Model & API ===
-        addSectionLabel(ctx, body, "模型与接口");
+        addSectionLabel(ctx, body, "AI 接入与模型切换");
+        View provRow = makeActionRow(
+            ctx,
+            "AI 接入管理（Codex / Claude / Gemini / DeepSeek）",
+            safeStr(st.providerName, "DeepSeek") + " · " + st.apiKeySummary
+        );
+        provRow.setOnClickListener(v -> {
+            host.dialog.dismiss();
+            cb.onOpenProviderManager();
+        });
+        addWithTopMargin(body, provRow, 8);
+
+        View modeRow = makeActionRow(
+            ctx,
+            "切换模型、思考深度与护栏",
+            st.modelLabel + " · " + st.thinkingLabel + " · " + st.modeLabel
+        );
+        modeRow.setOnClickListener(v -> {
+            host.dialog.dismiss();
+            cb.onOpenModelMode();
+        });
+        addWithTopMargin(body, modeRow, 8);
+
         View apiRow = makeActionRow(
             ctx,
-            "模型与 API 配置",
-            st.modelLabel + " · " + st.apiKeySummary
+            "高级参数与 GitHub 镜像",
+            "自定义步数上限、截屏留存与下载镜像前缀"
         );
         apiRow.setOnClickListener(v -> {
             host.dialog.dismiss();
@@ -119,16 +150,32 @@ public final class UiSheets {
         });
         addWithTopMargin(body, apiRow, 8);
 
-        View modeRow = makeActionRow(
+        // === Section 1.5: Skills & Cultivation ===
+        addSectionLabel(ctx, body, "Skill 技能库与自主培养");
+        View skillRow = makeActionRow(
             ctx,
-            "模型、思考深度与护栏",
-            st.thinkingLabel + " · " + st.modeLabel
+            "Skill 工坊（共 " + st.skillsCount + " 个技能）",
+            "管理技能、一句话培育、从历史轨迹提炼与迭代升级"
         );
-        modeRow.setOnClickListener(v -> {
+        skillRow.setOnClickListener(v -> {
             host.dialog.dismiss();
-            cb.onOpenModelMode();
+            cb.onOpenSkillsHub();
         });
-        addWithTopMargin(body, modeRow, 8);
+        addWithTopMargin(body, skillRow, 8);
+
+        final boolean[] skOn = {st.skillsEnabled};
+        ToggleRowHolder skToggleRow = makeToggleRow(
+            ctx,
+            "启用 Skill 技能与自主记忆",
+            "任务执行时自动匹配已培养技能，并积累实战经验与 XP",
+            skOn[0]
+        );
+        skToggleRow.row.setOnClickListener(v -> {
+            skOn[0] = !skOn[0];
+            skToggleRow.setChecked(skOn[0]);
+            cb.onToggleSkills(skOn[0]);
+        });
+        addWithTopMargin(body, skToggleRow.row, 8);
 
         // === Section 2: Geek & Root Capabilities ===
         addSectionLabel(ctx, body, "极客与 Root 能力");
@@ -301,6 +348,8 @@ public final class UiSheets {
 
     public static void showModelModeSheet(
         Context ctx,
+        JSONArray providers,
+        String currentProviderId,
         String currentModel,
         String currentThinking,
         String currentMode,
@@ -308,31 +357,138 @@ public final class UiSheets {
     ) {
         BottomSheetHost host = new BottomSheetHost(ctx);
         addHandle(ctx, host.sheet);
-        addSheetTitle(ctx, host.sheet, "模型、思考深度与模式");
+        addSheetTitle(ctx, host.sheet, "切换 AI 模型、思考深度与护栏");
 
         BoundedScrollView sv = new BoundedScrollView(ctx);
         LinearLayout body = new LinearLayout(ctx);
         body.setOrientation(LinearLayout.VERTICAL);
 
         final String[] activeThinking = {normalizeThinking(currentThinking)};
+        final String[] selectedProviderId = {safeStr(currentProviderId, "deepseek")};
 
-        addSectionLabel(ctx, body, "DeepSeek V4 模型");
-        String[][] models = {
-            {"deepseek-flash", "DeepSeek V4 Flash", "高速低延迟、1M 上下文与前缀缓存省钱（日常推荐）"},
-            {"deepseek-v4-pro", "DeepSeek V4 Pro", "旗舰深度推理，适合复杂跨应用多步任务"}
-        };
-        for (String[] m : models) {
-            boolean selected = m[0].equals(currentModel)
-                || ("deepseek-flash".equals(m[0]) && "deepseek-v4-flash".equals(currentModel));
-            View row = makeOptionRow(ctx, m[1], m[2], selected);
-            row.setOnClickListener(v -> {
+        // Fallback list when daemon hasn't returned providers yet
+        final JSONArray provList = (providers != null && providers.length() > 0)
+            ? providers
+            : buildFallbackProvidersJson();
+
+        addSectionLabel(ctx, body, "选择 AI 接入提供商（左右滑动切换）");
+        HorizontalScrollView provScroll = new HorizontalScrollView(ctx);
+        provScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout provRow = new LinearLayout(ctx);
+        provRow.setOrientation(LinearLayout.HORIZONTAL);
+        provScroll.addView(provRow);
+        addWithTopMargin(body, provScroll, 8);
+
+        addSectionLabel(ctx, body, "选择模型（点击立即切换）");
+        LinearLayout modelsContainer = new LinearLayout(ctx);
+        modelsContainer.setOrientation(LinearLayout.VERTICAL);
+        addWithTopMargin(body, modelsContainer, 4);
+
+        final Runnable[] renderProvidersAndModels = new Runnable[1];
+        renderProvidersAndModels[0] = () -> {
+            provRow.removeAllViews();
+            modelsContainer.removeAllViews();
+            JSONObject selectedObj = null;
+
+            for (int i = 0; i < provList.length(); i++) {
+                JSONObject p = provList.optJSONObject(i);
+                if (p == null) continue;
+                String pid = p.optString("id");
+                String pname = p.optString("name", pid);
+                boolean ready = p.optBoolean("has_credentials", false);
+                boolean isSel = pid.equals(selectedProviderId[0]);
+                if (isSel) selectedObj = p;
+
+                String label = (ready ? "● " : "○ ") + shortProviderLabel(pname);
+                TextView chip = Theme.pillChip(
+                    ctx,
+                    label,
+                    isSel ? Theme.PRIMARY_BTN : Theme.CODE_BG,
+                    isSel ? 0 : Theme.HAIRLINE,
+                    isSel ? Theme.PRIMARY_BTN_TEXT : Theme.TEXT_SOFT
+                );
+                if (isSel) chip.setTypeface(Typeface.DEFAULT_BOLD);
+                chip.setOnClickListener(v -> {
+                    selectedProviderId[0] = pid;
+                    renderProvidersAndModels[0].run();
+                });
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                );
+                lp.rightMargin = Theme.dp(ctx, 8);
+                provRow.addView(chip, lp);
+            }
+
+            if (selectedObj == null && provList.length() > 0) {
+                selectedObj = provList.optJSONObject(0);
+                if (selectedObj != null) selectedProviderId[0] = selectedObj.optString("id", "deepseek");
+            }
+            if (selectedObj == null) return;
+
+            final String pid = selectedObj.optString("id", "deepseek");
+            String kindLabel = selectedObj.optString("kind_label", selectedObj.optString("kind", ""));
+            boolean ready = selectedObj.optBoolean("has_credentials", false);
+            String keyPrev = selectedObj.optString("api_key_preview", "");
+
+            TextView metaInfo = new TextView(ctx);
+            metaInfo.setText(kindLabel + " · " + (ready ? ("已就绪 " + keyPrev) : "未配置凭证（请点下方管理接入配置）"));
+            metaInfo.setTextColor(ready ? Theme.GREEN : Theme.AMBER);
+            metaInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            addWithTopMargin(modelsContainer, metaInfo, 2);
+
+            JSONArray mArr = selectedObj.optJSONArray("models");
+            String defM = selectedObj.optString("default_model", currentModel);
+            java.util.List<String> modelIds = new java.util.ArrayList<>();
+            if (mArr != null) {
+                for (int j = 0; j < mArr.length(); j++) {
+                    String m = mArr.optString(j, "").trim();
+                    if (!m.isEmpty() && !modelIds.contains(m)) modelIds.add(m);
+                }
+            }
+            if (!defM.isEmpty() && !modelIds.contains(defM)) modelIds.add(0, defM);
+
+            for (String mId : modelIds) {
+                boolean isCur = pid.equals(currentProviderId) && mId.equals(currentModel);
+                View row = makeOptionRow(ctx, mId, selectedObj.optString("name", pid), isCur);
+                row.setOnClickListener(v -> {
+                    host.dialog.dismiss();
+                    cb.onSelected(pid, mId, currentMode, activeThinking[0]);
+                });
+                addWithTopMargin(modelsContainer, row, 7);
+            }
+
+            // Inline custom model input
+            LinearLayout customRow = new LinearLayout(ctx);
+            customRow.setOrientation(LinearLayout.HORIZONTAL);
+            customRow.setGravity(Gravity.CENTER_VERTICAL);
+            EditText customEt = new EditText(ctx);
+            customEt.setHint("或输入任意自定义模型 ID…");
+            customEt.setHintTextColor(Theme.DIM);
+            customEt.setTextColor(Theme.TEXT);
+            customEt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            customEt.setSingleLine(true);
+            customEt.setBackground(Theme.rounded(ctx, Theme.CODE_BG, Theme.HAIRLINE, 12));
+            customEt.setPadding(Theme.dp(ctx, 12), Theme.dp(ctx, 9), Theme.dp(ctx, 12), Theme.dp(ctx, 9));
+            customRow.addView(customEt, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView useBtn = Theme.pillChip(ctx, "切换", Theme.PRIMARY_BTN, 0, Theme.PRIMARY_BTN_TEXT);
+            useBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            useBtn.setOnClickListener(v -> {
+                String cm = customEt.getText().toString().trim();
+                if (cm.isEmpty()) cm = defM;
                 host.dialog.dismiss();
-                cb.onSelected(m[0], currentMode, activeThinking[0]);
+                cb.onSelected(pid, cm, currentMode, activeThinking[0]);
             });
-            addWithTopMargin(body, row, 8);
-        }
+            LinearLayout.LayoutParams uLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            uLp.leftMargin = Theme.dp(ctx, 8);
+            customRow.addView(useBtn, uLp);
+            addWithTopMargin(modelsContainer, customRow, 8);
+        };
+        renderProvidersAndModels[0].run();
 
-        // === DeepSeek Thinking Depth 4-level segmented switcher ===
+        // === Thinking Depth 4-level segmented switcher ===
         addSectionLabel(ctx, body, "思考深度（Thinking Effort）");
         String[][] efforts = {
             {"off", "关闭", "关闭思考链，最快响应、最省 Token（适合简单点击与查询）"},
@@ -402,7 +558,7 @@ public final class UiSheets {
             View row = makeOptionRow(ctx, md[1], md[2], selected);
             row.setOnClickListener(v -> {
                 host.dialog.dismiss();
-                cb.onSelected(currentModel, md[0], activeThinking[0]);
+                cb.onSelected(currentProviderId, currentModel, md[0], activeThinking[0]);
             });
             addWithTopMargin(body, row, 8);
         }
@@ -412,14 +568,39 @@ public final class UiSheets {
         ));
         host.setScrollBody(sv, 0);
 
-        TextView moreBtn = makeSecondaryAction(ctx, "配置 API Key / 自定义模型接口  ›");
+        TextView moreBtn = makeSecondaryAction(ctx, "🤖 管理 AI 接入 / 配置 Key / 导入 Codex  ›");
         moreBtn.setOnClickListener(v -> {
             host.dialog.dismiss();
-            cb.onOpenFullSettings();
+            cb.onOpenProviderManager();
         });
         addWithTopMargin(host.sheet, moreBtn, 14);
 
         host.show();
+    }
+
+    static String shortProviderLabel(String name) {
+        if (name == null) return "AI";
+        if (name.contains("Codex OAuth") || name.contains("ChatGPT OAuth")) return "Codex OAuth";
+        if (name.contains("Codex")) return "Codex API";
+        if (name.contains("Claude")) return "Claude";
+        if (name.contains("Gemini")) return "Gemini";
+        if (name.contains("Ollama")) return "Ollama";
+        return name;
+    }
+
+    private static JSONArray buildFallbackProvidersJson() {
+        JSONArray arr = new JSONArray();
+        try {
+            JSONObject ds = new JSONObject();
+            ds.put("id", "deepseek");
+            ds.put("name", "DeepSeek");
+            ds.put("kind_label", "OpenAI Chat 兼容");
+            ds.put("default_model", "deepseek-flash");
+            ds.put("models", new JSONArray(new String[]{"deepseek-flash", "deepseek-v4-pro"}));
+            arr.put(ds);
+        } catch (Exception ignored) {
+        }
+        return arr;
     }
 
     private static String normalizeThinking(String raw) {
@@ -560,7 +741,7 @@ public final class UiSheets {
         appName.setTypeface(Typeface.DEFAULT_BOLD);
         nameRow.addView(appName);
 
-        TextView verChip = Theme.pillChip(ctx, "v" + safeStr(info.appVersion, "0.1.0"), Theme.GREEN_BG, Theme.BRAND, Theme.BRAND);
+        TextView verChip = Theme.pillChip(ctx, "v" + safeStr(info.appVersion, "0.2.0"), Theme.GREEN_BG, Theme.BRAND, Theme.BRAND);
         LinearLayout.LayoutParams vcLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
@@ -601,7 +782,7 @@ public final class UiSheets {
             {"高速桥接", safeStr(info.bridgeStatus, "按需启动")},
             {"应用包名", safeStr(info.packageName, ctx.getPackageName())}
         };
-        StringBuilder copyBuf = new StringBuilder("MinHarness v").append(safeStr(info.appVersion, "0.1.0")).append('\n');
+        StringBuilder copyBuf = new StringBuilder("MinHarness v").append(safeStr(info.appVersion, "0.2.0")).append('\n');
         for (int i = 0; i < rows.length; i++) {
             addInfoRow(ctx, infoCard, rows[i][0], rows[i][1], i > 0);
             copyBuf.append(rows[i][0]).append(": ").append(rows[i][1]).append('\n');
@@ -695,7 +876,7 @@ public final class UiSheets {
         }
     }
 
-    private static void copyToClipboard(Context ctx, String label, String text, String toastMsg) {
+    static void copyToClipboard(Context ctx, String label, String text, String toastMsg) {
         try {
             ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null) {
@@ -738,7 +919,7 @@ public final class UiSheets {
         host.show();
     }
 
-    private static final class BottomSheetHost {
+    static final class BottomSheetHost {
         final Dialog dialog;
         final FrameLayout backdrop;
         final SheetLayout sheet;
@@ -879,7 +1060,7 @@ public final class UiSheets {
         }
     }
 
-    private static final class BoundedScrollView extends ScrollView {
+    static final class BoundedScrollView extends ScrollView {
         private int maxHeightPx = Integer.MAX_VALUE;
         private int preferredCapPx = Integer.MAX_VALUE;
 
@@ -913,7 +1094,7 @@ public final class UiSheets {
         }
     }
 
-    private static void addHandle(Context ctx, LinearLayout parent) {
+    static void addHandle(Context ctx, LinearLayout parent) {
         View handle = new View(ctx);
         handle.setBackground(Theme.rounded(ctx, Theme.DIM, 0, 99));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Theme.dp(ctx, 36), Theme.dp(ctx, 4));
@@ -922,7 +1103,7 @@ public final class UiSheets {
         parent.addView(handle, lp);
     }
 
-    private static void addSheetTitle(Context ctx, LinearLayout parent, String title) {
+    static void addSheetTitle(Context ctx, LinearLayout parent, String title) {
         TextView tv = new TextView(ctx);
         tv.setText(title);
         tv.setTextColor(Theme.TEXT);
@@ -935,7 +1116,7 @@ public final class UiSheets {
         ));
     }
 
-    private static void addSectionLabel(Context ctx, LinearLayout parent, String text) {
+    static void addSectionLabel(Context ctx, LinearLayout parent, String text) {
         TextView tv = new TextView(ctx);
         tv.setText(text);
         tv.setTextColor(Theme.MUTED);
@@ -947,7 +1128,7 @@ public final class UiSheets {
         parent.addView(tv, lp);
     }
 
-    private static View makeOptionRow(Context ctx, String title, String desc, boolean selected) {
+    static View makeOptionRow(Context ctx, String title, String desc, boolean selected) {
         LinearLayout row = new LinearLayout(ctx);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1000,7 +1181,7 @@ public final class UiSheets {
         return row;
     }
 
-    private static EditText addDarkField(
+    static EditText addDarkField(
         Context ctx,
         LinearLayout parent,
         String label,
@@ -1030,7 +1211,37 @@ public final class UiSheets {
         return et;
     }
 
-    private static View makeActionRow(Context ctx, String title, String subtitle) {
+    static EditText addDarkMultilineField(
+        Context ctx,
+        LinearLayout parent,
+        String label,
+        String value,
+        String hint,
+        int minLines
+    ) {
+        TextView tv = new TextView(ctx);
+        tv.setText(label);
+        tv.setTextColor(Theme.MUTED);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        addWithTopMargin(parent, tv, 12);
+
+        EditText et = new EditText(ctx);
+        et.setText(value);
+        et.setHint(hint);
+        et.setHintTextColor(Theme.DIM);
+        et.setTextColor(Theme.TEXT);
+        et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        et.setMinLines(minLines);
+        et.setMaxLines(Math.max(minLines + 4, 8));
+        et.setGravity(Gravity.TOP | Gravity.START);
+        et.setBackground(Theme.rounded(ctx, Theme.SURFACE_2, Theme.HAIRLINE, 12));
+        et.setPadding(Theme.dp(ctx, 12), Theme.dp(ctx, 10), Theme.dp(ctx, 12), Theme.dp(ctx, 10));
+        addWithTopMargin(parent, et, 6);
+        return et;
+    }
+
+    static View makeActionRow(Context ctx, String title, String subtitle) {
         LinearLayout row = new LinearLayout(ctx);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1136,7 +1347,7 @@ public final class UiSheets {
         return holder;
     }
 
-    private static TextView makeSecondaryAction(Context ctx, String label) {
+    static TextView makeSecondaryAction(Context ctx, String label) {
         TextView tv = new TextView(ctx);
         tv.setText(label);
         tv.setTextColor(Theme.TEXT_SOFT);
@@ -1149,7 +1360,21 @@ public final class UiSheets {
         return tv;
     }
 
-    private static void addWithTopMargin(LinearLayout parent, View child, int topDp) {
+    static TextView makePrimaryAction(Context ctx, String label) {
+        TextView tv = new TextView(ctx);
+        tv.setText(label);
+        tv.setTextColor(Theme.PRIMARY_BTN_TEXT);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setGravity(Gravity.CENTER);
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        tv.setBackground(Theme.rounded(ctx, Theme.PRIMARY_BTN, 0, 14));
+        tv.setPadding(Theme.dp(ctx, 16), Theme.dp(ctx, 12), Theme.dp(ctx, 16), Theme.dp(ctx, 12));
+        return tv;
+    }
+
+    static void addWithTopMargin(LinearLayout parent, View child, int topDp) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );

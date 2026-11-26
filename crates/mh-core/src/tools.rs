@@ -21,6 +21,15 @@ pub fn build_gui_tools(include_shell: bool) -> Vec<ToolDefinition> {
 
 /// Build the orthogonal GUI & Root/System tool definitions passed to the LLM.
 pub fn build_gui_tools_with_caps(include_shell: bool, enable_vision: bool) -> Vec<ToolDefinition> {
+    build_gui_tools_full(include_shell, enable_vision, false)
+}
+
+/// Build the full tool definitions including optional Vision, Root/KernelSU, and Skill cultivation tools.
+pub fn build_gui_tools_full(
+    include_shell: bool,
+    enable_vision: bool,
+    enable_skills: bool,
+) -> Vec<ToolDefinition> {
     let mut tools = vec![
         tool(
             "launch_app",
@@ -229,7 +238,7 @@ pub fn build_gui_tools_with_caps(include_shell: bool, enable_vision: bool) -> Ve
         ));
         tools.push(tool(
             "probe_system",
-            "Read-only root kernel/hardware/KernelSU probe (auto-allowed, zero UI clicks). Use scope='battery' for true fuel-gauge battery health (charge_full, charge_full_design, cycle_count, qcom-battery soh/resistance), 'hardware' for SoC/CPU cluster freq tables/GPU devfreq/thermal/uclamp, 'ksu' for KernelSU version, installed modules, Zygisk/LSPosed and Download zips, or 'all'.",
+            "Read-only root kernel/hardware/KernelSU probe (auto-allowed, zero UI clicks). Use scope='battery' for true fuel-gauge battery health (charge_full, charge_full_design, cycle_count, qcom-battery soh/resistance), 'hardware' for SoC/CPU cluster freq tables/WALT/cpu_boost/GPU devfreq & KGSL power levels/IO scheduler/thermal policy/uclamp, 'ksu' for KernelSU version, installed modules, Zygisk/LSPosed and Download zips, or 'all'.",
             json!({
                 "type": "object",
                 "properties": {
@@ -296,14 +305,72 @@ pub fn build_gui_tools_with_caps(include_shell: bool, enable_vision: bool) -> Ve
         ));
         tools.push(tool(
             "shell",
-            "Run a custom Android shell command when specialized tools above do not cover the query (root commands require human approval; destructive commands & bypasses are hard-blocked).",
+            "Run a custom Android shell command when specialized tools above do not cover the query (root commands require human approval; destructive commands & bypasses are hard-blocked). ALWAYS provide a concise Chinese `purpose` explaining what this command reads or modifies so the user can review and approve it.",
             json!({
                 "type": "object",
                 "properties": {
+                    "purpose": {
+                        "type": "string",
+                        "description": "Plain-language explanation (default Chinese) of WHY this command is needed and whether it only reads data or modifies settings (e.g. '只读查询 CPU WALT 调度与 GPU 功耗档位参数，不修改系统')."
+                    },
                     "command": { "type": "string" },
                     "as_root": { "type": "boolean", "default": false }
                 },
-                "required": ["command"]
+                "required": ["command", "purpose"]
+            }),
+        ));
+    }
+
+    if enable_skills {
+        tools.push(tool(
+            "list_skills",
+            "List or search user-cultivated Skills stored on this device (returns skill IDs, names, descriptions, triggers, and maturity levels).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Optional keyword to filter skills." }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "load_skill",
+            "Load the full SKILL.md instructions and field-tested lessons of a cultivated Skill before executing a matching workflow.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "skill_id": { "type": "string", "description": "Skill ID from the skill catalog or list_skills." }
+                },
+                "required": ["skill_id"]
+            }),
+        ));
+        tools.push(tool(
+            "save_skill",
+            "Create a new Skill or evolve/upgrade an existing Skill's SKILL.md procedure when the user asks you to learn, remember, or cultivate a repeatable workflow.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Kebab-case ASCII slug (e.g. 'wechat-daily-digest')." },
+                    "name": { "type": "string", "description": "Human-readable skill title." },
+                    "description": { "type": "string", "description": "Short summary of when to trigger this skill." },
+                    "instructions": { "type": "string", "description": "Actionable Markdown SOP steps, UI hints, and safety rules." },
+                    "triggers": { "type": "array", "items": { "type": "string" }, "description": "Keywords or package names that trigger this skill." },
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Category tags (e.g. gui, root, daily)." },
+                    "change_note": { "type": "string", "description": "Short summary of what was created or improved." }
+                },
+                "required": ["id", "name", "description", "instructions"]
+            }),
+        ));
+        tools.push(tool(
+            "record_skill_lesson",
+            "Append a concise field-tested tip or pitfall discovered during execution to an existing Skill so it gets smarter over time.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "skill_id": { "type": "string", "description": "Existing Skill ID." },
+                    "lesson": { "type": "string", "description": "Concrete tip or pitfall learned during this run." },
+                    "kind": { "type": "string", "enum": ["tip", "pitfall", "user_feedback"], "default": "tip" }
+                },
+                "required": ["skill_id", "lesson"]
             }),
         ));
     }
@@ -452,6 +519,11 @@ pub fn parse_tool_call(name: &str, raw_args: &str) -> Result<GuiAction> {
         "shell" => Ok(GuiAction::Shell {
             command: get_str("command")?,
             as_root: v.get("as_root").and_then(|x| x.as_bool()).unwrap_or(false),
+            purpose: v
+                .get("purpose")
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
         }),
         "probe_system" => Ok(GuiAction::ProbeSystem {
             scope: v
@@ -516,6 +588,48 @@ pub fn parse_tool_call(name: &str, raw_args: &str) -> Result<GuiAction> {
                 .get("dest_dir")
                 .and_then(|x| x.as_str())
                 .map(|s| s.to_string()),
+        }),
+        "list_skills" => Ok(GuiAction::ListSkills {
+            query: v
+                .get("query")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+        }),
+        "load_skill" => Ok(GuiAction::LoadSkill {
+            skill_id: get_str("skill_id")?,
+        }),
+        "save_skill" => {
+            let parse_str_arr = |key: &str| -> Vec<String> {
+                v.get(key)
+                    .and_then(|x| x.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| item.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            Ok(GuiAction::SaveSkill {
+                id: get_str("id")?,
+                name: get_str("name")?,
+                description: get_str("description")?,
+                instructions: get_str("instructions")?,
+                triggers: parse_str_arr("triggers"),
+                tags: parse_str_arr("tags"),
+                change_note: v
+                    .get("change_note")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string()),
+            })
+        }
+        "record_skill_lesson" => Ok(GuiAction::RecordSkillLesson {
+            skill_id: get_str("skill_id")?,
+            lesson: get_str("lesson")?,
+            kind: v
+                .get("kind")
+                .and_then(|x| x.as_str())
+                .unwrap_or("tip")
+                .to_string(),
         }),
         other => Err(anyhow!("unknown tool '{}'", other)),
     }

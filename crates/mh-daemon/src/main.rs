@@ -6,9 +6,10 @@ use clap::{Parser, Subcommand};
 use config::AppConfig;
 use mh_android::{spawn_volume_killswitch, DeviceBackend, ShellDeviceBackend, TransportMode};
 use mh_core::{
-    events::HarnessEvent, AgentRunner, ApprovalBroker, ApprovalOutcome, TrajectoryStore,
+    events::HarnessEvent, AgentRunner, ApprovalBroker, ApprovalOutcome, RunOptions,
+    SkillCultivator, SkillStore, TrajectoryStore,
 };
-use mh_model::OpenAiCompatProvider;
+use mh_model::{build_provider, fetch_provider_models, load_codex_auth_from_path};
 use mh_policy::{PolicyEngine, PolicyMode};
 use std::io::{self, Write};
 use std::net::SocketAddr;
@@ -37,7 +38,11 @@ struct Cli {
     #[arg(long)]
     serial: Option<String>,
 
-    /// Override model name (e.g. deepseek-flash, deepseek-v4-pro)
+    /// Override AI provider profile (e.g. deepseek, codex, codex-oauth, openai, anthropic, gemini, openrouter, ollama)
+    #[arg(long)]
+    provider: Option<String>,
+
+    /// Override model name (e.g. deepseek-flash, gpt-5.3-codex, claude-sonnet-4-5, gemini-2.5-flash)
     #[arg(long)]
     model: Option<String>,
 
@@ -67,6 +72,19 @@ enum Commands {
         /// Continue an existing trajectory session in multi-turn mode
         #[arg(long)]
         session: Option<String>,
+        /// Preload one or more cultivated skills by ID
+        #[arg(long)]
+        skill: Vec<String>,
+    },
+    /// Manage AI providers (Codex, DeepSeek, OpenAI, Claude, Gemini, Ollama) and switch models
+    Providers {
+        #[command(subcommand)]
+        action: ProviderCommands,
+    },
+    /// Manage and cultivate reusable Android automation Skills
+    Skills {
+        #[command(subcommand)]
+        action: SkillCommands,
     },
     /// Start HTTP + WebSocket daemon with embedded Trajectory Web UI
     Serve {
@@ -87,10 +105,60 @@ enum Commands {
     Eval { session_id: String },
 }
 
-fn resolve_or_create_auth_token(
-    token_file: Option<&Path>,
-    cfg: &AppConfig,
-) -> Result<String> {
+#[derive(Subcommand)]
+enum ProviderCommands {
+    /// List all configured AI providers and their available models
+    List,
+    /// Switch active AI provider (and optionally default model) and save to minharness.toml
+    Use {
+        provider_id: String,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Import Codex CLI OAuth credentials from ~/.codex/auth.json (or a custom path)
+    ImportCodex {
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Dynamically fetch live models from a provider endpoint
+    Models { provider_id: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum SkillCommands {
+    /// List all cultivated skills and their maturity levels
+    List,
+    /// Display a skill's full SKILL.md and accumulated lessons
+    Show { skill_id: String },
+    /// Cultivate a new skill or evolve an existing skill using AI (from a trajectory session or a goal)
+    Cultivate {
+        /// Distill from a recorded trajectory session ID
+        #[arg(long)]
+        from_session: Option<String>,
+        /// Natural-language goal or coaching feedback to cultivate a skill
+        #[arg(long)]
+        goal: Option<String>,
+        /// Existing skill ID to evolve/upgrade instead of creating a new one
+        #[arg(long)]
+        skill: Option<String>,
+        /// Extra user coaching notes / pitfalls
+        #[arg(long)]
+        feedback: Option<String>,
+        /// Preferred skill name when creating a new skill
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Enable or disable a skill
+    Toggle {
+        skill_id: String,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Delete a skill
+    Delete { skill_id: String },
+}
+
+fn resolve_or_create_auth_token(token_file: Option<&Path>, cfg: &AppConfig) -> Result<String> {
     if let Some(p) = token_file {
         if let Ok(raw) = std::fs::read_to_string(p) {
             let trimmed = raw.trim();
@@ -111,7 +179,6 @@ fn resolve_or_create_auth_token(
         }
     }
 
-    // Generate cryptographically random 256-bit (64 hex chars) token
     let generated = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -139,6 +206,10 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let cfg_path = cli
+        .config
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("minharness.toml"));
     let mut cfg = AppConfig::load(cli.config.as_deref())?;
 
     if let Some(t) = cli.transport.as_deref() {
@@ -151,7 +222,9 @@ async fn main() -> Result<()> {
     if let Some(s) = cli.serial {
         cfg.device.serial = s;
     }
-    if let Some(m) = cli.model {
+    if let Some(p) = cli.provider.as_deref() {
+        cfg.select_provider(p, cli.model.as_deref())?;
+    } else if let Some(m) = cli.model.clone() {
         cfg.model.model = m;
     }
     if let Some(mode) = cli.mode.as_deref() {
@@ -168,6 +241,8 @@ async fn main() -> Result<()> {
 
     let device: Arc<dyn DeviceBackend> = Arc::new(ShellDeviceBackend::new(cfg.to_device_config()));
     let store = TrajectoryStore::new(&cfg.agent.data_dir);
+    let skills = SkillStore::new(cfg.skills_dir_path());
+    let _ = skills.ensure_seed_skills().await;
 
     match cli.command {
         Commands::Observe { screenshot } => {
@@ -208,6 +283,193 @@ async fn main() -> Result<()> {
             }
             println!("\nTotal matched: {} / {}", count, pkgs.len());
         }
+        Commands::Providers { action } => match action {
+            ProviderCommands::List => {
+                println!(
+                    "Active Provider: {} | Model: {}\n",
+                    cfg.model.active_provider, cfg.model.model
+                );
+                for p in &cfg.providers {
+                    let active_mark = if p.id == cfg.model.active_provider {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    let cred = if p.has_credentials() {
+                        format!("READY ({})", p.masked_key_preview())
+                    } else {
+                        "NO KEY".to_string()
+                    };
+                    println!(
+                        "[{}] {:12} | {:28} | {:16} | {} | default={} | models={}",
+                        active_mark,
+                        p.id,
+                        p.name,
+                        p.kind.as_str(),
+                        cred,
+                        p.default_model,
+                        p.models.join(", ")
+                    );
+                }
+            }
+            ProviderCommands::Use { provider_id, model } => {
+                let (pid, pname) = {
+                    let p = cfg.select_provider(&provider_id, model.as_deref())?;
+                    (p.id.clone(), p.name.clone())
+                };
+                println!(
+                    "Switched active provider to '{}' ({}) | model: {}",
+                    pid, pname, cfg.model.model
+                );
+                cfg.save_to_file(&cfg_path)?;
+                println!("Saved to {}", cfg_path.display());
+            }
+            ProviderCommands::ImportCodex { path } => {
+                let (imported, src_path) = load_codex_auth_from_path(path.as_deref())?;
+                if let Some(p) = cfg.providers.iter_mut().find(|p| p.id == "codex-oauth") {
+                    if !imported.access_token.is_empty() {
+                        p.api_key = imported.access_token.clone();
+                    }
+                    if let Some(ref rt) = imported.refresh_token {
+                        p.refresh_token = rt.clone();
+                    }
+                    if let Some(ref acct) = imported.account_id {
+                        p.account_id = acct.clone();
+                    }
+                    p.auth_file = src_path.display().to_string();
+                }
+                if let Some(ref api_key) = imported.openai_api_key {
+                    if let Some(p) = cfg.providers.iter_mut().find(|p| p.id == "codex") {
+                        if p.api_key.trim().is_empty() {
+                            p.api_key = api_key.clone();
+                        }
+                    }
+                }
+                cfg.save_to_file(&cfg_path)?;
+                println!(
+                    "Imported Codex auth from {} (account_id={:?}, refresh_token={})",
+                    src_path.display(),
+                    imported.account_id,
+                    imported.refresh_token.is_some()
+                );
+            }
+            ProviderCommands::Models { provider_id } => {
+                let target_id = provider_id.unwrap_or_else(|| cfg.model.active_provider.clone());
+                let profile = cfg
+                    .providers
+                    .iter()
+                    .find(|p| p.id == target_id)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("provider '{}' not found", target_id))?;
+                let models = fetch_provider_models(&profile).await?;
+                println!("Models for {} ({}):", profile.id, models.len());
+                for m in models {
+                    println!("  - {}", m);
+                }
+            }
+        },
+        Commands::Skills { action } => match action {
+            SkillCommands::List => {
+                let list = skills.list_skills().await?;
+                if list.is_empty() {
+                    println!("No skills found in {}", skills.root_dir().display());
+                } else {
+                    for s in list {
+                        println!(
+                            "{} {:22} | {:10} | v{} | XP={:<4} | uses={}/{} | {} — {}",
+                            if s.enabled { "[ON] " } else { "[OFF]" },
+                            s.id,
+                            s.stage.label_zh(),
+                            s.version,
+                            s.xp,
+                            s.success_count,
+                            s.use_count,
+                            s.name,
+                            s.description
+                        );
+                    }
+                }
+            }
+            SkillCommands::Show { skill_id } => {
+                let s = skills.get_skill(&skill_id).await?;
+                println!(
+                    "=== {} ({}) · v{} · {} · XP={} ===",
+                    s.meta.name,
+                    s.meta.id,
+                    s.meta.version,
+                    s.meta.stage.label_zh(),
+                    s.meta.xp
+                );
+                println!("Description: {}", s.meta.description);
+                println!("Triggers: {:?}", s.meta.triggers);
+                println!("Tags: {:?}", s.meta.tags);
+                println!("\n{}\n", s.instructions);
+                if !s.meta.lessons.is_empty() {
+                    println!("--- Accumulated Lessons ({}) ---", s.meta.lessons.len());
+                    for l in &s.meta.lessons {
+                        println!("- [{}] {}", l.kind, l.note);
+                    }
+                }
+            }
+            SkillCommands::Cultivate {
+                from_session,
+                goal,
+                skill,
+                feedback,
+                name,
+            } => {
+                let model = build_provider(cfg.to_model_config())?;
+                let cultivated = if let Some(sid) = from_session {
+                    println!("Cultivating skill from trajectory '{}' using {}...", sid, model.model_name());
+                    SkillCultivator::cultivate_from_session(
+                        model,
+                        &store,
+                        &skills,
+                        &sid,
+                        skill.as_deref(),
+                        feedback.as_deref(),
+                        name.as_deref(),
+                    )
+                    .await?
+                } else if let Some(g) = goal {
+                    println!("Cultivating skill from goal using {}...", model.model_name());
+                    SkillCultivator::cultivate_from_goal(
+                        model,
+                        &skills,
+                        &g,
+                        feedback.as_deref(),
+                        skill.as_deref(),
+                    )
+                    .await?
+                } else {
+                    anyhow::bail!("specify either --from-session <id> or --goal <description>");
+                };
+                println!(
+                    "Cultivated Skill `{}` ({}) -> v{} ({}, XP={})",
+                    cultivated.meta.id,
+                    cultivated.meta.name,
+                    cultivated.meta.version,
+                    cultivated.meta.stage.label_zh(),
+                    cultivated.meta.xp
+                );
+            }
+            SkillCommands::Toggle { skill_id, state } => {
+                let enabled = state == "on";
+                let s = skills.set_enabled(&skill_id, enabled).await?;
+                println!("Skill '{}' is now {}", s.meta.id, if enabled { "ENABLED" } else { "DISABLED" });
+            }
+            SkillCommands::Delete { skill_id } => {
+                let deleted = skills.delete_skill(&skill_id).await?;
+                println!(
+                    "{}",
+                    if deleted {
+                        format!("Deleted skill '{}'", skill_id)
+                    } else {
+                        format!("Skill '{}' not found", skill_id)
+                    }
+                );
+            }
+        },
         Commands::Sessions { prune } => {
             if let Some(keep) = prune {
                 let (deleted, freed) = store.prune_sessions(keep, 0).await?;
@@ -249,8 +511,9 @@ async fn main() -> Result<()> {
             task,
             max_steps,
             session,
+            skill,
         } => {
-            let model = Arc::new(OpenAiCompatProvider::new(cfg.to_model_config())?);
+            let model = build_provider(cfg.to_model_config())?;
             let policy = Arc::new(PolicyEngine::new(cfg.to_policy_config()));
             let mut agent_cfg = cfg.to_agent_config();
             if let Some(ms) = max_steps {
@@ -286,6 +549,27 @@ async fn main() -> Result<()> {
                                 ev.session_id, turn_index
                             );
                             println!("Task: {}\n", task);
+                        }
+                        HarnessEvent::SkillActivated {
+                            step,
+                            skill_id,
+                            skill_name,
+                        } => {
+                            println!(
+                                "[Step {}] Skill Activated: {} ({})",
+                                step, skill_name, skill_id
+                            );
+                        }
+                        HarnessEvent::SkillCultivated {
+                            skill_id,
+                            skill_name,
+                            version,
+                            action,
+                        } => {
+                            println!(
+                                "[Skill] {} {} ({}) -> v{}",
+                                action, skill_name, skill_id, version
+                            );
                         }
                         HarnessEvent::StepObserved {
                             step,
@@ -434,9 +718,18 @@ async fn main() -> Result<()> {
                 store,
                 approvals,
                 tx,
-            );
+            )
+            .with_skills(skills);
             let res = runner
-                .run_with_session(&task, session.as_deref(), cancel)
+                .run_with_options(
+                    &task,
+                    RunOptions {
+                        continue_session_id: session,
+                        skill_ids: skill,
+                        practice_skill_id: None,
+                    },
+                    cancel,
+                )
                 .await;
             drop(runner);
             let _ = printer.await;
@@ -452,11 +745,7 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("invalid bind address '{}'", bind_str))?;
 
             let auth_token = resolve_or_create_auth_token(auth_token_file.as_deref(), &cfg)?;
-            let cfg_path = cli
-                .config
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("minharness.toml"));
-            let state = web::WebState::new(cfg, cfg_path, auth_token.clone(), device, store);
+            let state = web::WebState::new(cfg, cfg_path, auth_token.clone(), device, store, skills);
             let app = web::router(state);
 
             info!("MinHarness Web UI listening on http://{}", addr);

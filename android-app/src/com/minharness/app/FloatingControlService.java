@@ -24,6 +24,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import org.json.JSONArray;
@@ -32,7 +33,6 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Dynamic-Island style floating pill & expandable mini AI assistant sheet over any app.
@@ -61,10 +61,16 @@ public class FloatingControlService extends Service {
     private ImageView sheetActionIcon;
 
     private LinearLayout approvalBox;
+    private TextView approvalRiskPill;
     private TextView approvalText;
+    private ScrollView approvalDetailScroll;
     private TextView approvalActionDetail;
+    private TextView approvalDetailToggle;
     private EditText approvalNote;
     private String currentApprovalId = null;
+    private String currentApprovalRisk = "";
+    private String currentApprovalDetail = "";
+    private boolean approvalDetailExpanded = false;
 
     private boolean taskRunning = false;
     private boolean expanded = false;
@@ -76,7 +82,26 @@ public class FloatingControlService extends Service {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Runnable restoreGhostTask = this::restoreFromGhost;
     private final ExecutorService io = Executors.newFixedThreadPool(3);
-    private final AtomicBoolean sseActive = new AtomicBoolean(true);
+    private final HarnessApi.EventCallback sseListener = new HarnessApi.EventCallback() {
+        @Override
+        public void onConnectionState(boolean connected) {
+            if (connected) {
+                refreshInitialStatus();
+            } else {
+                mainHandler.post(() -> {
+                    if (!taskRunning) {
+                        capsuleDot.setBackground(Theme.circle(Theme.RED));
+                        capsuleText.setText("引擎离线");
+                    }
+                });
+            }
+        }
+
+        @Override
+        public void onEvent(JSONObject ev) {
+            mainHandler.post(() -> handleEvent(ev));
+        }
+    };
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -91,7 +116,7 @@ public class FloatingControlService extends Service {
         isRunning = true;
         startForegroundSafe();
         createOverlay();
-        startSseLoop();
+        HarnessEventHub.addListener(sseListener);
         refreshInitialStatus();
     }
 
@@ -107,7 +132,7 @@ public class FloatingControlService extends Service {
     @Override
     public void onDestroy() {
         isRunning = false;
-        sseActive.set(false);
+        HarnessEventHub.removeListener(sseListener);
         mainHandler.removeCallbacks(restoreGhostTask);
         io.shutdownNow();
         if (wm != null && root != null) {
@@ -226,9 +251,11 @@ public class FloatingControlService extends Service {
         statusFeed.setText(prevFeed);
         taskInput.setText(prevInput);
         if (currentApprovalId != null) {
+            applyApprovalRiskStyle(currentApprovalRisk);
             approvalText.setText(prevApprovalText);
-            approvalActionDetail.setText(prevApprovalDetail);
-            approvalActionDetail.setVisibility(prevApprovalDetail.isEmpty() ? View.GONE : View.VISIBLE);
+            currentApprovalDetail = prevApprovalDetail;
+            approvalDetailExpanded = false;
+            updateApprovalDetailView();
             approvalBox.setVisibility(View.VISIBLE);
         }
         if (wasExpanded) {
@@ -403,7 +430,7 @@ public class FloatingControlService extends Service {
         top.addView(collapse, cLp);
         miniSheet.addView(top);
 
-        // Inline HITL approval card (with explicit action detail preview)
+        // Inline HITL approval card (with clear risk badge + collapsible bounded action preview)
         approvalBox = new LinearLayout(this);
         approvalBox.setOrientation(LinearLayout.VERTICAL);
         approvalBox.setBackground(Theme.rounded(this, Theme.AMBER_BG, Theme.AMBER, 16));
@@ -414,25 +441,66 @@ public class FloatingControlService extends Service {
         );
         aLp.topMargin = Theme.dp(this, 10);
 
+        approvalRiskPill = Theme.pillChip(this, "", Theme.SURFACE_2, Theme.AMBER, Theme.AMBER);
+        approvalRiskPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        approvalRiskPill.setTypeface(Typeface.DEFAULT_BOLD);
+        approvalRiskPill.setPadding(Theme.dp(this, 8), Theme.dp(this, 3), Theme.dp(this, 8), Theme.dp(this, 3));
+        approvalRiskPill.setVisibility(View.GONE);
+        LinearLayout.LayoutParams rpLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        rpLp.bottomMargin = Theme.dp(this, 5);
+        approvalBox.addView(approvalRiskPill, rpLp);
+
         approvalText = new TextView(this);
         approvalText.setTextColor(Theme.TEXT);
         approvalText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        approvalText.setLineSpacing(0f, 1.28f);
+        approvalText.setMaxLines(6);
+        approvalText.setEllipsize(TextUtils.TruncateAt.END);
         approvalBox.addView(approvalText);
+
+        final int maxDetailScrollH = Theme.dp(this, 150);
+        approvalDetailScroll = new ScrollView(this) {
+            @Override
+            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                super.onMeasure(
+                    widthMeasureSpec,
+                    MeasureSpec.makeMeasureSpec(maxDetailScrollH, MeasureSpec.AT_MOST)
+                );
+            }
+        };
+        approvalDetailScroll.setBackground(Theme.rounded(this, Theme.CODE_BG, Theme.HAIRLINE, 8));
+        approvalDetailScroll.setVisibility(View.GONE);
 
         approvalActionDetail = new TextView(this);
         approvalActionDetail.setTextColor(Theme.TEXT_SOFT);
         approvalActionDetail.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         approvalActionDetail.setTypeface(Typeface.MONOSPACE);
-        approvalActionDetail.setBackground(Theme.rounded(this, Theme.CODE_BG, Theme.HAIRLINE, 8));
         approvalActionDetail.setPadding(Theme.dp(this, 8), Theme.dp(this, 6), Theme.dp(this, 8), Theme.dp(this, 6));
         approvalActionDetail.setMaxLines(4);
         approvalActionDetail.setEllipsize(TextUtils.TruncateAt.END);
-        approvalActionDetail.setVisibility(View.GONE);
+        approvalDetailScroll.addView(approvalActionDetail);
+
         LinearLayout.LayoutParams adLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
         adLp.topMargin = Theme.dp(this, 6);
-        approvalBox.addView(approvalActionDetail, adLp);
+        approvalBox.addView(approvalDetailScroll, adLp);
+
+        approvalDetailToggle = new TextView(this);
+        approvalDetailToggle.setTextColor(Theme.BRAND);
+        approvalDetailToggle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        approvalDetailToggle.setPadding(0, Theme.dp(this, 4), 0, 0);
+        approvalDetailToggle.setVisibility(View.GONE);
+        View.OnClickListener toggleListener = v -> {
+            if (currentApprovalDetail.isEmpty()) return;
+            approvalDetailExpanded = !approvalDetailExpanded;
+            updateApprovalDetailView();
+        };
+        approvalActionDetail.setOnClickListener(toggleListener);
+        approvalDetailToggle.setOnClickListener(toggleListener);
+        approvalBox.addView(approvalDetailToggle);
 
         approvalNote = new EditText(this);
         approvalNote.setHint("可选说明…");
@@ -564,6 +632,7 @@ public class FloatingControlService extends Service {
         if (text.isEmpty()) return;
         taskInput.setText("");
         setExpanded(false);
+        HarnessEventHub.ensureHealthy();
         io.execute(() -> {
             try {
                 JSONObject res = HarnessApi.startTask(text, null, null);
@@ -609,7 +678,15 @@ public class FloatingControlService extends Service {
                 boolean running = s.optBoolean("running", false);
                 JSONArray pending = s.optJSONArray("pending_approvals");
                 mainHandler.post(() -> {
-                    updateRunningUi(running, running ? "执行中…" : "MinHarness");
+                    if (running) {
+                        if (!taskRunning) {
+                            updateRunningUi(true, "执行中…");
+                        }
+                    } else {
+                        String cur = capsuleText != null ? capsuleText.getText().toString() : "";
+                        String idleLabel = "已完成".equals(cur) ? "已完成" : "MinHarness";
+                        updateRunningUi(false, idleLabel);
+                    }
                     if (pending != null && pending.length() > 0) {
                         JSONObject p = pending.optJSONObject(0);
                         if (p != null) {
@@ -626,25 +703,6 @@ public class FloatingControlService extends Service {
             } catch (Exception ignored) {
             }
         });
-    }
-
-    private void startSseLoop() {
-        io.execute(() -> HarnessApi.streamEvents(new HarnessApi.EventCallback() {
-            @Override
-            public void onConnectionState(boolean connected) {
-                mainHandler.post(() -> {
-                    if (!taskRunning) {
-                        capsuleDot.setBackground(Theme.circle(connected ? Theme.GREEN : Theme.RED));
-                        capsuleText.setText(connected ? "MinHarness" : "引擎离线");
-                    }
-                });
-            }
-
-            @Override
-            public void onEvent(JSONObject ev) {
-                mainHandler.post(() -> handleEvent(ev));
-            }
-        }, sseActive));
     }
 
     private void handleEvent(JSONObject ev) {
@@ -705,23 +763,77 @@ public class FloatingControlService extends Service {
         }
     }
 
+    private void applyApprovalRiskStyle(String risk) {
+        String r = risk == null ? "" : risk.toLowerCase();
+        if ("low".equals(r)) {
+            approvalBox.setBackground(Theme.rounded(this, Theme.GREEN_BG, Theme.GREEN, 16));
+            approvalRiskPill.setText("低危 · 只读探测");
+            approvalRiskPill.setTextColor(Theme.GREEN);
+            approvalRiskPill.setBackground(Theme.rounded(this, Theme.SURFACE, Theme.GREEN, 99));
+            approvalRiskPill.setVisibility(View.VISIBLE);
+        } else if ("critical".equals(r)) {
+            approvalBox.setBackground(Theme.rounded(this, Theme.RED_BG, Theme.RED, 16));
+            approvalRiskPill.setText("极高危 · 需仔细核对");
+            approvalRiskPill.setTextColor(Theme.RED);
+            approvalRiskPill.setBackground(Theme.rounded(this, Theme.SURFACE, Theme.RED, 99));
+            approvalRiskPill.setVisibility(View.VISIBLE);
+        } else if ("high".equals(r)) {
+            approvalBox.setBackground(Theme.rounded(this, Theme.AMBER_BG, Theme.AMBER, 16));
+            approvalRiskPill.setText("高危 · 需确认");
+            approvalRiskPill.setTextColor(Theme.AMBER);
+            approvalRiskPill.setBackground(Theme.rounded(this, Theme.SURFACE, Theme.AMBER, 99));
+            approvalRiskPill.setVisibility(View.VISIBLE);
+        } else if ("medium".equals(r)) {
+            approvalBox.setBackground(Theme.rounded(this, Theme.AMBER_BG, Theme.AMBER, 16));
+            approvalRiskPill.setText("中危 · 需确认");
+            approvalRiskPill.setTextColor(Theme.AMBER);
+            approvalRiskPill.setBackground(Theme.rounded(this, Theme.SURFACE, Theme.AMBER, 99));
+            approvalRiskPill.setVisibility(View.VISIBLE);
+        } else {
+            approvalBox.setBackground(Theme.rounded(this, Theme.AMBER_BG, Theme.AMBER, 16));
+            approvalRiskPill.setVisibility(View.GONE);
+        }
+    }
+
+    private void updateApprovalDetailView() {
+        if (currentApprovalDetail == null || currentApprovalDetail.isEmpty()) {
+            approvalDetailScroll.setVisibility(View.GONE);
+            approvalDetailToggle.setVisibility(View.GONE);
+            return;
+        }
+        approvalActionDetail.setText(currentApprovalDetail);
+        boolean isLong = currentApprovalDetail.length() > 110 || currentApprovalDetail.indexOf('\n') >= 0;
+        if (approvalDetailExpanded) {
+            approvalActionDetail.setMaxLines(Integer.MAX_VALUE);
+            approvalActionDetail.setEllipsize(null);
+            approvalDetailToggle.setText("收起命令 ▲");
+        } else {
+            approvalActionDetail.setMaxLines(4);
+            approvalActionDetail.setEllipsize(TextUtils.TruncateAt.END);
+            approvalDetailToggle.setText("展开完整命令（共 " + currentApprovalDetail.length() + " 字）▼");
+        }
+        approvalDetailScroll.setVisibility(View.VISIBLE);
+        approvalDetailToggle.setVisibility(isLong ? View.VISIBLE : View.GONE);
+    }
+
     private void showApprovalOverlay(String reqId, int step, String reason, String risk, JSONObject actionObj) {
         restoreFromGhost();
         currentApprovalId = reqId;
-        String riskTag = MainActivity.formatRiskBadge(risk);
-        approvalText.setText("第 " + step + " 步" + riskTag + "需要确认：\n" + reason);
-        String detail = MainActivity.formatApprovalActionPreview(actionObj);
-        if (!detail.isEmpty()) {
-            approvalActionDetail.setText(detail);
-            approvalActionDetail.setVisibility(View.VISIBLE);
-        } else {
-            approvalActionDetail.setVisibility(View.GONE);
-        }
+        currentApprovalRisk = risk == null ? "" : risk;
+        applyApprovalRiskStyle(currentApprovalRisk);
+        approvalText.setText("第 " + step + " 步：" + reason);
+        currentApprovalDetail = MainActivity.formatApprovalActionPreview(actionObj);
+        approvalDetailExpanded = false;
+        updateApprovalDetailView();
         approvalNote.setText("");
         approvalBox.setVisibility(View.VISIBLE);
-        capsuleDot.setBackground(Theme.circle(Theme.AMBER));
-        capsuleText.setText("需要确认");
-        setExpanded(true);
+        String r = currentApprovalRisk.toLowerCase();
+        capsuleDot.setBackground(Theme.circle("low".equals(r) ? Theme.GREEN : ("critical".equals(r) ? Theme.RED : Theme.AMBER)));
+        capsuleText.setText("low".equals(r) ? "只读确认" : "需要确认");
+        // Avoid popping a duplicate expanded sheet on top of MainActivity when user is already viewing it
+        if (!MainActivity.isInForeground) {
+            setExpanded(true);
+        }
     }
 
     private void updateRunningUi(boolean running, String label) {

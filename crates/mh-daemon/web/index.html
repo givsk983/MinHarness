@@ -16,6 +16,7 @@
     --accent-2: #22c55e;
     --warn: #f59e0b;
     --danger: #ef4444;
+    --purple: #a78bfa;
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
   * { box-sizing: border-box; }
@@ -42,15 +43,16 @@
   .pill.ok { color: #86efac; border-color: rgba(34,197,94,0.4); }
   .pill.warn { color: #fde68a; border-color: rgba(245,158,11,0.4); }
   .pill.err { color: #fca5a5; border-color: rgba(239,68,68,0.4); }
+  .pill.purple { color: #ddd6fe; border-color: rgba(167,139,250,0.45); background: rgba(167,139,250,0.12); }
 
-  main { max-width: 1160px; margin: 0 auto; padding: 16px; display: grid; grid-template-columns: 1fr 320px; gap: 16px; }
-  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+  main { max-width: 1220px; margin: 0 auto; padding: 16px; display: grid; grid-template-columns: 1fr 340px; gap: 16px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
 
   .card {
     background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px;
     margin-bottom: 14px;
   }
-  .card h3 { margin: 0 0 10px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; display: flex; justify-content: space-between; align-items: center; }
+  .card h3 { margin: 0 0 10px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 
   textarea, input, select {
     width: 100%; background: var(--panel-2); color: var(--text);
@@ -67,6 +69,7 @@
   button.secondary { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
   button.danger { background: var(--danger); }
   button.success { background: var(--accent-2); color: #052e16; }
+  button.purple { background: #7c3aed; color: #fff; }
   button.sm { padding: 4px 8px; font-size: 11px; }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
 
@@ -91,6 +94,7 @@
   .badge.ok { background: rgba(34,197,94,0.18); color: #86efac; }
   .badge.fail { background: rgba(239,68,68,0.18); color: #fca5a5; }
   .badge.warn { background: rgba(245,158,11,0.18); color: #fde68a; }
+  .badge.purple { background: rgba(167,139,250,0.2); color: #ddd6fe; }
   pre {
     margin: 6px 0 0; padding: 9px; border-radius: 8px; background: #0a0e16;
     font-family: var(--mono); font-size: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-word;
@@ -99,31 +103,45 @@
   details summary { cursor: pointer; color: var(--muted); font-size: 12px; margin-top: 6px; }
   .thumb { max-width: 180px; border-radius: 8px; border: 1px solid var(--border); margin-top: 8px; display: block; }
 
-  .session-item {
+  .session-item, .list-card {
     padding: 9px; border-radius: 8px; border: 1px solid var(--border); margin-bottom: 8px;
     cursor: pointer; background: var(--panel-2); font-size: 12px;
     display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;
   }
-  .session-item:hover { border-color: var(--accent); }
-  .session-item.active { border-color: var(--accent-2); }
+  .session-item:hover, .list-card:hover { border-color: var(--accent); }
+  .session-item.active, .list-card.active { border-color: var(--accent-2); }
   .muted { color: var(--muted); font-size: 12px; }
   .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 10px; }
   .stat { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px; text-align: center; }
   .stat b { display: block; font-size: 15px; font-family: var(--mono); }
 
   .modal-backdrop {
-    display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.68); z-index: 40;
+    display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.72); z-index: 40;
     align-items: center; justify-content: center; padding: 16px;
   }
   .modal-backdrop.open { display: flex; }
   .modal {
     background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
-    width: 100%; max-width: 480px; max-height: 88vh; overflow-y: auto; padding: 18px;
+    width: 100%; max-width: 560px; max-height: 90vh; overflow-y: auto; padding: 18px;
   }
+  .modal.wide { max-width: 820px; }
   .field { margin-bottom: 10px; }
   .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
   .chk { display: flex; align-items: center; gap: 8px; font-size: 13px; margin: 6px 0; }
   .chk input { width: auto; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 8px; flex-wrap: wrap; }
+  .tab-btn { background: var(--panel-2); color: var(--muted); border: 1px solid var(--border); padding: 6px 12px; border-radius: 8px; font-size: 12px; }
+  .tab-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .split-2 { display: grid; grid-template-columns: 260px 1fr; gap: 14px; }
+  @media (max-width: 720px) { .split-2 { grid-template-columns: 1fr; } }
+  .xp-bar { height: 5px; background: #0a0e16; border-radius: 99px; overflow: hidden; margin-top: 4px; }
+  .xp-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); }
+  .chip-row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+  .chip {
+    font-size: 11px; padding: 3px 8px; border-radius: 999px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text); cursor: pointer;
+  }
+  .chip.selected { background: rgba(79,140,255,0.2); border-color: var(--accent); color: #bfdbfe; }
 </style>
 </head>
 <body>
@@ -135,6 +153,8 @@
   </div>
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
     <span class="pill" id="run-pill">空闲</span>
+    <button class="secondary" onclick="openProvidersModal()">🤖 AI 接入</button>
+    <button class="purple" onclick="openSkillsModal()">🌱 Skill 工坊 <span id="skill-count-badge"></span></button>
     <button class="secondary" onclick="observeNow()">👁️ 观察屏幕</button>
     <button class="secondary" onclick="openSettings()">⚙️ 配置</button>
   </div>
@@ -162,26 +182,38 @@
           多轮续聊中 <a href="#" onclick="clearContinue();return false;" style="color:#fca5a5;margin-left:6px;text-decoration:none;">× 新会话</a>
         </span>
       </h3>
-      <textarea id="task-input" placeholder="例如：打开系统设置，查一下当前安卓版本和电池电量，然后告诉我结果"></textarea>
+      <textarea id="task-input" placeholder="例如：打开系统设置查安卓版本；或直接说「帮我培养一个每日签到的 Skill」"></textarea>
+
+      <!-- Provider + Model + Effort + Mode Switcher -->
       <div class="row">
-        <select id="mode-select">
-          <option value="safe_gui">安全模式 (Safe GUI)</option>
-          <option value="observe_only">只读模式 (Observe Only)</option>
-          <option value="full_auto">全自动模式 (Full Auto)</option>
-        </select>
-        <input id="model-input" list="model-presets" style="flex:1;min-width:150px;" value="deepseek-flash" placeholder="模型名称" />
-        <datalist id="model-presets">
-          <option value="deepseek-flash">DeepSeek V4 Flash</option>
-          <option value="deepseek-v4-pro">DeepSeek V4 Pro</option>
-        </datalist>
-        <select id="effort-select" style="max-width:160px;">
+        <select id="provider-select" onchange="onProviderQuickSwitch()" style="min-width:165px;"></select>
+        <input id="model-input" list="model-presets" style="flex:1.2;min-width:160px;" value="deepseek-flash" placeholder="模型 ID（可直接切换或输入）" onchange="onModelQuickChange()" />
+        <datalist id="model-presets"></datalist>
+        <select id="effort-select" style="max-width:150px;">
           <option value="off">思考：关闭</option>
           <option value="low">思考：浅度 (low)</option>
           <option value="high" selected>思考：深度 (high)</option>
           <option value="max">思考：极限 (max)</option>
         </select>
-        <button id="btn-start" onclick="startTask()">▶ 启动任务</button>
-        <button id="btn-stop" class="danger" onclick="stopTask()" disabled>⏹ 急停</button>
+        <select id="mode-select" style="max-width:155px;">
+          <option value="safe_gui">安全模式</option>
+          <option value="observe_only">只读模式</option>
+          <option value="full_auto">全自动模式</option>
+        </select>
+      </div>
+
+      <!-- Optional Active Skill Quick Selector + Action Buttons -->
+      <div class="row" style="justify-content:space-between;">
+        <div style="display:flex;gap:8px;align-items:center;flex:1;min-width:200px;">
+          <select id="skill-select" style="max-width:260px;">
+            <option value="">🌱 自动匹配 Skill（默认）</option>
+          </select>
+          <button class="secondary sm" onclick="openSkillsModal('cultivate')">+ 培养 Skill</button>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button id="btn-start" onclick="startTask()">▶ 启动任务</button>
+          <button id="btn-stop" class="danger" onclick="stopTask()" disabled>⏹ 急停</button>
+        </div>
       </div>
     </div>
 
@@ -206,50 +238,185 @@
   <aside>
     <div class="card">
       <h3>
+        <span>🌱 我的 Skill 技能库</span>
+        <button class="secondary sm" onclick="openSkillsModal()">管理 / 培养</button>
+      </h3>
+      <div id="sidebar-skills" class="muted">加载中...</div>
+    </div>
+
+    <div class="card">
+      <h3>
         <span>历史轨迹回放</span>
         <button class="secondary sm" onclick="pruneSessions()">清理旧记录</button>
       </h3>
       <div id="sessions-list" class="muted">加载中...</div>
     </div>
-    <div class="card">
-      <h3>安全提示</h3>
-      <div class="muted">
-        • 已启用本地 Bearer Token 鉴权与防跨站 Origin 校验。<br/>
-        • 破坏性 Shell 绕过变形与危险 KSU 脚本将被静态拦截。<br/>
-        • 手机本地运行时，<b>1.5秒内连按3次音量下键</b>触发物理急停。
-      </div>
-    </div>
+
     <div class="card">
       <h3>关于 MinHarness</h3>
       <div class="muted" id="about-device">
-        MinHarness v0.1.0 · Rust Android Root AI GUI Harness
+        MinHarness · Multi-AI & Self-Cultivating Skill Harness
       </div>
       <div class="row" style="margin-top:8px;">
-        <a href="https://github.com/givsk983/MinHarness" target="_blank" rel="noopener" style="color:var(--accent);font-size:12px;text-decoration:none;">GitHub 仓库 (MinHarness.git) ↗</a>
-        <a href="https://t.me/mbazhuan" target="_blank" rel="noopener" style="color:var(--accent-2);font-size:12px;text-decoration:none;">Telegram 频道 (@mbazhuan) ↗</a>
+        <a href="https://github.com/givsk983/MinHarness" target="_blank" rel="noopener" style="color:var(--accent);font-size:12px;text-decoration:none;">GitHub 仓库 ↗</a>
+        <a href="https://t.me/mbazhuan" target="_blank" rel="noopener" style="color:var(--accent-2);font-size:12px;text-decoration:none;">Telegram (@mbazhuan) ↗</a>
       </div>
     </div>
   </aside>
 </main>
 
-<!-- Settings Modal -->
+<!-- AI Providers Manager Modal -->
+<div class="modal-backdrop" id="providers-modal">
+  <div class="modal wide">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h3 style="margin:0;">🤖 AI 接入方式与模型切换管理</h3>
+      <button class="secondary sm" onclick="closeProvidersModal()">关闭</button>
+    </div>
+    <div class="split-2">
+      <div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <span class="muted">已配置接入（点击编辑）</span>
+          <button class="sm" onclick="newCustomProviderForm()">+ 新增自定义</button>
+        </div>
+        <div id="provider-list"></div>
+        <div class="card" style="margin-top:10px;padding:10px;">
+          <div style="font-size:12px;font-weight:700;margin-bottom:6px;">⚡ Codex CLI / ChatGPT OAuth 快捷导入</div>
+          <div class="muted" id="codex-detect-hint" style="margin-bottom:6px;">支持自动读取 ~/.codex/auth.json 或粘贴 JSON</div>
+          <button class="sm success" style="width:100%;margin-bottom:6px;" onclick="importLocalCodexAuth()">一键读取本机 ~/.codex/auth.json</button>
+          <textarea id="codex-paste-json" style="min-height:56px;font-family:var(--mono);font-size:11px;" placeholder="或直接粘贴 auth.json 内容 / access_token..."></textarea>
+          <button class="sm secondary" style="width:100%;margin-top:6px;" onclick="importPastedCodexAuth()">导入粘贴的 Codex 凭证并切换</button>
+        </div>
+      </div>
+      <div>
+        <div class="field"><label>提供商 ID（英文标识，如 codex / anthropic / my-relay）</label><input id="p-id" /></div>
+        <div class="field"><label>显示名称</label><input id="p-name" /></div>
+        <div class="field">
+          <label>协议接入类型 (Provider Kind)</label>
+          <select id="p-kind">
+            <option value="openai_chat">OpenAI Chat 兼容 (/v1/chat/completions · DeepSeek / OpenAI / OpenRouter / Ollama)</option>
+            <option value="openai_responses">OpenAI Responses API (/v1/responses · Codex / GPT-5)</option>
+            <option value="codex_oauth">Codex CLI / ChatGPT OAuth (chatgpt.com/backend-api/codex)</option>
+            <option value="anthropic">Anthropic Messages API (/v1/messages · Claude)</option>
+            <option value="gemini">Google Gemini Native API (generateContent)</option>
+          </select>
+        </div>
+        <div class="field"><label>API Base URL</label><input id="p-url" /></div>
+        <div class="field"><label>API Key / Access Token（留空保持不变）</label><input id="p-key" type="password" placeholder="sk-... 或留空保持现有凭证" /></div>
+        <div class="field"><label>默认模型 ID</label><input id="p-default-model" placeholder="gpt-5.3-codex / deepseek-flash / claude-sonnet-4-5" /></div>
+        <div class="field">
+          <label>可选模型列表（逗号分隔，可点击右侧在线拉取）</label>
+          <div style="display:flex;gap:6px;">
+            <input id="p-models" placeholder="model-1, model-2, ..." />
+            <button class="secondary sm" style="white-space:nowrap;" onclick="fetchModelsForCurrentForm()">🔄 拉取模型</button>
+          </div>
+        </div>
+        <div class="field" id="p-oauth-fields" style="display:none;">
+          <label>Codex OAuth 扩展项（auth_file / account_id / refresh_token）</label>
+          <input id="p-auth-file" placeholder="auth.json 路径（可选）" style="margin-bottom:6px;" />
+          <input id="p-account-id" placeholder="ChatGPT Account ID（可选，自动从 JWT 解析）" style="margin-bottom:6px;" />
+          <input id="p-refresh-token" type="password" placeholder="Refresh Token（留空保持不变）" />
+        </div>
+        <div class="row">
+          <label class="chk"><input type="checkbox" id="p-vision" /> 支持视觉截屏</label>
+          <label class="chk"><input type="checkbox" id="p-key-opt" /> 本地免 API Key（如 Ollama）</label>
+        </div>
+        <div class="row" style="justify-content:space-between;margin-top:14px;">
+          <button class="danger sm" id="p-delete-btn" onclick="deleteCurrentProvider()">删除此接入</button>
+          <div style="display:flex;gap:8px;">
+            <button class="secondary" onclick="saveProviderForm(false)">仅保存</button>
+            <button class="success" onclick="saveProviderForm(true)">保存并切换使用</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Skill Workshop & Cultivation Modal -->
+<div class="modal-backdrop" id="skills-modal">
+  <div class="modal wide">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <h3 style="margin:0;">🌱 Skill 工坊 · 自主培养与迭代进化</h3>
+      <button class="secondary sm" onclick="closeSkillsModal()">关闭</button>
+    </div>
+    <div class="tabs">
+      <button class="tab-btn active" id="tab-sk-lib" onclick="switchSkillTab('lib')">📚 我的技能库</button>
+      <button class="tab-btn" id="tab-sk-cultivate" onclick="switchSkillTab('cultivate')">🌱 AI 培育 / 轨迹提炼</button>
+      <button class="tab-btn" id="tab-sk-manual" onclick="switchSkillTab('manual')">✏️ 手动编写 / 导入 SKILL.md</button>
+    </div>
+
+    <!-- Tab 1: Library & Evolution -->
+    <div id="sk-panel-lib">
+      <div class="split-2">
+        <div id="skills-modal-list" style="max-height:58vh;overflow-y:auto;"></div>
+        <div id="skill-detail-pane">
+          <div class="muted">点击左侧任意 Skill 查看详情、经验值、演练或迭代升级。</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 2: AI Cultivation (From Goal or From Trajectory) -->
+    <div id="sk-panel-cultivate" style="display:none;">
+      <div class="field">
+        <label>培养来源模式</label>
+        <select id="cult-mode" onchange="toggleCultMode()">
+          <option value="goal">✨ 一句话想法培育新 Skill（或优化现有 Skill）</option>
+          <option value="session">🎬 从真实手机执行轨迹提炼培养（做一遍就学会）</option>
+        </select>
+      </div>
+      <div class="field" id="cult-session-wrap" style="display:none;">
+        <label>选择要提炼的历史轨迹会话</label>
+        <select id="cult-session-select"></select>
+      </div>
+      <div class="field">
+        <label>目标 Skill（留空则培育全新 Skill；选择已有 Skill 则将其进化升级）</label>
+        <select id="cult-target-skill">
+          <option value="">（新建全新 Skill）</option>
+        </select>
+      </div>
+      <div class="field" id="cult-goal-wrap">
+        <label>想培养什么技能 / 指导意见</label>
+        <textarea id="cult-goal" placeholder="例如：帮我培养一个每天自动打开京东签到领京豆、遇到广告先跳过的 Skill；或者输入针对已有 Skill 的优化建议"></textarea>
+      </div>
+      <div class="field">
+        <label>补充注意事项 / 避坑反馈（可选）</label>
+        <input id="cult-feedback" placeholder="例如：不要点支付按钮；遇到青少年弹窗先点我知道了" />
+      </div>
+      <div class="row" style="justify-content:flex-end;">
+        <button class="purple" id="btn-cultivate-go" onclick="runSkillCultivation()">🌱 启动 AI 培养</button>
+      </div>
+    </div>
+
+    <!-- Tab 3: Manual Authoring / Import SKILL.md -->
+    <div id="sk-panel-manual" style="display:none;">
+      <div class="field"><label>Skill ID（英文 slug，留空自动生成）</label><input id="sk-edit-id" placeholder="e.g. meituan-coupon-check" /></div>
+      <div class="field"><label>Skill 名称</label><input id="sk-edit-name" placeholder="美团每日领神券" /></div>
+      <div class="field"><label>触发描述（何时调用）</label><input id="sk-edit-desc" placeholder="当用户要求领外卖券或查美团优惠时触发" /></div>
+      <div class="field"><label>触发关键词（逗号分隔）</label><input id="sk-edit-triggers" placeholder="美团, 外卖券, 神券" /></div>
+      <div class="field"><label>标签（逗号分隔）</label><input id="sk-edit-tags" placeholder="gui, daily" /></div>
+      <div class="field"><label>执行指令（Markdown SOP）</label><textarea id="sk-edit-body" style="min-height:130px;font-family:var(--mono);font-size:12px;" placeholder="## 执行步骤&#10;1. launch_app(&quot;美团&quot;)&#10;2. ..."></textarea></div>
+      <div class="row" style="justify-content:flex-end;">
+        <button class="success" onclick="saveManualSkill()">💾 保存 Skill</button>
+      </div>
+      <hr style="border:0;border-top:1px solid var(--border);margin:14px 0;" />
+      <div class="field">
+        <label>或直接粘贴标准 SKILL.md（含 YAML frontmatter）导入</label>
+        <textarea id="sk-import-md" style="min-height:90px;font-family:var(--mono);font-size:12px;" placeholder="---&#10;name: 我的技能&#10;description: ...&#10;---&#10;## 步骤..."></textarea>
+      </div>
+      <div class="row" style="justify-content:flex-end;">
+        <button class="secondary" onclick="importSkillMd()">📥 导入 SKILL.md</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- General Settings Modal -->
 <div class="modal-backdrop" id="settings-modal">
   <div class="modal">
-    <h3 style="margin-top:0;">⚙️ MinHarness 配置</h3>
-    <div class="field"><label>API Key（留空保持不变）</label><input id="cfg-key" type="password" placeholder="sk-..." /></div>
-    <div class="field"><label>API Base URL</label><input id="cfg-url" /></div>
-    <div class="field"><label>模型 ID</label><input id="cfg-model" /></div>
-    <div class="field">
-      <label>协议方言 (Provider Dialect)</label>
-      <select id="cfg-dialect">
-        <option value="auto">自动识别 (auto)</option>
-        <option value="deepseek">DeepSeek (thinking + reasoning_effort)</option>
-        <option value="openai">OpenAI / o-series / Gemini 兼容</option>
-        <option value="generic">通用 OpenAI 兼容 (generic)</option>
-      </select>
-    </div>
+    <h3 style="margin-top:0;">⚙️ MinHarness 系统配置</h3>
     <div class="field"><label>GitHub 下载镜像前缀（可选，如 https://gh-proxy.com）</label><input id="cfg-gh-proxy" placeholder="留空直连 GitHub" /></div>
     <div class="field"><label>单次任务最大步数</label><input id="cfg-steps" type="number" min="1" max="100" /></div>
+    <label class="chk"><input type="checkbox" id="cfg-skills" /> 启用 Skill 技能库与自主培养工具</label>
     <label class="chk"><input type="checkbox" id="cfg-shell" /> 启用 Root / KernelSU 极客工具链</label>
     <label class="chk"><input type="checkbox" id="cfg-vision" /> 启用按需多模态视觉兜底（需多模态模型）</label>
     <label class="chk"><input type="checkbox" id="cfg-ss" /> 保留每步屏幕截图</label>
@@ -267,6 +434,11 @@ let currentApprovalId = null;
 let viewingReplayId = null;
 let continueSessionId = null;
 let promptSum = 0, cacheSum = 0, compSum = 0;
+let providersCache = [];
+let activeProviderId = 'deepseek';
+let skillsCache = [];
+let sessionsCache = [];
+let selectedSkillDetailId = null;
 
 function initAuthToken() {
   const params = new URLSearchParams(location.search);
@@ -298,8 +470,7 @@ function esc(s) {
 
 function setContinueSession(sid) {
   continueSessionId = sid;
-  const badge = document.getElementById('continue-badge');
-  badge.style.display = sid ? 'inline-block' : 'none';
+  document.getElementById('continue-badge').style.display = sid ? 'inline-block' : 'none';
 }
 function clearContinue() { setContinueSession(null); }
 
@@ -322,21 +493,85 @@ async function fetchDevice() {
       const aboutEl = document.getElementById('about-device');
       if (aboutEl) {
         const scr = d.screen ? `${d.screen.width}×${d.screen.height}` : '';
-        aboutEl.innerHTML = `MinHarness v0.1.0 · Rust Root AI Harness<br/>本机：${esc(d.model)} · Android ${esc(d.android_version)} (SDK ${d.sdk_int}) · ${esc(d.abi)} ${esc(scr)}<br/>状态：${d.is_root_available ? 'Root 已就绪' : 'Shell 模式'} · ${d.dex_bridge_active ? 'DEX 桥接已连接' : '按需桥接'}`;
+        aboutEl.innerHTML = `MinHarness · Multi-AI & Skill Harness<br/>本机：${esc(d.model)} · Android ${esc(d.android_version)} (SDK ${d.sdk_int}) · ${esc(d.abi)} ${esc(scr)}`;
       }
     } else {
       pill.textContent = '设备未连接: ' + (r.error || 'unknown');
       pill.className = 'pill err';
     }
-  } catch (e) {
+  } catch {
     pill.textContent = '设备查询失败';
     pill.className = 'pill err';
   }
 }
 
+async function loadProviders() {
+  try {
+    const r = await apiFetch('/api/providers').then(x => x.json());
+    if (!r.ok) return;
+    providersCache = r.providers || [];
+    activeProviderId = r.active_provider || (providersCache[0]?.id || 'deepseek');
+
+    const sel = document.getElementById('provider-select');
+    sel.innerHTML = providersCache.map(p =>
+      `<option value="${esc(p.id)}" ${p.id === activeProviderId ? 'selected' : ''}>${p.has_credentials ? '● ' : '○ '}${esc(p.name)}</option>`
+    ).join('');
+
+    syncModelDatalistForProvider(activeProviderId, r.active_model);
+    if (r.reasoning_effort) document.getElementById('effort-select').value = r.reasoning_effort;
+
+    const hint = document.getElementById('codex-detect-hint');
+    if (hint) {
+      hint.textContent = r.codex_auth_path
+        ? `已检测到本机 Codex 凭证：${r.codex_auth_path}`
+        : '未检测到本机 ~/.codex/auth.json，可在下方直接粘贴内容导入';
+    }
+    renderProviderModalList();
+  } catch {}
+}
+
+function syncModelDatalistForProvider(pid, preferModel) {
+  const p = providersCache.find(x => x.id === pid);
+  const dl = document.getElementById('model-presets');
+  const inp = document.getElementById('model-input');
+  if (!p) return;
+  const models = p.models || [];
+  dl.innerHTML = models.map(m => `<option value="${esc(m)}">${esc(p.name)} · ${esc(m)}</option>`).join('');
+  inp.value = preferModel || p.default_model || models[0] || '';
+}
+
+async function onProviderQuickSwitch() {
+  const pid = document.getElementById('provider-select').value;
+  activeProviderId = pid;
+  const p = providersCache.find(x => x.id === pid);
+  const nextModel = p ? p.default_model : '';
+  syncModelDatalistForProvider(pid, nextModel);
+  await apiFetch('/api/providers/active', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider_id: pid, model: nextModel })
+  });
+}
+
+async function onModelQuickChange() {
+  const pid = document.getElementById('provider-select').value;
+  const model = document.getElementById('model-input').value.trim();
+  if (!pid || !model) return;
+  await apiFetch('/api/providers/active', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider_id: pid, model })
+  });
+}
+
 async function fetchStatus() {
   try {
     const s = await apiFetch('/api/status').then(x => x.json());
+    if (s.active_provider) {
+      activeProviderId = s.active_provider;
+      const sel = document.getElementById('provider-select');
+      if (sel && sel.options.length > 0) sel.value = s.active_provider;
+    }
     if (s.model) document.getElementById('model-input').value = s.model;
     if (s.reasoning_effort) document.getElementById('effort-select').value = s.reasoning_effort;
     if (s.mode) document.getElementById('mode-select').value = s.mode;
@@ -369,8 +604,8 @@ function hideStreamBox() {
   document.getElementById('stream-text').textContent = '';
 }
 
-async function startTask() {
-  const task = document.getElementById('task-input').value.trim();
+async function startTask(overrideTask, practiceSkillId) {
+  const task = (overrideTask ?? document.getElementById('task-input').value).trim();
   if (!task) return alert('请先输入任务描述');
   viewingReplayId = null;
   document.getElementById('timeline-title').textContent = '实时轨迹流 (Trajectory)';
@@ -380,12 +615,16 @@ async function startTask() {
     updateStats(0);
     document.getElementById('timeline').innerHTML = '';
   }
+  const chosenSkill = document.getElementById('skill-select').value;
   const payload = {
     task,
+    provider_id: document.getElementById('provider-select').value,
     mode: document.getElementById('mode-select').value,
     model: document.getElementById('model-input').value.trim(),
-    reasoning_effort: document.getElementById('effort-select').value
+    reasoning_effort: document.getElementById('effort-select').value,
+    skill_ids: chosenSkill ? [chosenSkill] : []
   };
+  if (practiceSkillId) payload.practice_skill_id = practiceSkillId;
   if (continueSessionId) payload.session_id = continueSessionId;
   const r = await apiFetch('/api/tasks', {
     method: 'POST',
@@ -393,7 +632,7 @@ async function startTask() {
     body: JSON.stringify(payload)
   }).then(x => x.json());
   if (!r.ok) { alert('启动失败: ' + r.error); return; }
-  document.getElementById('task-input').value = '';
+  if (!overrideTask) document.getElementById('task-input').value = '';
   setRunning(true);
 }
 
@@ -425,9 +664,25 @@ async function observeNow() {
 
 function showApproval(req) {
   currentApprovalId = req.request_id;
-  const riskTag = req.risk ? ` [${req.risk.toUpperCase()}]` : '';
-  document.getElementById('approval-reason').textContent = `[Step ${req.step}] (${req.kind})${riskTag} ${req.reason}`;
-  document.getElementById('approval-action').textContent = JSON.stringify(req.action, null, 2);
+  const riskMap = {
+    low: ' [低危·只读]',
+    medium: ' [中危]',
+    high: ' [高危]',
+    critical: ' [极高危]'
+  };
+  const riskKey = req.risk ? String(req.risk).toLowerCase() : '';
+  const riskTag = riskMap[riskKey] || (req.risk ? ` [${req.risk.toUpperCase()}]` : '');
+  const reasonEl = document.getElementById('approval-reason');
+  reasonEl.style.whiteSpace = 'pre-wrap';
+  reasonEl.style.lineHeight = '1.5';
+  reasonEl.textContent = `第 ${req.step} 步${riskTag}：${req.reason}`;
+  const act = req.action;
+  if (act && act.action === 'shell') {
+    const prefix = act.as_root ? '[ROOT] $ ' : '$ ';
+    document.getElementById('approval-action').textContent = prefix + (act.command || '');
+  } else {
+    document.getElementById('approval-action').textContent = JSON.stringify(act, null, 2);
+  }
   document.getElementById('approval-note').value = '';
   document.getElementById('approval-box').classList.add('visible');
 }
@@ -468,6 +723,11 @@ function renderEvent(ev, sessionId, isReplay) {
     div.innerHTML = `<div class="event-head"><span class="badge ok">START</span><span class="muted">${esc(ev.model)} · ${esc(ev.mode)}</span></div><div><b>${esc(ev.task)}</b></div>`;
   } else if (t === 'turn_started') {
     div.innerHTML = `<div class="event-head"><span class="badge ok">TURN #${ev.turn_index}</span></div><div><b>${esc(ev.task)}</b></div>`;
+  } else if (t === 'skill_activated') {
+    div.innerHTML = `<div class="event-head"><span class="badge purple">SKILL ACTIVE #${ev.step}</span><span class="muted">${esc(ev.skill_id)}</span></div><div>已载入技能：<b>${esc(ev.skill_name)}</b></div>`;
+  } else if (t === 'skill_cultivated') {
+    if (!isReplay) loadSkills();
+    div.innerHTML = `<div class="event-head"><span class="badge purple">SKILL ${esc(ev.action).toUpperCase()}</span><span class="muted">v${ev.version}</span></div><div>🌱 技能 <b>${esc(ev.skill_name)}</b> (<code>${esc(ev.skill_id)}</code>) 已更新！</div>`;
   } else if (t === 'step_observed') {
     const tokQ = authToken ? `?token=${encodeURIComponent(authToken)}` : '';
     const img = ev.screenshot_file
@@ -515,13 +775,16 @@ function renderEvent(ev, sessionId, isReplay) {
   } else if (t === 'stuck_warning') {
     div.innerHTML = `<div class="event-head"><span class="badge warn">STUCK #${ev.step}</span></div><div>检测到界面停滞/循环（count=${ev.identical_count}），已自动注入策略切换提示</div>`;
   } else if (t === 'session_finished') {
-    if (!isReplay) { setRunning(false); loadSessions(); }
+    if (!isReplay) { setRunning(false); loadSessions(); loadSkills(); }
     div.innerHTML = `
       <div class="event-head">
         <span class="badge ${ev.status === 'completed' ? 'ok' : 'warn'}">FINISHED · ${esc(ev.status)}</span>
         <span class="muted">steps=${ev.total_steps}</span>
       </div>
-      <div style="white-space:pre-wrap;"><b>${esc(ev.summary)}</b></div>`;
+      <div style="white-space:pre-wrap;"><b>${esc(ev.summary)}</b></div>
+      <div class="row" style="margin-top:8px;">
+        <button class="purple sm" onclick="openCultivateFromSession('${esc(sessionId)}')">🌱 从本次轨迹提炼培养 Skill</button>
+      </div>`;
   } else {
     div.innerHTML = `<pre>${esc(JSON.stringify(ev, null, 2))}</pre>`;
   }
@@ -530,19 +793,455 @@ function renderEvent(ev, sessionId, isReplay) {
   if (!isReplay) div.scrollIntoView({ behavior: 'smooth', block: 'end' });
 }
 
+// === Providers Modal Logic ===
+function openProvidersModal() {
+  loadProviders().then(() => {
+    const active = providersCache.find(p => p.id === activeProviderId) || providersCache[0];
+    if (active) fillProviderForm(active);
+    document.getElementById('providers-modal').classList.add('open');
+  });
+}
+function closeProvidersModal() { document.getElementById('providers-modal').classList.remove('open'); }
+
+function renderProviderModalList() {
+  const box = document.getElementById('provider-list');
+  if (!box) return;
+  box.innerHTML = providersCache.map(p => `
+    <div class="list-card ${p.id === activeProviderId ? 'active' : ''}" onclick="selectProviderInModal('${esc(p.id)}')">
+      <div style="flex:1;">
+        <div><b>${esc(p.name)}</b> ${p.active ? '<span class="badge ok">当前</span>' : ''}</div>
+        <div class="muted">${esc(p.kind_label)} · ${p.has_credentials ? '✅ ' + esc(p.api_key_preview || '已就绪') : '⚠️ 未配凭证'}</div>
+      </div>
+    </div>
+  `).join('');
+}
+
+function selectProviderInModal(pid) {
+  const p = providersCache.find(x => x.id === pid);
+  if (p) fillProviderForm(p);
+}
+
+function fillProviderForm(p) {
+  document.getElementById('p-id').value = p.id || '';
+  document.getElementById('p-name').value = p.name || '';
+  document.getElementById('p-kind').value = p.kind || 'openai_chat';
+  document.getElementById('p-url').value = p.base_url || '';
+  document.getElementById('p-key').value = '';
+  document.getElementById('p-key').placeholder = p.api_key_preview ? `已配置 ${p.api_key_preview}（留空保持不变）` : '输入 API Key / Access Token';
+  document.getElementById('p-default-model').value = p.default_model || '';
+  document.getElementById('p-models').value = (p.models || []).join(', ');
+  document.getElementById('p-auth-file').value = p.auth_file || '';
+  document.getElementById('p-account-id').value = p.account_id || '';
+  document.getElementById('p-refresh-token').value = '';
+  document.getElementById('p-refresh-token').placeholder = p.has_refresh_token ? '已保存 Refresh Token（留空保持不变）' : 'Refresh Token（可选）';
+  document.getElementById('p-vision').checked = !!p.vision_supported;
+  document.getElementById('p-key-opt').checked = !!p.api_key_optional;
+  document.getElementById('p-oauth-fields').style.display = p.kind === 'codex_oauth' ? 'block' : 'none';
+}
+
+document.getElementById('p-kind').addEventListener('change', (e) => {
+  document.getElementById('p-oauth-fields').style.display = e.target.value === 'codex_oauth' ? 'block' : 'none';
+});
+
+function newCustomProviderForm() {
+  fillProviderForm({
+    id: 'custom-' + Math.random().toString(36).slice(2, 6),
+    name: '自定义 AI 接入',
+    kind: 'openai_chat',
+    base_url: 'https://api.openai.com/v1',
+    default_model: 'gpt-4.1',
+    models: ['gpt-4.1'],
+    vision_supported: true,
+    api_key_optional: false
+  });
+}
+
+async function saveProviderForm(setActive) {
+  const models = document.getElementById('p-models').value.split(/[,，\n]/).map(s => s.trim()).filter(Boolean);
+  const body = {
+    id: document.getElementById('p-id').value.trim(),
+    name: document.getElementById('p-name').value.trim(),
+    kind: document.getElementById('p-kind').value,
+    base_url: document.getElementById('p-url').value.trim(),
+    default_model: document.getElementById('p-default-model').value.trim(),
+    models,
+    auth_file: document.getElementById('p-auth-file').value.trim(),
+    account_id: document.getElementById('p-account-id').value.trim(),
+    vision_supported: document.getElementById('p-vision').checked,
+    api_key_optional: document.getElementById('p-key-opt').checked,
+    set_active: setActive
+  };
+  const key = document.getElementById('p-key').value.trim();
+  if (key) body.api_key = key;
+  const rt = document.getElementById('p-refresh-token').value.trim();
+  if (rt) body.refresh_token = rt;
+
+  const r = await apiFetch('/api/providers', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  }).then(x => x.json());
+  if (!r.ok) return alert('保存失败: ' + r.error);
+  await loadProviders();
+  alert(setActive ? '已保存并切换为当前 AI 模型！' : '提供商配置已保存');
+}
+
+async function deleteCurrentProvider() {
+  const id = document.getElementById('p-id').value.trim();
+  if (!id || !confirm(`确认删除接入提供商 "${id}"？`)) return;
+  const r = await apiFetch('/api/providers/' + encodeURIComponent(id), { method: 'DELETE' }).then(x => x.json());
+  if (!r.ok) return alert('删除失败: ' + r.error);
+  await loadProviders();
+}
+
+async function fetchModelsForCurrentForm() {
+  const id = document.getElementById('p-id').value.trim();
+  if (!id) return alert('请先保存此接入配置');
+  const r = await apiFetch('/api/providers/' + encodeURIComponent(id) + '/models', { method: 'POST' }).then(x => x.json());
+  if (!r.ok) return alert('拉取模型失败: ' + r.error);
+  document.getElementById('p-models').value = (r.models || []).join(', ');
+  await loadProviders();
+  alert(`成功拉取 ${(r.models || []).length} 个可用模型！`);
+}
+
+async function importLocalCodexAuth() {
+  const r = await apiFetch('/api/providers/codex/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ set_active: true })
+  }).then(x => x.json());
+  if (!r.ok) return alert('导入失败: ' + r.error);
+  await loadProviders();
+  alert(`已成功导入本机 Codex OAuth 凭证并切换（account=${r.account_id || 'default'}）`);
+}
+
+async function importPastedCodexAuth() {
+  const raw = document.getElementById('codex-paste-json').value.trim();
+  if (!raw) return alert('请先粘贴 ~/.codex/auth.json 内容或 access_token');
+  const r = await apiFetch('/api/providers/codex/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ raw_json: raw, set_active: true })
+  }).then(x => x.json());
+  if (!r.ok) return alert('导入失败: ' + r.error);
+  document.getElementById('codex-paste-json').value = '';
+  await loadProviders();
+  alert(`Codex 凭证导入成功并已激活（account=${r.account_id || 'auto'}）！`);
+}
+
+// === Skill Workshop & Cultivation Logic ===
+async function loadSkills() {
+  try {
+    const r = await apiFetch('/api/skills').then(x => x.json());
+    if (!r.ok) return;
+    skillsCache = r.skills || [];
+    document.getElementById('skill-count-badge').textContent = `(${skillsCache.length})`;
+
+    // Update main bar skill selector
+    const sel = document.getElementById('skill-select');
+    const prevVal = sel.value;
+    sel.innerHTML = '<option value="">🌱 自动匹配 Skill（默认）</option>' +
+      skillsCache.filter(s => s.enabled).map(s =>
+        `<option value="${esc(s.id)}">🌱 ${esc(s.name)} (${esc(s.stage_label)} · v${s.version})</option>`
+      ).join('');
+    sel.value = prevVal;
+
+    // Update cultivate target dropdown
+    const csel = document.getElementById('cult-target-skill');
+    if (csel) {
+      const pv = csel.value;
+      csel.innerHTML = '<option value="">（培育全新 Skill）</option>' +
+        skillsCache.map(s => `<option value="${esc(s.id)}">进化：${esc(s.name)} (${esc(s.id)} v${s.version})</option>`).join('');
+      csel.value = pv;
+    }
+
+    // Sidebar compact list
+    const sb = document.getElementById('sidebar-skills');
+    if (!skillsCache.length) {
+      sb.textContent = '暂无 Skill，点击「管理 / 培养」创建第一个技能';
+    } else {
+      sb.innerHTML = skillsCache.slice(0, 8).map(s => {
+        const pct = Math.min(100, Math.round((s.xp / 180) * 100));
+        return `<div class="list-card" onclick="openSkillDetailDirect('${esc(s.id)}')">
+          <div style="flex:1;">
+            <div><b>${esc(s.name)}</b> <span class="badge purple">${esc(s.stage_label)}</span></div>
+            <div class="muted">v${s.version} · XP ${s.xp} · 成功 ${s.success_count}/${s.use_count}</div>
+            <div class="xp-bar"><div class="xp-fill" style="width:${pct}%"></div></div>
+          </div>
+        </div>`;
+      }).join('');
+    }
+    renderSkillsModalList();
+  } catch {}
+}
+
+function openSkillsModal(tab = 'lib') {
+  loadSkills();
+  populateCultivateSessions();
+  switchSkillTab(tab);
+  document.getElementById('skills-modal').classList.add('open');
+}
+function closeSkillsModal() { document.getElementById('skills-modal').classList.remove('open'); }
+
+function openSkillDetailDirect(id) {
+  openSkillsModal('lib');
+  selectSkillDetail(id);
+}
+
+function openCultivateFromSession(sessionId) {
+  openSkillsModal('cultivate');
+  document.getElementById('cult-mode').value = 'session';
+  toggleCultMode();
+  populateCultivateSessions(sessionId);
+}
+
+function switchSkillTab(tab) {
+  for (const k of ['lib', 'cultivate', 'manual']) {
+    document.getElementById('sk-panel-' + k).style.display = k === tab ? 'block' : 'none';
+    document.getElementById('tab-sk-' + k).classList.toggle('active', k === tab);
+  }
+}
+
+function toggleCultMode() {
+  const mode = document.getElementById('cult-mode').value;
+  document.getElementById('cult-session-wrap').style.display = mode === 'session' ? 'block' : 'none';
+  document.getElementById('cult-goal-wrap').style.display = mode === 'goal' ? 'block' : 'none';
+}
+
+function populateCultivateSessions(preferSid) {
+  const sel = document.getElementById('cult-session-select');
+  if (!sel) return;
+  sel.innerHTML = sessionsCache.map(s =>
+    `<option value="${esc(s.session_id)}">${esc(s.task)} (${esc(s.status)} · ${s.total_steps}步)</option>`
+  ).join('');
+  if (preferSid) sel.value = preferSid;
+}
+
+function renderSkillsModalList() {
+  const box = document.getElementById('skills-modal-list');
+  if (!box) return;
+  if (!skillsCache.length) {
+    box.innerHTML = '<div class="muted">暂无技能，切换到「AI 培育」开始培养！</div>';
+    return;
+  }
+  box.innerHTML = skillsCache.map(s => `
+    <div class="list-card ${s.id === selectedSkillDetailId ? 'active' : ''}" onclick="selectSkillDetail('${esc(s.id)}')">
+      <div style="flex:1;">
+        <div><b>${esc(s.name)}</b> ${s.enabled ? '' : '<span class="badge warn">已停用</span>'}</div>
+        <div class="muted">${esc(s.stage_label)} · v${s.version} · XP ${s.xp}</div>
+      </div>
+    </div>
+  `).join('');
+}
+
+async function selectSkillDetail(id) {
+  selectedSkillDetailId = id;
+  renderSkillsModalList();
+  const pane = document.getElementById('skill-detail-pane');
+  pane.innerHTML = '<div class="muted">加载中...</div>';
+  const r = await apiFetch('/api/skills/' + encodeURIComponent(id)).then(x => x.json());
+  if (!r.ok) { pane.innerHTML = `<div class="muted">加载失败: ${esc(r.error)}</div>`; return; }
+  const s = r.skill;
+  const lessonsHtml = (s.lessons || []).length
+    ? (s.lessons || []).map(l => `<div class="muted">• [${esc(l.kind)}] ${esc(l.note)}</div>`).join('')
+    : '<div class="muted">暂无避坑记录，实战演练后会自动积累</div>';
+  pane.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+      <div>
+        <b style="font-size:15px;">${esc(s.name)}</b>
+        <span class="badge purple">${esc(s.stage_label)}</span>
+        <span class="badge">v${s.version} · XP ${s.xp}</span>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button class="sm secondary" onclick="toggleSkillEnabled('${esc(s.id)}', ${!s.enabled})">${s.enabled ? '停用' : '启用'}</button>
+        <button class="sm danger" onclick="deleteSkillById('${esc(s.id)}')">删除</button>
+      </div>
+    </div>
+    <div class="muted" style="margin:6px 0;">ID: <code>${esc(s.id)}</code> · 成功率 ${s.success_rate}% (${s.success_count}/${s.use_count}) · 触发词: ${esc((s.triggers||[]).join(', '))}</div>
+    <div class="muted" style="margin-bottom:8px;">${esc(s.description)}</div>
+    <div class="field">
+      <label>SKILL.md 执行指令（可直接修改保存）</label>
+      <textarea id="detail-sk-inst" style="min-height:130px;font-family:var(--mono);font-size:12px;">${esc(r.instructions)}</textarea>
+    </div>
+    <div class="row" style="margin-top:6px;">
+      <button class="sm success" onclick="saveDetailInstructions('${esc(s.id)}')">💾 保存修改</button>
+      <button class="sm" onclick="practiceSkillNow('${esc(s.id)}', '${esc(s.name)}')">🎯 实战演练</button>
+      <button class="sm secondary" onclick="copySkillMd('${esc(s.id)}')">📋 复制 SKILL.md</button>
+    </div>
+    <div style="margin-top:12px;">
+      <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px;">🌱 喂经验 / 反馈迭代升级（AI 进化此 Skill）</label>
+      <div style="display:flex;gap:6px;">
+        <input id="detail-evolve-fb" placeholder="输入新发现的坑点或优化要求，让 AI 进化此 Skill..." />
+        <button class="sm purple" style="white-space:nowrap;" onclick="evolveSkillWithFeedback('${esc(s.id)}')">✨ AI 进化</button>
+      </div>
+    </div>
+    <div style="margin-top:10px;">
+      <div style="font-size:12px;color:var(--muted);margin-bottom:4px;">积累的实战经验 (${(s.lessons||[]).length})</div>
+      ${lessonsHtml}
+    </div>`;
+}
+
+async function saveDetailInstructions(id) {
+  const s = skillsCache.find(x => x.id === id);
+  const inst = document.getElementById('detail-sk-inst').value.trim();
+  const r = await apiFetch('/api/skills', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      id,
+      name: s ? s.name : id,
+      description: s ? s.description : '',
+      instructions: inst,
+      triggers: s ? s.triggers : [],
+      tags: s ? s.tags : [],
+      change_note: '手动编辑更新'
+    })
+  }).then(x => x.json());
+  if (!r.ok) return alert('保存失败: ' + r.error);
+  await loadSkills();
+  selectSkillDetail(id);
+}
+
+async function evolveSkillWithFeedback(id) {
+  const fb = document.getElementById('detail-evolve-fb').value.trim();
+  if (!fb) return alert('请输入反馈或优化要求');
+  const r = await apiFetch('/api/skills/cultivate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target_skill_id: id, goal: fb })
+  }).then(x => x.json());
+  if (!r.ok) return alert('AI 进化失败: ' + r.error);
+  await loadSkills();
+  selectSkillDetail(id);
+  alert(`Skill 已进化至 v${r.skill.version}（${r.skill.stage_label}，XP=${r.skill.xp}）！`);
+}
+
+function practiceSkillNow(id, name) {
+  const promptText = window.prompt(`启动「${name}」实战演练，请输入本次演练任务描述：`, `按照技能「${name}」执行一次实战验证`);
+  if (!promptText) return;
+  closeSkillsModal();
+  clearContinue();
+  startTask(promptText, id);
+}
+
+async function copySkillMd(id) {
+  const r = await apiFetch('/api/skills/' + encodeURIComponent(id) + '/export').then(x => x.json());
+  if (r.ok && r.skill_md) {
+    await navigator.clipboard?.writeText(r.skill_md);
+    alert('已复制标准 SKILL.md 到剪贴板');
+  }
+}
+
+async function toggleSkillEnabled(id, enabled) {
+  await apiFetch('/api/skills/' + encodeURIComponent(id) + '/toggle', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled })
+  });
+  await loadSkills();
+  selectSkillDetail(id);
+}
+
+async function deleteSkillById(id) {
+  if (!confirm(`确认删除 Skill "${id}"？`)) return;
+  await apiFetch('/api/skills/' + encodeURIComponent(id), { method: 'DELETE' });
+  selectedSkillDetailId = null;
+  document.getElementById('skill-detail-pane').innerHTML = '<div class="muted">已删除。</div>';
+  loadSkills();
+}
+
+async function runSkillCultivation() {
+  const btn = document.getElementById('btn-cultivate-go');
+  const mode = document.getElementById('cult-mode').value;
+  const targetSkill = document.getElementById('cult-target-skill').value || null;
+  const feedback = document.getElementById('cult-feedback').value.trim() || null;
+  const body = { target_skill_id: targetSkill, feedback };
+  if (mode === 'session') {
+    body.session_id = document.getElementById('cult-session-select').value;
+    if (!body.session_id) return alert('请先选择一个历史轨迹会话');
+  } else {
+    body.goal = document.getElementById('cult-goal').value.trim();
+    if (!body.goal) return alert('请描述你想培养的 Skill 目标');
+  }
+  btn.disabled = true;
+  btn.textContent = '🌱 AI 正在培育中...';
+  try {
+    const r = await apiFetch('/api/skills/cultivate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then(x => x.json());
+    if (!r.ok) return alert('培养失败: ' + r.error);
+    await loadSkills();
+    switchSkillTab('lib');
+    selectSkillDetail(r.skill.id);
+    alert(`培育成功！「${r.skill.name}」已达到 v${r.skill.version} (${r.skill.stage_label})`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🌱 启动 AI 培养';
+  }
+}
+
+async function saveManualSkill() {
+  const body = {
+    id: document.getElementById('sk-edit-id').value.trim() || null,
+    name: document.getElementById('sk-edit-name').value.trim(),
+    description: document.getElementById('sk-edit-desc').value.trim(),
+    triggers: document.getElementById('sk-edit-triggers').value.split(/[,，]/).map(s => s.trim()).filter(Boolean),
+    tags: document.getElementById('sk-edit-tags').value.split(/[,，]/).map(s => s.trim()).filter(Boolean),
+    instructions: document.getElementById('sk-edit-body').value.trim()
+  };
+  const r = await apiFetch('/api/skills', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  }).then(x => x.json());
+  if (!r.ok) return alert('保存失败: ' + r.error);
+  await loadSkills();
+  switchSkillTab('lib');
+  selectSkillDetail(r.skill.id);
+}
+
+async function importSkillMd() {
+  const md = document.getElementById('sk-import-md').value.trim();
+  if (!md) return alert('请粘贴 SKILL.md 内容');
+  const r = await apiFetch('/api/skills/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ skill_md: md })
+  }).then(x => x.json());
+  if (!r.ok) return alert('导入失败: ' + r.error);
+  document.getElementById('sk-import-md').value = '';
+  await loadSkills();
+  switchSkillTab('lib');
+  selectSkillDetail(r.skill.id);
+}
+
+// === Sessions ===
 async function loadSessions() {
   const box = document.getElementById('sessions-list');
   try {
     const r = await apiFetch('/api/sessions').then(x => x.json());
-    if (!r.ok || !r.sessions.length) { box.textContent = '暂无历史记录'; return; }
+    sessionsCache = r.sessions || [];
+    if (!r.ok || !sessionsCache.length) { box.textContent = '暂无历史记录'; return; }
     box.innerHTML = '';
-    for (const s of r.sessions.slice(0, 25)) {
+    for (const s of sessionsCache.slice(0, 25)) {
       const el = document.createElement('div');
       el.className = 'session-item' + (viewingReplayId === s.session_id ? ' active' : '');
       const info = document.createElement('div');
       info.style.flex = '1';
       info.innerHTML = `<div><b>${esc(s.task)}</b></div><div class="muted">${esc(s.status)} · ${s.turns || 1}轮 ${s.total_steps}步 · ${esc(s.model)}</div>`;
       info.onclick = () => replaySession(s.session_id);
+
+      const actions = document.createElement('div');
+      actions.style.display = 'flex';
+      actions.style.gap = '4px';
+      const cultBtn = document.createElement('button');
+      cultBtn.className = 'purple sm';
+      cultBtn.title = '从该轨迹提炼培养 Skill';
+      cultBtn.textContent = '🌱';
+      cultBtn.onclick = (e) => { e.stopPropagation(); openCultivateFromSession(s.session_id); };
+
       const delBtn = document.createElement('button');
       delBtn.className = 'secondary sm';
       delBtn.textContent = '删';
@@ -553,8 +1252,10 @@ async function loadSessions() {
         if (continueSessionId === s.session_id) clearContinue();
         loadSessions();
       };
+      actions.appendChild(cultBtn);
+      actions.appendChild(delBtn);
       el.appendChild(info);
-      el.appendChild(delBtn);
+      el.appendChild(actions);
       box.appendChild(el);
     }
   } catch { box.textContent = '加载失败'; }
@@ -587,17 +1288,14 @@ async function replaySession(id) {
   loadSessions();
 }
 
+// === General Settings ===
 async function openSettings() {
   const r = await apiFetch('/api/config').then(x => x.json());
   if (r.ok && r.config) {
     const c = r.config;
-    document.getElementById('cfg-key').value = '';
-    document.getElementById('cfg-key').placeholder = c.api_key_preview ? `已配置 ${c.api_key_preview}（留空保持不变）` : 'sk-...';
-    document.getElementById('cfg-url').value = c.base_url || '';
-    document.getElementById('cfg-model').value = c.model || '';
-    document.getElementById('cfg-dialect').value = c.provider_dialect || 'auto';
     document.getElementById('cfg-gh-proxy').value = c.github_proxy || '';
     document.getElementById('cfg-steps').value = c.max_steps || 25;
+    document.getElementById('cfg-skills').checked = c.enable_skills !== false;
     document.getElementById('cfg-shell').checked = !!c.include_shell_tool;
     document.getElementById('cfg-vision').checked = !!c.enable_vision;
     document.getElementById('cfg-ss').checked = !!c.capture_screenshots;
@@ -608,18 +1306,14 @@ async function openSettings() {
 function closeSettings() { document.getElementById('settings-modal').classList.remove('open'); }
 async function saveSettings() {
   const body = {
-    base_url: document.getElementById('cfg-url').value.trim(),
-    model: document.getElementById('cfg-model').value.trim(),
-    provider_dialect: document.getElementById('cfg-dialect').value,
     github_proxy: document.getElementById('cfg-gh-proxy').value.trim(),
     max_steps: parseInt(document.getElementById('cfg-steps').value, 10) || 25,
+    enable_skills: document.getElementById('cfg-skills').checked,
     include_shell_tool: document.getElementById('cfg-shell').checked,
     enable_vision: document.getElementById('cfg-vision').checked,
     capture_screenshots: document.getElementById('cfg-ss').checked,
     enable_volume_killswitch: document.getElementById('cfg-ks').checked,
   };
-  const key = document.getElementById('cfg-key').value.trim();
-  if (key) body.api_key = key;
   const r = await apiFetch('/api/config', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -644,10 +1338,9 @@ function connectWs() {
   ws.onmessage = (m) => {
     try {
       const ev = JSON.parse(m.data);
-      // Do not mix live WS events into an unrelated historical session replay!
       if (viewingReplayId && viewingReplayId !== ev.session_id) {
         if (ev.type === 'approval_requested') showApproval(ev);
-        if (ev.type === 'session_finished') { setRunning(false); loadSessions(); }
+        if (ev.type === 'session_finished') { setRunning(false); loadSessions(); loadSkills(); }
         return;
       }
       renderEvent(ev, ev.session_id, false);
@@ -656,7 +1349,8 @@ function connectWs() {
 }
 
 fetchDevice();
-fetchStatus();
+loadProviders().then(fetchStatus);
+loadSkills();
 loadSessions();
 connectWs();
 </script>

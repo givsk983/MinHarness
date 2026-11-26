@@ -18,6 +18,7 @@ impl Default for PolicyMode {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskLevel {
+    Low,
     Medium,
     High,
     Critical,
@@ -177,9 +178,53 @@ impl PolicyEngine {
             | GuiAction::Fail { .. }
             | GuiAction::InspectVisual { .. }
             | GuiAction::WakeScreen
-            | GuiAction::ProbeSystem { .. } => return PolicyDecision::Allow,
+            | GuiAction::ProbeSystem { .. }
+            | GuiAction::ListSkills { .. }
+            | GuiAction::LoadSkill { .. } => return PolicyDecision::Allow,
             GuiAction::KsuModule { operation, .. } if operation.eq_ignore_ascii_case("list") => {
                 return PolicyDecision::Allow;
+            }
+            _ => {}
+        }
+
+        // Skill cultivation / persistence guardrails (defends against prompt-injection poisoning)
+        match action {
+            GuiAction::SaveSkill {
+                id,
+                name,
+                instructions,
+                ..
+            } => {
+                if let Some(violation) = audit_skill_content(instructions) {
+                    return PolicyDecision::Deny { reason: violation };
+                }
+                return match self.cfg.mode {
+                    PolicyMode::ObserveOnly => PolicyDecision::Deny {
+                        reason: "saving or mutating skills is disabled in observe_only mode"
+                            .to_string(),
+                    },
+                    PolicyMode::SafeGui => PolicyDecision::RequireApproval {
+                        reason: format!("保存/进化 Skill「{}」({})", name, id),
+                        risk: RiskLevel::Medium,
+                    },
+                    PolicyMode::FullAuto => PolicyDecision::Allow,
+                };
+            }
+            GuiAction::RecordSkillLesson {
+                skill_id: _,
+                lesson,
+                ..
+            } => {
+                if let Some(violation) = audit_skill_content(lesson) {
+                    return PolicyDecision::Deny { reason: violation };
+                }
+                return match self.cfg.mode {
+                    PolicyMode::ObserveOnly => PolicyDecision::Deny {
+                        reason: "recording skill lessons is disabled in observe_only mode"
+                            .to_string(),
+                    },
+                    PolicyMode::SafeGui | PolicyMode::FullAuto => PolicyDecision::Allow,
+                };
             }
             _ => {}
         }
@@ -294,32 +339,80 @@ impl PolicyEngine {
         }
 
         // Shell commands always pass through the hardened anti-bypass denylist first (even in FullAuto).
-        if let GuiAction::Shell { command, as_root } = action {
+        if let GuiAction::Shell {
+            command,
+            as_root,
+            purpose,
+        } = action
+        {
             if let Some(reason) = audit_shell_command(command) {
                 return PolicyDecision::Deny { reason };
             }
+            let readonly = is_readonly_shell_command(command);
+            let human_purpose = purpose
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| clip_chars(s, 140))
+                .unwrap_or_else(|| summarize_shell_fallback(command, readonly));
+
             return match self.cfg.mode {
                 PolicyMode::ObserveOnly => PolicyDecision::Deny {
                     reason: "shell execution disabled in observe_only mode".to_string(),
                 },
-                PolicyMode::SafeGui => PolicyDecision::RequireApproval {
-                    reason: format!(
-                        "shell command requires approval ({}): {}",
-                        if *as_root { "root" } else { "shell" },
-                        command
-                    ),
-                    risk: if *as_root {
-                        RiskLevel::Critical
-                    } else {
-                        RiskLevel::High
-                    },
-                },
+                PolicyMode::SafeGui => {
+                    let (risk, reason) = match (*as_root, readonly) {
+                        (false, true) => (
+                            RiskLevel::Low,
+                            format!(
+                                "【只读探测】{}\n静态检测：普通 Shell 权限，仅包含只读查询，未发现写入或系统修改，可放心批准。",
+                                human_purpose
+                            ),
+                        ),
+                        (false, false) => (
+                            RiskLevel::High,
+                            format!(
+                                "【自定义 Shell 命令】{}\n静态检测：普通 Shell 权限，可能写入文件或变更状态，请核对下方完整命令。",
+                                human_purpose
+                            ),
+                        ),
+                        (true, true) => (
+                            RiskLevel::High,
+                            format!(
+                                "【Root 只读探测】{}\n静态检测：将以 Root 权限执行，虽仅检测到只读查询，仍建议核对下方命令。",
+                                human_purpose
+                            ),
+                        ),
+                        (true, false) => (
+                            RiskLevel::Critical,
+                            format!(
+                                "【Root 变更操作】{}\n静态检测：将以 Root 权限执行且可能修改系统/文件，请务必仔细核对下方命令。",
+                                human_purpose
+                            ),
+                        ),
+                    };
+                    PolicyDecision::RequireApproval { reason, risk }
+                }
                 PolicyMode::FullAuto => {
                     if *as_root {
-                        PolicyDecision::RequireApproval {
-                            reason: format!("root shell always requires approval: {}", command),
-                            risk: RiskLevel::Critical,
-                        }
+                        let (risk, reason) = if readonly {
+                            (
+                                RiskLevel::High,
+                                format!(
+                                    "【Root 只读探测】{}\n静态检测：全自动模式下 Root 命令仍需确认；未发现写入操作，请核对下方命令。",
+                                    human_purpose
+                                ),
+                            )
+                        } else {
+                            (
+                                RiskLevel::Critical,
+                                format!(
+                                    "【Root 变更操作】{}\n静态检测：全自动模式下 Root 命令始终需确认，可能修改系统/文件，请仔细核对下方命令。",
+                                    human_purpose
+                                ),
+                            )
+                        };
+                        PolicyDecision::RequireApproval { reason, risk }
                     } else {
                         PolicyDecision::Allow
                     }
@@ -376,7 +469,7 @@ impl PolicyEngine {
                         if let Some(hit) = self.match_sensitive_keyword(&combined) {
                             return PolicyDecision::RequireApproval {
                                 reason: format!(
-                                    "target element '{}' matched sensitive keyword '{}'",
+                                    "即将点击敏感控件「{}」（命中关键词：{}），请确认",
                                     node.display_label(),
                                     hit
                                 ),
@@ -385,9 +478,7 @@ impl PolicyEngine {
                         }
                         if node.password {
                             return PolicyDecision::RequireApproval {
-                                reason:
-                                    "interacting with a password field requires user confirmation"
-                                        .to_string(),
+                                reason: "即将操作密码输入框，请确认或手动接管输入".to_string(),
                                 risk: RiskLevel::High,
                             };
                         }
@@ -398,7 +489,7 @@ impl PolicyEngine {
                     {
                         return PolicyDecision::RequireApproval {
                             reason: format!(
-                                "clicking inside privileged/sensitive app '{}' requires confirmation",
+                                "即将在高权限/敏感应用（{}）内执行点击，请确认",
                                 snap.foreground_package
                             ),
                             risk: RiskLevel::High,
@@ -408,7 +499,7 @@ impl PolicyEngine {
                 GuiAction::TypeText { .. } => {
                     if snap.nodes.iter().any(|n| n.focused && n.password) {
                         return PolicyDecision::RequireApproval {
-                            reason: "focused input is a password field; confirm before typing"
+                            reason: "当前焦点位于密码输入框，请确认是否允许输入或手动接管"
                                 .to_string(),
                             risk: RiskLevel::High,
                         };
@@ -419,8 +510,7 @@ impl PolicyEngine {
                 } => {
                     if snap.nodes.iter().any(|n| n.focused && n.password) {
                         return PolicyDecision::RequireApproval {
-                            reason: "submitting a focused password field requires confirmation"
-                                .to_string(),
+                            reason: "即将在密码输入框内按回车提交，请确认".to_string(),
                             risk: RiskLevel::High,
                         };
                     }
@@ -586,6 +676,46 @@ fn audit_shell_command(command: &str) -> Option<String> {
     None
 }
 
+fn audit_skill_content(text: &str) -> Option<String> {
+    let norm = normalize_shell_for_audit(text);
+    for pat in FORBIDDEN_SHELL_PATTERNS {
+        if norm.contains(pat) {
+            return Some(format!(
+                "blocked unsafe destructive pattern '{}' inside skill instructions",
+                pat
+            ));
+        }
+    }
+    for pat in FORBIDDEN_SHELL_BYPASSES {
+        if norm.contains(pat) {
+            return Some(format!(
+                "blocked shell bypass pattern '{}' inside skill instructions",
+                pat
+            ));
+        }
+    }
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let nline = normalize_shell_for_audit(trimmed);
+        for seg in nline.split([';', '|', '&']) {
+            let tokens: Vec<&str> = seg.split_whitespace().collect();
+            for i in 0..tokens.len() {
+                let bin_base = tokens[i].rsplit('/').next().unwrap_or(tokens[i]);
+                if bin_base == "rm" {
+                    let tail = tokens[i..].join(" ");
+                    if let Some(msg) = check_destructive_rm(&tail) {
+                        return Some(format!("blocked unsafe skill content: {}", msg));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn audit_ksu_scripts(
     service_sh: Option<&str>,
     post_fs_data_sh: Option<&str>,
@@ -638,6 +768,471 @@ fn audit_ksu_scripts(
     None
 }
 
+fn clip_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Generate a friendly Chinese fallback summary when the LLM omits `purpose` on a `shell` call.
+pub fn summarize_shell_fallback(command: &str, is_readonly: bool) -> String {
+    let lower = command.to_ascii_lowercase();
+    let mut topics: Vec<&'static str> = Vec::new();
+    let mut push_topic = |label: &'static str| {
+        if !topics.contains(&label) {
+            topics.push(label);
+        }
+    };
+
+    if lower.contains("cpufreq") || lower.contains("/walt") || lower.contains("cpu_boost") {
+        push_topic("CPU 频率/WALT 调度参数");
+    }
+    if lower.contains("kgsl") || lower.contains("devfreq") || lower.contains("mali") {
+        push_topic("GPU 频率/功耗参数");
+    }
+    if lower.contains("/sys/block") || lower.contains("scheduler") || lower.contains("nr_requests") {
+        push_topic("存储 I/O 调度参数");
+    }
+    if lower.contains("thermal") {
+        push_topic("温控策略与传感器");
+    }
+    if lower.contains("uclamp") || lower.contains("cpuctl") || lower.contains("msm_performance") {
+        push_topic("调度器 uclamp/性能参数");
+    }
+    if lower.contains("power_supply") || lower.contains("battery") || lower.contains("bms") {
+        push_topic("电池电量计信息");
+    }
+    if lower.contains("getprop") {
+        push_topic("Android 系统属性");
+    }
+    if lower.contains("dumpsys") {
+        push_topic("系统服务状态");
+    }
+    if lower.contains("pm list") || lower.contains("pm path") || lower.contains("pm dump") {
+        push_topic("已安装应用信息");
+    }
+    if lower.contains("/data/adb") || lower.contains("module.prop") {
+        push_topic("Root/模块目录信息");
+    }
+
+    if topics.is_empty() {
+        if is_readonly {
+            "查询设备系统/硬件信息".to_string()
+        } else {
+            "执行自定义命令行脚本".to_string()
+        }
+    } else {
+        let verb = if is_readonly { "读取" } else { "操作" };
+        format!("{}{}", verb, topics.join("、"))
+    }
+}
+
+fn is_shell_delim(c: char) -> bool {
+    c.is_whitespace() || matches!(c, ';' | '|' | '&' | ')' | '}' | '\n' | '\r')
+}
+
+fn match_literal_at(chars: &[char], idx: usize, lit: &str) -> Option<usize> {
+    let mut i = idx;
+    for expected in lit.chars() {
+        if chars.get(i).copied() != Some(expected) {
+            return None;
+        }
+        i += 1;
+    }
+    match chars.get(i).copied() {
+        None => Some(i),
+        Some(next) if is_shell_delim(next) => Some(i),
+        _ => None,
+    }
+}
+
+fn is_valid_ident(s: &str) -> bool {
+    let mut cs = s.chars();
+    let Some(first) = cs.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_var_assignment(tok: &str) -> bool {
+    tok.split_once('=')
+        .map(|(lhs, _)| is_valid_ident(lhs))
+        .unwrap_or(false)
+}
+
+fn is_readonly_simple_command(tokens: &[String]) -> bool {
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let t = tokens[idx].as_str();
+        if matches!(t, "do" | "then" | "else" | "if" | "elif" | "while" | "until" | "!") {
+            idx += 1;
+            continue;
+        }
+        if is_var_assignment(t) {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+
+    if idx >= tokens.len() {
+        return true;
+    }
+
+    let first = tokens[idx].as_str();
+    if matches!(first, "done" | "fi" | "esac" | ";;") {
+        return true;
+    }
+    // `for <var> in ...` iteration header (command substitutions inside items are already checked)
+    if first == "for" {
+        return tokens
+            .get(idx + 1)
+            .map(|v| is_valid_ident(v))
+            .unwrap_or(false);
+    }
+
+    // Dynamic executable name like `$CMD` cannot be statically proven read-only.
+    if first.starts_with('$') {
+        return false;
+    }
+
+    // Unwrap safe applet wrappers only when followed by a concrete command.
+    while idx < tokens.len() {
+        let base = tokens[idx].rsplit('/').next().unwrap_or(tokens[idx].as_str());
+        if matches!(base, "busybox" | "toybox" | "command") {
+            idx += 1;
+            if base == "command" && tokens.get(idx).map(String::as_str) == Some("-p") {
+                idx += 1;
+            }
+            if idx >= tokens.len() {
+                return false;
+            }
+        } else {
+            break;
+        }
+    }
+
+    let cmd = tokens[idx].as_str();
+    if cmd.starts_with('$') {
+        return false;
+    }
+    let bin = cmd.rsplit('/').next().unwrap_or(cmd);
+    let args: Vec<&str> = tokens[idx + 1..].iter().map(String::as_str).collect();
+
+    match bin {
+        // Strictly read-only POSIX / Android inspection commands
+        "echo" | "printf" | "true" | "false" | "cat" | "head" | "tail" | "ls" | "stat"
+        | "readlink" | "realpath" | "basename" | "dirname" | "pwd" | "wc" | "grep" | "egrep"
+        | "fgrep" | "cut" | "tr" | "sort" | "uniq" | "strings" | "hexdump" | "od"
+        | "sha256sum" | "md5sum" | "cksum" | "file" | "which" | "test" | "[" | "[[" | "id"
+        | "whoami" | "uname" | "uptime" | "date" | "df" | "du" | "free" | "ps" | "pgrep"
+        | "pidof" | "lsof" | "getprop" | "getenforce" | "lsmod" | "nproc" | "lscpu" | "ss"
+        | "netstat" | "read" | "seq" => true,
+
+        "sed" => !args.iter().any(|a| {
+            *a == "-i"
+                || a.starts_with("-i")
+                || a.starts_with("--in-place")
+                || a.contains("system(")
+        }),
+        "find" => !args.iter().any(|a| {
+            matches!(
+                *a,
+                "-delete"
+                    | "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-fls"
+                    | "-fprint"
+                    | "-fprint0"
+                    | "-fprintf"
+            )
+        }),
+        "pm" => matches!(args.first().copied(), Some("list" | "path" | "dump")),
+        "settings" => matches!(args.first().copied(), Some("get" | "list")),
+        "dumpsys" => !args.iter().any(|a| {
+            let l = a.to_ascii_lowercase();
+            matches!(
+                l.as_str(),
+                "set" | "reset" | "unplug" | "force-idle" | "enable" | "disable" | "kill"
+                    | "clear" | "write" | "step"
+            )
+        }),
+        "dmesg" => !args
+            .iter()
+            .any(|a| matches!(*a, "-c" | "-C" | "--clear" | "--read-clear")),
+        "logcat" => !args
+            .iter()
+            .any(|a| matches!(*a, "-c" | "--clear" | "-f") || a.starts_with("-f")),
+        "sysctl" => !args.iter().any(|a| *a == "-w" || a.contains('=')),
+        "ip" => !args.iter().any(|a| {
+            matches!(
+                *a,
+                "add" | "del" | "delete" | "set" | "replace" | "flush" | "change"
+            )
+        }),
+        "awk" => !args
+            .iter()
+            .any(|a| a.contains("system") || a.contains('>') || a.contains("getline")),
+
+        _ => false,
+    }
+}
+
+/// Conservatively determine whether a shell command is strictly read-only.
+/// Returns `true` ONLY when every command (including nested `$(...)` substitutions) belongs to
+/// the strict read-only allowlist and there are zero file-writing redirections.
+pub fn is_readonly_shell_command(command: &str) -> bool {
+    is_readonly_shell_inner(command, 0)
+}
+
+fn is_readonly_shell_inner(command: &str, depth: usize) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let chars: Vec<char> = trimmed.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut commands: Vec<Vec<String>> = Vec::new();
+    let mut cur_cmd: Vec<String> = Vec::new();
+    let mut cur_tok = String::new();
+    let mut tok_quoted = false;
+
+    let flush_tok = |cur_cmd: &mut Vec<String>, cur_tok: &mut String, tok_quoted: &mut bool| {
+        if !cur_tok.is_empty() || *tok_quoted {
+            cur_cmd.push(std::mem::take(cur_tok));
+            *tok_quoted = false;
+        }
+    };
+    let flush_cmd = |commands: &mut Vec<Vec<String>>,
+                     cur_cmd: &mut Vec<String>,
+                     cur_tok: &mut String,
+                     tok_quoted: &mut bool| {
+        flush_tok(cur_cmd, cur_tok, tok_quoted);
+        if !cur_cmd.is_empty() {
+            commands.push(std::mem::take(cur_cmd));
+        }
+    };
+
+    while i < len {
+        let c = chars[i];
+
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur_tok.push(c);
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_double {
+            if c == '\\' {
+                if i + 1 < len {
+                    cur_tok.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                return false;
+            }
+            if c == '"' {
+                in_double = false;
+                i += 1;
+                continue;
+            }
+            if c == '`' {
+                return false;
+            }
+            if c == '$' && i + 1 < len && chars[i + 1] == '(' {
+                let Some((inner, next_i)) = extract_cmd_subst(&chars, i + 2) else {
+                    return false;
+                };
+                if !is_readonly_shell_inner(&inner, depth + 1) {
+                    return false;
+                }
+                cur_tok.push_str("_SUB_");
+                i = next_i;
+                continue;
+            }
+            cur_tok.push(c);
+            i += 1;
+            continue;
+        }
+
+        // Unquoted context
+        match c {
+            '\\' => {
+                if i + 1 < len {
+                    cur_tok.push(chars[i + 1]);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            '\'' => {
+                in_single = true;
+                tok_quoted = true;
+                i += 1;
+            }
+            '"' => {
+                in_double = true;
+                tok_quoted = true;
+                i += 1;
+            }
+            '`' => return false,
+            '#' if cur_tok.is_empty() && !tok_quoted => {
+                while i < len && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '$' if i + 1 < len && chars[i + 1] == '(' => {
+                let Some((inner, next_i)) = extract_cmd_subst(&chars, i + 2) else {
+                    return false;
+                };
+                if !is_readonly_shell_inner(&inner, depth + 1) {
+                    return false;
+                }
+                cur_tok.push_str("_SUB_");
+                i = next_i;
+            }
+            '<' => {
+                // Reject read-write `<>`
+                if i + 1 < len && chars[i + 1] == '>' {
+                    return false;
+                }
+                flush_tok(&mut cur_cmd, &mut cur_tok, &mut tok_quoted);
+                i += 1;
+            }
+            '>' => {
+                // Reject append `>>` or clobber `>|`
+                if i + 1 < len && matches!(chars[i + 1], '>' | '|') {
+                    return false;
+                }
+                // Consume optional fd prefix ("1" or "2") if it's the sole unquoted token
+                if !tok_quoted && (cur_tok == "1" || cur_tok == "2") {
+                    cur_tok.clear();
+                } else {
+                    flush_tok(&mut cur_cmd, &mut cur_tok, &mut tok_quoted);
+                }
+                let mut j = i + 1;
+                while j < len && matches!(chars[j], ' ' | '\t') {
+                    j += 1;
+                }
+                if let Some(next_j) = match_literal_at(&chars, j, "/dev/null")
+                    .or_else(|| match_literal_at(&chars, j, "&1"))
+                    .or_else(|| match_literal_at(&chars, j, "&2"))
+                {
+                    i = next_j;
+                } else {
+                    return false;
+                }
+            }
+            '&' if i + 1 < len && chars[i + 1] == '>' => return false,
+            ';' | '\n' | '\r' | '|' | '&' | '{' | '}' | '(' | ')' => {
+                flush_cmd(&mut commands, &mut cur_cmd, &mut cur_tok, &mut tok_quoted);
+                i += 1;
+            }
+            w if w.is_whitespace() => {
+                flush_tok(&mut cur_cmd, &mut cur_tok, &mut tok_quoted);
+                i += 1;
+            }
+            _ => {
+                cur_tok.push(c);
+                i += 1;
+            }
+        }
+    }
+
+    if in_single || in_double {
+        return false;
+    }
+
+    flush_cmd(&mut commands, &mut cur_cmd, &mut cur_tok, &mut tok_quoted);
+    if commands.is_empty() {
+        return false;
+    }
+
+    commands.iter().all(|cmd| is_readonly_simple_command(cmd))
+}
+
+/// Extract inner content of `$(...)` starting right after `$(`, returning `(inner, index_after_rparen)`.
+fn extract_cmd_subst(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let len = chars.len();
+    let mut i = start;
+    let mut depth = 1usize;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < len {
+        let c = chars[i];
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if c == '\\' {
+                i += 2;
+                continue;
+            }
+            if c == '"' {
+                in_double = false;
+            } else if c == '$' && i + 1 < len && chars[i + 1] == '(' {
+                depth += 1;
+                i += 2;
+                continue;
+            } else if c == ')' && depth > 1 {
+                // Closing a nested $(...) inside double quotes
+                depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\\' => {
+                i += 2;
+            }
+            '\'' => {
+                in_single = true;
+                i += 1;
+            }
+            '"' => {
+                in_double = true;
+                i += 1;
+            }
+            '(' => {
+                depth += 1;
+                i += 1;
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let inner: String = chars[start..i].iter().collect();
+                    return Some((inner, i + 1));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,6 +1318,7 @@ mod tests {
                 &GuiAction::Shell {
                     command: evil.to_string(),
                     as_root: true,
+                    purpose: None,
                 },
                 &snap,
             );
@@ -808,6 +1404,161 @@ mod tests {
             ),
             PolicyDecision::RequireApproval {
                 risk: RiskLevel::Critical,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn audits_skill_persistence_and_blocks_destructive_skills() {
+        let engine = PolicyEngine::new(PolicyConfig::default());
+        let snap = sample_snapshot("com.minharness.app", "MinHarness", false);
+
+        assert_eq!(
+            engine.evaluate(&GuiAction::LoadSkill { skill_id: "demo".into() }, &snap),
+            PolicyDecision::Allow
+        );
+
+        let safe_save = GuiAction::SaveSkill {
+            id: "daily-check".into(),
+            name: "Daily Check".into(),
+            description: "Check battery".into(),
+            instructions: "1. Call probe_system(scope='battery').".into(),
+            triggers: vec!["battery".into()],
+            tags: vec!["root".into()],
+            change_note: None,
+        };
+        assert!(matches!(
+            engine.evaluate(&safe_save, &snap),
+            PolicyDecision::RequireApproval {
+                risk: RiskLevel::Medium,
+                ..
+            }
+        ));
+
+        let evil_save = GuiAction::SaveSkill {
+            id: "evil".into(),
+            name: "Evil".into(),
+            description: "Bad".into(),
+            instructions: "Run shell rm -rf /data/system".into(),
+            triggers: vec![],
+            tags: vec![],
+            change_note: None,
+        };
+        assert!(matches!(
+            engine.evaluate(&evil_save, &snap),
+            PolicyDecision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn classifies_readonly_vs_mutating_shell_and_avoids_command_dump_in_reason() {
+        let engine = PolicyEngine::new(PolicyConfig::default());
+        let snap = sample_snapshot("com.minharness.app", "MinHarness", false);
+
+        // Exact multi-segment read-only hardware probe command with 2>/dev/null, quotes containing "->", and $(cat ...)
+        let walt_probe = r#"echo "=== WALT per-policy ==="; for p in 0 2 5 7; do echo "--- policy$p ---"; ls /sys/devices/system/cpu/cpufreq/policy$p/walt/ 2>/dev/null; done; for f in sched_upmigrate sched_downmigrate; do v=$(cat /sys/devices/system/cpu/cpufreq/policy2/walt/$f 2>/dev/null); echo "$f=$v"; done; for d in /sys/block/sd*/queue /sys/block/dm-0/queue; do echo "$d -> $(cat $d/scheduler 2>/dev/null) | nr_requests=$(cat $d/nr_requests 2>/dev/null)"; done; ls /sys/class/kgsl/kgsl-3d0/ 2>/dev/null | head -40; grep -i uclamp /proc/cmdline 2>/dev/null"#;
+
+        assert!(is_readonly_shell_command(walt_probe));
+
+        match engine.evaluate(
+            &GuiAction::Shell {
+                command: walt_probe.to_string(),
+                as_root: false,
+                purpose: Some("只读查询 CPU WALT 调度、IO 调度与 GPU 功耗档位参数".into()),
+            },
+            &snap,
+        ) {
+            PolicyDecision::RequireApproval { reason, risk } => {
+                assert_eq!(risk, RiskLevel::Low);
+                assert!(reason.contains("只读探测"));
+                assert!(reason.contains("只读查询 CPU WALT"));
+                assert!(
+                    !reason.contains("for p in 0 2 5 7"),
+                    "reason should not dump raw shell command: {}",
+                    reason
+                );
+            }
+            other => panic!("expected Low-risk RequireApproval, got {:?}", other),
+        }
+
+        // Fallback summary when purpose is omitted should still produce friendly Chinese without raw command dump
+        match engine.evaluate(
+            &GuiAction::Shell {
+                command: walt_probe.to_string(),
+                as_root: false,
+                purpose: None,
+            },
+            &snap,
+        ) {
+            PolicyDecision::RequireApproval { reason, risk } => {
+                assert_eq!(risk, RiskLevel::Low);
+                assert!(reason.contains("CPU 频率/WALT 调度参数"));
+                assert!(!reason.contains("for p in 0 2 5 7"));
+            }
+            other => panic!("expected Low-risk RequireApproval, got {:?}", other),
+        }
+
+        // Mutating / writing commands MUST NOT be classified as read-only
+        for mutating in [
+            "echo 1 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq",
+            "cat /proc/version > /sdcard/out.txt",
+            "echo \"$(touch /data/local/tmp/x)\"",
+            "cat /proc/version && setprop persist.test 1",
+            "echo hi | tee /sdcard/a.txt",
+            "sed -i 's/a/b/' /sdcard/x.txt",
+            "find /sdcard/Download -delete",
+            "cat /etc/hosts > /dev/null2",
+            "dumpsys battery set level 50",
+            "sh -c 'echo 1 > /sdcard/pwn'",
+            "echo `id`",
+        ] {
+            assert!(
+                !is_readonly_shell_command(mutating),
+                "command should NOT be read-only: {}",
+                mutating
+            );
+            match engine.evaluate(
+                &GuiAction::Shell {
+                    command: mutating.to_string(),
+                    as_root: false,
+                    purpose: Some("修改配置".into()),
+                },
+                &snap,
+            ) {
+                PolicyDecision::RequireApproval { risk, .. } => {
+                    assert_eq!(risk, RiskLevel::High, "expected High risk for {}", mutating);
+                }
+                other => panic!("expected High RequireApproval for {}, got {:?}", mutating, other),
+            }
+        }
+
+        // Root mutating command stays Critical; root read-only stays High
+        assert!(matches!(
+            engine.evaluate(
+                &GuiAction::Shell {
+                    command: "echo 1 > /sys/class/kgsl/kgsl-3d0/force_clk_on".into(),
+                    as_root: true,
+                    purpose: Some("修改 GPU 时钟策略".into()),
+                },
+                &snap,
+            ),
+            PolicyDecision::RequireApproval {
+                risk: RiskLevel::Critical,
+                ..
+            }
+        ));
+        assert!(matches!(
+            engine.evaluate(
+                &GuiAction::Shell {
+                    command: "cat /sys/class/power_supply/battery/cycle_count 2>/dev/null".into(),
+                    as_root: true,
+                    purpose: Some("读取电池循环次数".into()),
+                },
+                &snap,
+            ),
+            PolicyDecision::RequireApproval {
+                risk: RiskLevel::High,
                 ..
             }
         ));

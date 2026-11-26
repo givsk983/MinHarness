@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use mh_android::{DeviceConfig, TextInputMode, TransportMode};
 use mh_core::AgentConfig;
-use mh_model::ModelConfig;
+use mh_model::{default_provider_profiles, ModelConfig, ProviderProfile};
 use mh_policy::{PolicyConfig, PolicyMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 pub struct AppConfig {
     #[serde(default)]
     pub model: ModelConfigFile,
+    #[serde(default)]
+    pub providers: Vec<ProviderProfile>,
     #[serde(default)]
     pub device: DeviceConfigFile,
     #[serde(default)]
@@ -22,19 +24,24 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self {
+        let mut cfg = Self {
             model: ModelConfigFile::default(),
+            providers: default_provider_profiles(),
             device: DeviceConfigFile::default(),
             agent: AgentConfigFile::default(),
             policy: PolicyConfigFile::default(),
             server: ServerConfigFile::default(),
-        }
+        };
+        cfg.model.active_provider = "deepseek".to_string();
+        cfg
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelConfigFile {
+    /// Active provider profile ID matching one entry in `[[providers]]`.
+    pub active_provider: String,
     pub base_url: String,
     pub model: String,
     pub api_key: String,
@@ -49,6 +56,7 @@ impl Default for ModelConfigFile {
     fn default() -> Self {
         let d = ModelConfig::default();
         Self {
+            active_provider: "deepseek".to_string(),
             base_url: d.base_url,
             model: d.model,
             api_key: d.api_key,
@@ -101,6 +109,8 @@ pub struct AgentConfigFile {
     pub include_shell_tool: bool,
     pub enable_vision: bool,
     pub enable_streaming: bool,
+    pub enable_skills: bool,
+    pub skills_dir: String,
     pub max_context_chars: usize,
     pub max_prompt_tokens: u64,
     pub max_sessions: usize,
@@ -117,6 +127,8 @@ impl Default for AgentConfigFile {
             include_shell_tool: d.include_shell_tool,
             enable_vision: d.enable_vision,
             enable_streaming: d.enable_streaming,
+            enable_skills: d.enable_skills,
+            skills_dir: String::new(),
             max_context_chars: d.max_context_chars,
             max_prompt_tokens: d.max_prompt_tokens,
             max_sessions: d.max_sessions,
@@ -180,22 +192,61 @@ impl AppConfig {
             }
         };
 
-        // Environment variable overrides
-        if cfg.model.api_key.trim().is_empty() {
-            if let Ok(k) =
-                std::env::var("DEEPSEEK_API_KEY").or_else(|_| std::env::var("MH_API_KEY"))
-            {
-                cfg.model.api_key = k;
+        cfg.reconcile_providers();
+
+        // Provider-specific environment variables (only fill if empty in config)
+        let env_pairs = [
+            ("deepseek", "DEEPSEEK_API_KEY"),
+            ("codex", "OPENAI_API_KEY"),
+            ("openai", "OPENAI_API_KEY"),
+            ("anthropic", "ANTHROPIC_API_KEY"),
+            ("gemini", "GEMINI_API_KEY"),
+            ("gemini", "GOOGLE_API_KEY"),
+            ("openrouter", "OPENROUTER_API_KEY"),
+        ];
+        for (pid, var_name) in env_pairs {
+            if let Ok(val) = std::env::var(var_name) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    if let Some(p) = cfg.providers.iter_mut().find(|p| p.id == pid) {
+                        if p.api_key.trim().is_empty() {
+                            p.api_key = trimmed.to_string();
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(prov) = std::env::var("MH_PROVIDER") {
+            let t = prov.trim();
+            if !t.is_empty() && cfg.providers.iter().any(|p| p.id == t) {
+                cfg.model.active_provider = t.to_string();
+                cfg.sync_legacy_from_active(false);
+            }
+        }
+
+        // Legacy MH_* overrides apply to active provider
+        if let Ok(k) = std::env::var("MH_API_KEY") {
+            let trimmed = k.trim().to_string();
+            if !trimmed.is_empty() {
+                cfg.model.api_key = trimmed.clone();
+                if let Some(p) = cfg.active_provider_mut() {
+                    p.api_key = trimmed;
+                }
             }
         }
         if let Ok(u) = std::env::var("MH_BASE_URL") {
-            if !u.trim().is_empty() {
-                cfg.model.base_url = u;
+            let trimmed = u.trim().to_string();
+            if !trimmed.is_empty() {
+                cfg.model.base_url = trimmed.clone();
+                if let Some(p) = cfg.active_provider_mut() {
+                    p.base_url = trimmed;
+                }
             }
         }
         if let Ok(m) = std::env::var("MH_MODEL") {
             if !m.trim().is_empty() {
-                cfg.model.model = m;
+                cfg.model.model = m.trim().to_string();
             }
         }
         if let Ok(re) = std::env::var("MH_REASONING_EFFORT") {
@@ -228,6 +279,11 @@ impl AppConfig {
                 cfg.agent.data_dir = d;
             }
         }
+        if let Ok(sd) = std::env::var("MH_SKILLS_DIR") {
+            if !sd.trim().is_empty() {
+                cfg.agent.skills_dir = sd;
+            }
+        }
         if let Ok(tok) = std::env::var("MH_AUTH_TOKEN") {
             if !tok.trim().is_empty() {
                 cfg.server.auth_token = tok;
@@ -238,19 +294,180 @@ impl AppConfig {
             cfg.device.adb_path = detect_adb_path();
         }
 
+        cfg.sync_legacy_from_active(false);
         Ok(cfg)
     }
 
-    pub fn to_model_config(&self) -> ModelConfig {
+    /// Ensure built-in providers exist and migrate legacy single-model configs seamlessly.
+    pub fn reconcile_providers(&mut self) {
+        let had_providers = !self.providers.is_empty();
+        if !had_providers {
+            self.providers = default_provider_profiles();
+        } else {
+            // Keep user's custom list intact while ensuring core presets exist if none conflict
+            for preset in default_provider_profiles() {
+                if !self.providers.iter().any(|p| p.id == preset.id) {
+                    self.providers.push(preset);
+                }
+            }
+        }
+
+        // Migrate legacy [model] config into matching provider on first upgrade
+        if !had_providers {
+            let matched_id = guess_provider_id_from_legacy(&self.model);
+            self.model.active_provider = matched_id.clone();
+            if let Some(p) = self.providers.iter_mut().find(|p| p.id == matched_id) {
+                if !self.model.base_url.trim().is_empty() {
+                    p.base_url = self.model.base_url.clone();
+                }
+                if !self.model.api_key.trim().is_empty() {
+                    p.api_key = self.model.api_key.clone();
+                }
+                if !self.model.model.trim().is_empty() {
+                    p.default_model = self.model.model.clone();
+                    if !p.models.iter().any(|m| m == &self.model.model) {
+                        p.models.insert(0, self.model.model.clone());
+                    }
+                }
+                if self.model.provider_dialect != "auto" {
+                    p.dialect = self.model.provider_dialect.clone();
+                }
+            }
+        }
+
+        if self.model.active_provider.trim().is_empty()
+            || !self
+                .providers
+                .iter()
+                .any(|p| p.id == self.model.active_provider)
+        {
+            self.model.active_provider = self
+                .providers
+                .first()
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| "deepseek".to_string());
+        }
+    }
+
+    pub fn active_provider(&self) -> Option<&ProviderProfile> {
+        self.providers
+            .iter()
+            .find(|p| p.id == self.model.active_provider)
+            .or_else(|| self.providers.first())
+    }
+
+    pub fn active_provider_mut(&mut self) -> Option<&mut ProviderProfile> {
+        let id = self.model.active_provider.clone();
+        self.providers.iter_mut().find(|p| p.id == id)
+    }
+
+    /// Keep top-level `[model]` fields in sync with the active provider profile.
+    pub fn sync_legacy_from_active(&mut self, reset_model_to_default: bool) {
+        if let Some(p) = self.active_provider().cloned() {
+            self.model.active_provider = p.id.clone();
+            self.model.base_url = p.base_url.clone();
+            self.model.api_key = p.api_key.clone();
+            self.model.provider_dialect = p.dialect.clone();
+            if reset_model_to_default || self.model.model.trim().is_empty() {
+                self.model.model = p.default_model.clone();
+            }
+        }
+    }
+
+    pub fn select_provider(
+        &mut self,
+        provider_id: &str,
+        model_override: Option<&str>,
+    ) -> Result<&ProviderProfile> {
+        let idx = self
+            .providers
+            .iter()
+            .position(|p| p.id.eq_ignore_ascii_case(provider_id.trim()))
+            .ok_or_else(|| anyhow::anyhow!("provider '{}' not found", provider_id))?;
+        let pid = self.providers[idx].id.clone();
+        self.model.active_provider = pid;
+        if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
+            self.model.model = m.to_string();
+            self.providers[idx].default_model = m.to_string();
+            if !self.providers[idx].models.iter().any(|x| x == m) {
+                self.providers[idx].models.insert(0, m.to_string());
+            }
+            self.sync_legacy_from_active(false);
+        } else {
+            self.sync_legacy_from_active(true);
+        }
+        Ok(&self.providers[idx])
+    }
+
+    pub fn resolve_model_config(
+        &self,
+        provider_override: Option<&str>,
+        model_override: Option<&str>,
+        reasoning_override: Option<&str>,
+    ) -> ModelConfig {
+        let eff = reasoning_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.model.reasoning_effort);
+
+        let chosen_provider = provider_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|pid| {
+                self.providers
+                    .iter()
+                    .find(|p| p.id.eq_ignore_ascii_case(pid))
+            })
+            .or_else(|| self.active_provider());
+
+        if let Some(profile) = chosen_provider {
+            let effective_model = model_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    if provider_override.is_none()
+                        && !self.model.model.trim().is_empty()
+                    {
+                        Some(self.model.model.as_str())
+                    } else {
+                        None
+                    }
+                });
+            return profile.to_model_config(
+                effective_model,
+                eff,
+                self.model.temperature,
+                self.model.max_tokens,
+                self.model.timeout_secs,
+            );
+        }
+
         ModelConfig {
             base_url: self.model.base_url.clone(),
-            model: self.model.model.clone(),
+            model: model_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&self.model.model)
+                .to_string(),
             api_key: self.model.api_key.clone(),
-            reasoning_effort: self.model.reasoning_effort.clone(),
+            reasoning_effort: mh_model::normalize_reasoning_effort(eff).to_string(),
             provider_dialect: self.model.provider_dialect.clone(),
             temperature: self.model.temperature,
             max_tokens: self.model.max_tokens,
             timeout_secs: self.model.timeout_secs,
+            ..Default::default()
+        }
+    }
+
+    pub fn to_model_config(&self) -> ModelConfig {
+        self.resolve_model_config(None, None, None)
+    }
+
+    pub fn skills_dir_path(&self) -> PathBuf {
+        if !self.agent.skills_dir.trim().is_empty() {
+            PathBuf::from(self.agent.skills_dir.trim())
+        } else {
+            Path::new(&self.agent.data_dir).join("skills")
         }
     }
 
@@ -288,6 +505,7 @@ impl AppConfig {
             max_context_chars: self.agent.max_context_chars,
             max_prompt_tokens: self.agent.max_prompt_tokens,
             max_sessions: self.agent.max_sessions,
+            enable_skills: self.agent.enable_skills,
         }
     }
 
@@ -298,6 +516,39 @@ impl AppConfig {
             extra_sensitive_packages: self.policy.extra_sensitive_packages.clone(),
             full_auto_protect_payments: self.policy.full_auto_protect_payments,
         }
+    }
+
+    pub fn save_to_file(&self, path: &Path) -> Result<()> {
+        let toml_text = toml::to_string_pretty(self)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(path, toml_text)?;
+        Ok(())
+    }
+}
+
+fn guess_provider_id_from_legacy(m: &ModelConfigFile) -> String {
+    let url = m.base_url.to_ascii_lowercase();
+    let model = m.model.to_ascii_lowercase();
+    if url.contains("chatgpt.com/backend-api") {
+        "codex-oauth".to_string()
+    } else if model.contains("codex") {
+        "codex".to_string()
+    } else if url.contains("anthropic") || model.starts_with("claude") {
+        "anthropic".to_string()
+    } else if url.contains("generativelanguage.googleapis.com") || model.starts_with("gemini") {
+        "gemini".to_string()
+    } else if url.contains("openrouter.ai") {
+        "openrouter".to_string()
+    } else if url.contains("11434") || url.contains("127.0.0.1") || url.contains("localhost") {
+        "ollama".to_string()
+    } else if url.contains("openai.com") {
+        "openai".to_string()
+    } else {
+        "deepseek".to_string()
     }
 }
 

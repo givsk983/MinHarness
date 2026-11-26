@@ -14,8 +14,15 @@ import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 public final class HarnessApi {
+    /**
+     * Bounded SSE socket read timeout. The daemon emits a keep-alive comment every 10s
+     * (15s on older builds); timing out after 28s prevents half-open zombie TCP sockets
+     * (e.g. caused by OEM background firewalls dropping loopback ACKs) from hanging forever.
+     */
+    public static final int SSE_READ_TIMEOUT_MS = 28_000;
     private static volatile String authToken = "";
 
     public interface EventCallback {
@@ -63,7 +70,7 @@ public final class HarnessApi {
         Integer maxSteps,
         Boolean captureScreenshots
     ) throws Exception {
-        return saveConfig(baseUrl, model, apiKey, mode, maxSteps, captureScreenshots, null, null, null, null, null, null);
+        return saveConfig(baseUrl, model, apiKey, mode, maxSteps, captureScreenshots, null, null, null, null, null, null, null);
     }
 
     public static JSONObject saveConfig(
@@ -76,7 +83,7 @@ public final class HarnessApi {
         Boolean includeShellTool,
         Boolean enableVolumeKillswitch
     ) throws Exception {
-        return saveConfig(baseUrl, model, apiKey, mode, maxSteps, captureScreenshots, includeShellTool, enableVolumeKillswitch, null, null, null, null);
+        return saveConfig(baseUrl, model, apiKey, mode, maxSteps, captureScreenshots, includeShellTool, enableVolumeKillswitch, null, null, null, null, null);
     }
 
     public static JSONObject saveConfig(
@@ -90,7 +97,7 @@ public final class HarnessApi {
         Boolean enableVolumeKillswitch,
         String reasoningEffort
     ) throws Exception {
-        return saveConfig(baseUrl, model, apiKey, mode, maxSteps, captureScreenshots, includeShellTool, enableVolumeKillswitch, reasoningEffort, null, null, null);
+        return saveConfig(baseUrl, model, apiKey, mode, maxSteps, captureScreenshots, includeShellTool, enableVolumeKillswitch, reasoningEffort, null, null, null, null);
     }
 
     public static JSONObject saveConfig(
@@ -107,6 +114,24 @@ public final class HarnessApi {
         String githubProxy,
         String providerDialect
     ) throws Exception {
+        return saveConfig(baseUrl, model, apiKey, mode, maxSteps, captureScreenshots, includeShellTool, enableVolumeKillswitch, reasoningEffort, enableVision, githubProxy, providerDialect, null);
+    }
+
+    public static JSONObject saveConfig(
+        String baseUrl,
+        String model,
+        String apiKey,
+        String mode,
+        Integer maxSteps,
+        Boolean captureScreenshots,
+        Boolean includeShellTool,
+        Boolean enableVolumeKillswitch,
+        String reasoningEffort,
+        Boolean enableVision,
+        String githubProxy,
+        String providerDialect,
+        Boolean enableSkills
+    ) throws Exception {
         JSONObject body = new JSONObject();
         if (baseUrl != null && !baseUrl.trim().isEmpty()) body.put("base_url", baseUrl.trim());
         if (model != null && !model.trim().isEmpty()) body.put("model", model.trim());
@@ -119,8 +144,92 @@ public final class HarnessApi {
         if (includeShellTool != null) body.put("include_shell_tool", includeShellTool);
         if (enableVolumeKillswitch != null) body.put("enable_volume_killswitch", enableVolumeKillswitch);
         if (enableVision != null) body.put("enable_vision", enableVision);
+        if (enableSkills != null) body.put("enable_skills", enableSkills);
         if (githubProxy != null) body.put("github_proxy", githubProxy.trim());
         return postJson("/api/config", body, 5000);
+    }
+
+    // === Multi-AI Provider APIs ===
+
+    public static JSONObject listProviders() throws Exception {
+        return getJson("/api/providers", 5000);
+    }
+
+    public static JSONObject saveProvider(JSONObject payload) throws Exception {
+        return postJson("/api/providers", payload, 6000);
+    }
+
+    public static JSONObject deleteProvider(String id) throws Exception {
+        String enc = URLEncoder.encode(id, "UTF-8");
+        return deleteJson("/api/providers/" + enc, 5000);
+    }
+
+    public static JSONObject switchProvider(String providerId, String model, String reasoningEffort) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("provider_id", providerId);
+        if (model != null && !model.trim().isEmpty()) body.put("model", model.trim());
+        if (reasoningEffort != null && !reasoningEffort.trim().isEmpty()) body.put("reasoning_effort", reasoningEffort.trim());
+        return postJson("/api/providers/active", body, 5000);
+    }
+
+    public static JSONObject importCodexAuth(String rawJson, String authPath, boolean setActive) throws Exception {
+        JSONObject body = new JSONObject();
+        if (rawJson != null && !rawJson.trim().isEmpty()) body.put("raw_json", rawJson.trim());
+        if (authPath != null && !authPath.trim().isEmpty()) body.put("auth_path", authPath.trim());
+        body.put("set_active", setActive);
+        return postJson("/api/providers/codex/import", body, 8000);
+    }
+
+    public static JSONObject fetchProviderModels(String providerId) throws Exception {
+        String enc = URLEncoder.encode(providerId, "UTF-8");
+        return postJson("/api/providers/" + enc + "/models", new JSONObject(), 20000);
+    }
+
+    // === Skill Workshop & Cultivation APIs ===
+
+    public static JSONArray listSkills() throws Exception {
+        JSONObject obj = getJson("/api/skills", 5000);
+        return obj.optJSONArray("skills") != null ? obj.getJSONArray("skills") : new JSONArray();
+    }
+
+    public static JSONObject getSkill(String skillId) throws Exception {
+        String enc = URLEncoder.encode(skillId, "UTF-8");
+        return getJson("/api/skills/" + enc, 5000);
+    }
+
+    public static JSONObject saveSkill(JSONObject payload) throws Exception {
+        return postJson("/api/skills", payload, 6000);
+    }
+
+    public static JSONObject deleteSkill(String skillId) throws Exception {
+        String enc = URLEncoder.encode(skillId, "UTF-8");
+        return deleteJson("/api/skills/" + enc, 5000);
+    }
+
+    public static JSONObject toggleSkill(String skillId, boolean enabled) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("enabled", enabled);
+        String enc = URLEncoder.encode(skillId, "UTF-8");
+        return postJson("/api/skills/" + enc + "/toggle", body, 5000);
+    }
+
+    public static JSONObject addSkillLesson(String skillId, String lesson, String kind) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("lesson", lesson);
+        if (kind != null && !kind.isEmpty()) body.put("kind", kind);
+        String enc = URLEncoder.encode(skillId, "UTF-8");
+        return postJson("/api/skills/" + enc + "/lesson", body, 5000);
+    }
+
+    public static JSONObject cultivateSkill(JSONObject payload) throws Exception {
+        return postJson("/api/skills/cultivate", payload, 90000);
+    }
+
+    public static JSONObject importSkillMd(String skillMd, String idOverride) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("skill_md", skillMd);
+        if (idOverride != null && !idOverride.trim().isEmpty()) body.put("id", idOverride.trim());
+        return postJson("/api/skills/import", body, 6000);
     }
 
     public static JSONObject observe() throws Exception {
@@ -128,11 +237,11 @@ public final class HarnessApi {
     }
 
     public static JSONObject startTask(String task, String model, String mode) throws Exception {
-        return startTask(task, model, mode, null, null);
+        return startTask(task, null, model, mode, null, null, null, null);
     }
 
     public static JSONObject startTask(String task, String model, String mode, String reasoningEffort) throws Exception {
-        return startTask(task, model, mode, reasoningEffort, null);
+        return startTask(task, null, model, mode, reasoningEffort, null, null, null);
     }
 
     public static JSONObject startTask(
@@ -142,14 +251,36 @@ public final class HarnessApi {
         String reasoningEffort,
         String continueSessionId
     ) throws Exception {
+        return startTask(task, null, model, mode, reasoningEffort, continueSessionId, null, null);
+    }
+
+    public static JSONObject startTask(
+        String task,
+        String providerId,
+        String model,
+        String mode,
+        String reasoningEffort,
+        String continueSessionId,
+        String skillId,
+        String practiceSkillId
+    ) throws Exception {
         JSONObject body = new JSONObject();
         body.put("task", task);
         if (continueSessionId != null && !continueSessionId.trim().isEmpty()) {
             body.put("session_id", continueSessionId.trim());
         }
+        if (providerId != null && !providerId.trim().isEmpty()) body.put("provider_id", providerId.trim());
         if (model != null && !model.trim().isEmpty()) body.put("model", model.trim());
         if (mode != null && !mode.trim().isEmpty()) body.put("mode", mode.trim());
         if (reasoningEffort != null && !reasoningEffort.trim().isEmpty()) body.put("reasoning_effort", reasoningEffort.trim());
+        if (skillId != null && !skillId.trim().isEmpty()) {
+            JSONArray arr = new JSONArray();
+            arr.put(skillId.trim());
+            body.put("skill_ids", arr);
+        }
+        if (practiceSkillId != null && !practiceSkillId.trim().isEmpty()) {
+            body.put("practice_skill_id", practiceSkillId.trim());
+        }
         return postJson("/api/tasks", body, 5000);
     }
 
@@ -195,7 +326,7 @@ public final class HarnessApi {
             if (conn.getResponseCode() != 200) return null;
             byte[] bytes = readAllBytes(conn.getInputStream());
             BitmapFactory.Options opts = new BitmapFactory.Options();
-            opts.inSampleSize = 4; // Light thumbnail RAM footprint (prevents OOM on 25-step replays)
+            opts.inSampleSize = 4;
             return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
         } catch (Exception e) {
             return null;
@@ -206,19 +337,39 @@ public final class HarnessApi {
 
     /** Blocking SSE loop; run on a dedicated background thread. */
     public static void streamEvents(EventCallback cb, AtomicBoolean running) {
+        streamEvents(cb, running, null, null);
+    }
+
+    /**
+     * Blocking SSE loop with bounded read timeout, active connection tracking (for instant
+     * force-reconnect), and per-line liveness notification (including SSE keep-alive comments).
+     */
+    public static void streamEvents(
+        EventCallback cb,
+        AtomicBoolean running,
+        AtomicReference<HttpURLConnection> activeConnRef,
+        Runnable onLineActivity
+    ) {
         while (running.get()) {
             HttpURLConnection conn = null;
             try {
                 conn = (HttpURLConnection) new URL(DaemonManager.BASE_URL + "/api/events").openConnection();
+                if (activeConnRef != null) {
+                    activeConnRef.set(conn);
+                }
                 attachAuth(conn);
                 conn.setConnectTimeout(3000);
-                conn.setReadTimeout(0);
+                conn.setReadTimeout(SSE_READ_TIMEOUT_MS);
                 conn.setRequestProperty("Accept", "text/event-stream");
+                conn.setRequestProperty("Cache-Control", "no-cache");
                 int code = conn.getResponseCode();
                 if (code != 200) {
                     cb.onConnectionState(false);
                     sleepQuietly(1500);
                     continue;
+                }
+                if (onLineActivity != null) {
+                    onLineActivity.run();
                 }
                 cb.onConnectionState(true);
                 try (BufferedReader br = new BufferedReader(
@@ -226,6 +377,9 @@ public final class HarnessApi {
                 )) {
                     String line;
                     while (running.get() && (line = br.readLine()) != null) {
+                        if (onLineActivity != null) {
+                            onLineActivity.run();
+                        }
                         if (line.startsWith("data:")) {
                             String payload = line.substring(5).trim();
                             if (!payload.isEmpty()) {
@@ -239,11 +393,19 @@ public final class HarnessApi {
                 }
             } catch (Exception ignored) {
             } finally {
-                if (conn != null) conn.disconnect();
+                if (activeConnRef != null) {
+                    activeConnRef.compareAndSet(conn, null);
+                }
+                if (conn != null) {
+                    try {
+                        conn.disconnect();
+                    } catch (Exception ignored) {
+                    }
+                }
                 cb.onConnectionState(false);
             }
             if (running.get()) {
-                sleepQuietly(1500);
+                sleepQuietly(1200);
             }
         }
     }

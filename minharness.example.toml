@@ -1,73 +1,139 @@
 # MinHarness Configuration
-# Copy to minharness.toml or override via environment variables (DEEPSEEK_API_KEY, etc.)
+# Copy to minharness.toml or override via environment variables:
+#   DEEPSEEK_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY,
+#   OPENROUTER_API_KEY, CODEX_AUTH_PATH, MH_PROVIDER, MH_MODEL, MH_API_KEY
 
 [model]
-# DeepSeek OpenAI-compatible endpoint (swap base_url & model to use any OpenAI-compatible provider)
-base_url = "https://api.deepseek.com"
+# Active provider ID matching one of [[providers]] below:
+# "deepseek" | "codex" | "codex-oauth" | "openai" | "anthropic" | "gemini" | "openrouter" | "ollama"
+active_provider = "deepseek"
+# Active model ID (switchable anytime via CLI / Web UI / Android App)
 model = "deepseek-flash"
 # Thinking depth: "off" (disabled) | "low" | "high" (default) | "max"
 reasoning_effort = "high"
 # Protocol dialect: "auto" | "deepseek" | "openai" | "generic"
 provider_dialect = "auto"
-# Leave empty to read from DEEPSEEK_API_KEY or MH_API_KEY env var
+# Legacy fallback fields (auto-synced with active_provider)
+base_url = "https://api.deepseek.com"
 api_key = ""
 temperature = 0.1
 max_tokens = 4096
 timeout_secs = 120
 
+# === Multi-AI Provider Profiles (optional — defaults are pre-populated automatically) ===
+
+[[providers]]
+id = "deepseek"
+name = "DeepSeek"
+kind = "openai_chat"
+dialect = "deepseek"
+base_url = "https://api.deepseek.com"
+api_key = ""
+default_model = "deepseek-flash"
+models = ["deepseek-flash", "deepseek-v4-pro", "deepseek-chat", "deepseek-reasoner"]
+vision_supported = false
+enabled = true
+
+[[providers]]
+id = "codex"
+name = "OpenAI Codex (Responses API)"
+kind = "openai_responses"
+dialect = "openai"
+base_url = "https://api.openai.com/v1"
+api_key = ""
+default_model = "gpt-5.3-codex"
+models = ["gpt-5.3-codex", "gpt-5.2-codex", "gpt-5.1-codex", "gpt-5-codex", "codex-mini-latest", "gpt-5", "gpt-5-mini"]
+vision_supported = true
+enabled = true
+
+[[providers]]
+id = "codex-oauth"
+name = "Codex CLI / ChatGPT OAuth"
+kind = "codex_oauth"
+dialect = "openai"
+base_url = "https://chatgpt.com/backend-api/codex"
+api_key = ""
+# Auto-detects ~/.codex/auth.json (or Termux /sdcard/Download/codex_auth.json) if left empty
+auth_file = ""
+refresh_token = ""
+account_id = ""
+default_model = "gpt-5.3-codex"
+models = ["gpt-5.3-codex", "gpt-5.2-codex", "gpt-5.1-codex", "gpt-5.1-codex-mini", "gpt-5-codex"]
+vision_supported = true
+enabled = true
+
+[[providers]]
+id = "anthropic"
+name = "Claude (Anthropic)"
+kind = "anthropic"
+dialect = "generic"
+base_url = "https://api.anthropic.com"
+api_key = ""
+default_model = "claude-sonnet-4-5"
+models = ["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5", "claude-3-7-sonnet-latest"]
+vision_supported = true
+enabled = true
+
+[[providers]]
+id = "gemini"
+name = "Google Gemini"
+kind = "gemini"
+dialect = "generic"
+base_url = "https://generativelanguage.googleapis.com"
+api_key = ""
+default_model = "gemini-2.5-flash"
+models = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-3-flash-preview", "gemini-3-pro-preview"]
+vision_supported = true
+enabled = true
+
+[[providers]]
+id = "ollama"
+name = "Ollama (本地模型)"
+kind = "openai_chat"
+dialect = "generic"
+base_url = "http://127.0.0.1:11434/v1"
+api_key = ""
+api_key_optional = true
+default_model = "qwen2.5:7b"
+models = ["qwen2.5:7b", "qwen3:8b", "deepseek-r1:8b", "llama3.2-vision"]
+vision_supported = false
+enabled = true
+
 [device]
 # "adb" (control phone from Mac/PC via adb) or "local" (run directly on rooted Android)
 transport = "adb"
-# Optional adb device serial (leave empty for default connected device)
 serial = ""
-# Use su root privileges when invoking privileged operations
 use_root = true
-# Text input strategy: "auto" | "clipboard" | "adb_keyboard" | "input"
 text_input = "auto"
-# Capture screenshots into trajectory logs for visual replay
 capture_screenshots = true
-# Enable persistent app_process DEX bridge (Phase M2) for fast UI dumps, clipboard & app label lookup
 enable_dex_bridge = true
-# Per-command execution timeout (seconds)
 command_timeout_secs = 25
-# Optional GitHub download mirror prefix for Mainland China (e.g. "https://gh-proxy.com")
 github_proxy = ""
 
 [agent]
-# Maximum perception-action steps per turn
 max_steps = 25
-# Base delay after an action before observing updated UI (adaptive by action type)
 settle_delay_ms = 650
-# Number of stuck/oscillating states before injecting recovery hint
 stuck_threshold = 2
-# Enable native Root/KernelSU geek toolkit
 include_shell_tool = true
-# Enable on-demand multimodal vision screenshot fallback (requires vision-capable model)
 enable_vision = false
-# Enable real-time LLM SSE streaming deltas
 enable_streaming = true
-# Character budget before compacting historical UI tree observations
+# Enable Skill discovery, progressive loading, and self-cultivation tools
+enable_skills = true
+# Directory storing SKILL.md folders (defaults to <data_dir>/skills)
+skills_dir = ""
 max_context_chars = 110000
-# Optional hard token cap per task (0 = unlimited)
 max_prompt_tokens = 0
-# Automatic trajectory retention cap (0 = unlimited)
 max_sessions = 60
-# Directory to store append-only JSONL trajectories and screenshots
 data_dir = "./trajectories"
 
 [policy]
 # "observe_only" | "safe_gui" | "full_auto"
 mode = "safe_gui"
-# Enable hardware kill switch (3x Volume Down within 1.5s) on Android
 enable_volume_killswitch = true
-# Even in full_auto mode, still confirm payments/passwords/factory-reset taps
 full_auto_protect_payments = true
-# Extra sensitive keywords that require user confirmation before clicking
 extra_sensitive_keywords = []
-# Extra sensitive packages requiring confirmation in safe_gui mode
 extra_sensitive_packages = []
 
 [server]
 bind = "127.0.0.1:18080"
-# Leave empty to auto-generate a 0600 bearer token at <data_dir>/.auth_token
 auth_token = ""
