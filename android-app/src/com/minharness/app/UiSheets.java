@@ -38,9 +38,15 @@ import org.json.JSONObject;
  * min/wrap width quirks can never squish sheet content into a narrow strip.
  */
 public final class UiSheets {
+    public interface ModelsRefreshResult {
+        void onSuccess(JSONArray models);
+        void onError(String error);
+    }
+
     public interface ModelModeCallback {
         void onSelected(String providerId, String model, String mode, String thinkingEffort);
         void onThinkingChanged(String thinkingEffort);
+        void onRefreshModels(String providerId, ModelsRefreshResult result);
         void onOpenProviderManager();
         void onOpenFullSettings();
     }
@@ -63,13 +69,19 @@ public final class UiSheets {
         public String thinkingLabel;
         public String modeLabel;
         public String apiKeySummary;
+        public String maxStepsLabel;
         public int skillsCount;
         public boolean skillsEnabled;
         public boolean daemonAlive;
         public boolean overlayRunning;
+        public String overlayStyle;
+        public boolean liveUpdatesEnabled;
+        public boolean liveUpdatesSupported;
+        public boolean liveUpdatesGranted;
         public boolean geekToolsEnabled;
         public boolean visionEnabled;
         public boolean volumeKillswitchEnabled;
+        public boolean virtualDisplayMode;
     }
 
     public interface SettingsHubCallback {
@@ -81,8 +93,15 @@ public final class UiSheets {
         void onToggleGeekTools(boolean enabled);
         void onToggleVision(boolean enabled);
         void onToggleVolumeKillswitch(boolean enabled);
+        void onToggleVirtualDisplayMode(boolean enabled);
+        void onOpenVirtualDisplayManager();
+        void onOpenForensics();
+        void onOpenMcpAndSdk();
         void onThemeSelected(String themeMode);
         void onToggleOverlay();
+        void onOverlayStyleSelected(String style);
+        void onToggleLiveUpdates(boolean enabled);
+        void onOpenLiveUpdatesPermission();
         void onRestartDaemon();
         void onOpenLogs();
         void onRunObserve();
@@ -142,7 +161,7 @@ public final class UiSheets {
         View apiRow = makeActionRow(
             ctx,
             "高级参数与 GitHub 镜像",
-            "自定义步数上限、截屏留存与下载镜像前缀"
+            "步数上限：" + safeStr(st.maxStepsLabel, "40 步") + " · 截屏留存与下载镜像"
         );
         apiRow.setOnClickListener(v -> {
             host.dialog.dismiss();
@@ -221,6 +240,55 @@ public final class UiSheets {
         });
         addWithTopMargin(body, ksRow.row, 8);
 
+        // === Section 2.5: v0.3 Geek Flagship Capabilities ===
+        addSectionLabel(ctx, body, "v0.3 极客进阶（虚拟屏 · LSPosed · 诊断 · MCP）");
+        final boolean[] vdOn = {st.virtualDisplayMode};
+        ToggleRowHolder vdToggleRow = makeToggleRow(
+            ctx,
+            "后台虚拟屏无感并发执行",
+            "开启后任务在不可见 VirtualDisplay 中运行，不抢占当前前台屏幕",
+            vdOn[0]
+        );
+        vdToggleRow.row.setOnClickListener(v -> {
+            vdOn[0] = !vdOn[0];
+            vdToggleRow.setChecked(vdOn[0]);
+            cb.onToggleVirtualDisplayMode(vdOn[0]);
+        });
+        addWithTopMargin(body, vdToggleRow.row, 8);
+
+        View vdMgrRow = makeActionRow(
+            ctx,
+            "虚拟副屏管理与实时画面预览",
+            "创建 / 销毁 VirtualDisplay，切换主副屏路由并查看副屏截图"
+        );
+        vdMgrRow.setOnClickListener(v -> {
+            host.dialog.dismiss();
+            cb.onOpenVirtualDisplayManager();
+        });
+        addWithTopMargin(body, vdMgrRow, 8);
+
+        View forensicsRow = makeActionRow(
+            ctx,
+            "功耗 / 唤醒 / 帧率法医级诊断",
+            "直读实时瓦数、内核唤醒源、gfxinfo 帧率与温控降频状态"
+        );
+        forensicsRow.setOnClickListener(v -> {
+            host.dialog.dismiss();
+            cb.onOpenForensics();
+        });
+        addWithTopMargin(body, forensicsRow, 8);
+
+        View mcpRow = makeActionRow(
+            ctx,
+            "MCP Server & 本机 LSPosed SDK 状态",
+            "查看电脑端 MCP 接入配置 JSON 与 Xposed API 82 编译链状态"
+        );
+        mcpRow.setOnClickListener(v -> {
+            host.dialog.dismiss();
+            cb.onOpenMcpAndSdk();
+        });
+        addWithTopMargin(body, mcpRow, 8);
+
         // === Section 3: Appearance & Interaction ===
         addSectionLabel(ctx, body, "外观与交互");
         LinearLayout themeSeg = new LinearLayout(ctx);
@@ -261,8 +329,8 @@ public final class UiSheets {
         final boolean[] ovOn = {st.overlayRunning};
         ToggleRowHolder ovRow = makeToggleRow(
             ctx,
-            "悬浮控制球",
-            "跨应用显示实时步骤进度、快速下指令与一键急停",
+            "悬浮控制",
+            "跨应用显示实时步骤进度、快捷指令与一键急停",
             ovOn[0]
         );
         ovRow.row.setOnClickListener(v -> {
@@ -270,6 +338,113 @@ public final class UiSheets {
             cb.onToggleOverlay();
         });
         addWithTopMargin(body, ovRow.row, 8);
+
+        final String[] currentStyle = {
+            FloatingControlService.STYLE_ISLAND.equals(st.overlayStyle)
+                ? FloatingControlService.STYLE_ISLAND
+                : FloatingControlService.STYLE_CAPSULE
+        };
+        LinearLayout styleSeg = new LinearLayout(ctx);
+        styleSeg.setOrientation(LinearLayout.HORIZONTAL);
+        styleSeg.setBackground(Theme.rounded(ctx, Theme.CODE_BG, Theme.HAIRLINE, 14));
+        styleSeg.setPadding(segPad, segPad, segPad, segPad);
+        String[][] styleOpts = {
+            {FloatingControlService.STYLE_CAPSULE, "悬浮胶囊"},
+            {FloatingControlService.STYLE_ISLAND, "顶部灵动岛"}
+        };
+        final TextView[] styleTabs = new TextView[styleOpts.length];
+        final TextView styleDesc = new TextView(ctx);
+        styleDesc.setTextColor(Theme.MUTED);
+        styleDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        styleDesc.setLineSpacing(0f, 1.2f);
+
+        Runnable syncStyleUi = () -> {
+            for (int i = 0; i < styleOpts.length; i++) {
+                boolean isSel = styleOpts[i][0].equals(currentStyle[0]);
+                TextView tab = styleTabs[i];
+                if (isSel) {
+                    tab.setTextColor(Theme.PRIMARY_BTN_TEXT);
+                    tab.setTypeface(Typeface.DEFAULT_BOLD);
+                    tab.setBackground(Theme.rounded(ctx, Theme.PRIMARY_BTN, 0, 10));
+                } else {
+                    tab.setTextColor(Theme.MUTED);
+                    tab.setTypeface(Typeface.DEFAULT);
+                    tab.setBackground(null);
+                }
+            }
+            styleDesc.setText(
+                FloatingControlService.STYLE_ISLAND.equals(currentStyle[0])
+                    ? "贴合顶部挖孔的纯黑灵动岛；闲置极简小丸，跑任务自动展宽"
+                    : "自由拖拽到屏幕任意位置，点击展开快捷面板"
+            );
+        };
+
+        for (int i = 0; i < styleOpts.length; i++) {
+            final String styleVal = styleOpts[i][0];
+            TextView tab = new TextView(ctx);
+            tab.setText(styleOpts[i][1]);
+            tab.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            tab.setGravity(Gravity.CENTER);
+            tab.setSingleLine(true);
+            tab.setPadding(Theme.dp(ctx, 8), Theme.dp(ctx, 8), Theme.dp(ctx, 8), Theme.dp(ctx, 8));
+            tab.setOnClickListener(v -> {
+                if (!styleVal.equals(currentStyle[0])) {
+                    currentStyle[0] = styleVal;
+                    syncStyleUi.run();
+                    cb.onOverlayStyleSelected(styleVal);
+                }
+            });
+            styleTabs[i] = tab;
+            styleSeg.addView(tab, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        syncStyleUi.run();
+        addWithTopMargin(body, styleSeg, 8);
+        addWithTopMargin(body, styleDesc, 5);
+
+        final boolean[] liveOn = {st.liveUpdatesSupported && st.liveUpdatesEnabled};
+        String liveSub;
+        if (!st.liveUpdatesSupported) {
+            liveSub = "需 Android 16 及以上系统支持；当前系统可使用上方顶部灵动岛";
+        } else if (!st.liveUpdatesGranted) {
+            liveSub = "将进度同步到系统状态栏原生实况胶囊（需在系统设置授权）";
+        } else {
+            liveSub = "将运行步骤与进度条同步到 Android 16 系统原生实况胶囊";
+        }
+        ToggleRowHolder liveRow = makeToggleRow(
+            ctx,
+            "Android 16 系统实况胶囊",
+            liveSub,
+            liveOn[0]
+        );
+        liveRow.row.setOnClickListener(v -> {
+            if (!st.liveUpdatesSupported) {
+                liveOn[0] = false;
+                liveRow.setChecked(false);
+                Toast.makeText(
+                    ctx,
+                    "当前系统低于 Android 16，暂不支持原生实况胶囊（可使用上方顶部灵动岛）",
+                    Toast.LENGTH_LONG
+                ).show();
+                return;
+            }
+            liveOn[0] = !liveOn[0];
+            liveRow.setChecked(liveOn[0]);
+            cb.onToggleLiveUpdates(liveOn[0]);
+        });
+        addWithTopMargin(body, liveRow.row, 8);
+
+        if (st.liveUpdatesSupported && !st.liveUpdatesGranted) {
+            View permRow = makeActionRow(
+                ctx,
+                "前往系统授权「实时更新」通知",
+                "在系统设置中开启后，状态栏即可原生显示实况胶囊"
+            );
+            permRow.setOnClickListener(v -> {
+                host.dialog.dismiss();
+                cb.onOpenLiveUpdatesPermission();
+            });
+            addWithTopMargin(body, permRow, 8);
+        }
 
         // === Section 4: Rust Engine & Diagnostics ===
         addSectionLabel(ctx, body, "Rust 引擎与诊断");
@@ -430,11 +605,48 @@ public final class UiSheets {
             boolean ready = selectedObj.optBoolean("has_credentials", false);
             String keyPrev = selectedObj.optString("api_key_preview", "");
 
+            LinearLayout metaRow = new LinearLayout(ctx);
+            metaRow.setOrientation(LinearLayout.HORIZONTAL);
+            metaRow.setGravity(Gravity.CENTER_VERTICAL);
+
             TextView metaInfo = new TextView(ctx);
             metaInfo.setText(kindLabel + " · " + (ready ? ("已就绪 " + keyPrev) : "未配置凭证（请点下方管理接入配置）"));
             metaInfo.setTextColor(ready ? Theme.GREEN : Theme.AMBER);
             metaInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            addWithTopMargin(modelsContainer, metaInfo, 2);
+            metaRow.addView(metaInfo, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+            final JSONObject curProvObj = selectedObj;
+            TextView refreshChip = Theme.pillChip(ctx, "🔄 刷新模型", Theme.CODE_BG, Theme.HAIRLINE, Theme.TEXT_SOFT);
+            refreshChip.setOnClickListener(v -> {
+                if (!ready) {
+                    Toast.makeText(ctx, "请先在下方「管理 AI 接入」配置 Key / 凭证", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                refreshChip.setText("刷新中…");
+                refreshChip.setEnabled(false);
+                cb.onRefreshModels(pid, new ModelsRefreshResult() {
+                    @Override
+                    public void onSuccess(JSONArray models) {
+                        try {
+                            curProvObj.put("models", models);
+                        } catch (Exception ignored) {
+                        }
+                        renderProvidersAndModels[0].run();
+                    }
+
+                    @Override
+                    public void onError(String error) {
+                        refreshChip.setText("🔄 刷新模型");
+                        refreshChip.setEnabled(true);
+                    }
+                });
+            });
+            LinearLayout.LayoutParams rcLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            rcLp.leftMargin = Theme.dp(ctx, 8);
+            metaRow.addView(refreshChip, rcLp);
+            addWithTopMargin(modelsContainer, metaRow, 2);
 
             JSONArray mArr = selectedObj.optJSONArray("models");
             String defM = selectedObj.optString("default_model", currentModel);
@@ -636,10 +848,48 @@ public final class UiSheets {
             "deepseek-flash",
             InputType.TYPE_CLASS_TEXT);
 
-        EditText stepsEt = addDarkField(ctx, form, "单次任务最大步数",
-            String.valueOf(cfg.optInt("max_steps", 25)),
-            "25",
+        int curMaxSteps = cfg.has("max_steps") ? cfg.optInt("max_steps", 40) : 40;
+        if (curMaxSteps < 0) curMaxSteps = 0;
+        final int[] lastPositiveSteps = {curMaxSteps > 0 ? curMaxSteps : 40};
+
+        EditText stepsEt = addDarkField(ctx, form, "单次任务最大步数（填 0 或留空 = 无限制，不设上限）",
+            curMaxSteps > 0 ? String.valueOf(curMaxSteps) : "",
+            "无限制（填正整数如 40 / 100 可设上限）",
             InputType.TYPE_CLASS_NUMBER);
+
+        CheckBox unlimitedStepsCheck = new CheckBox(ctx);
+        unlimitedStepsCheck.setText("不限制单次任务步数（无上限，急停可连按 3 次音量下键）");
+        unlimitedStepsCheck.setTextColor(Theme.TEXT_SOFT);
+        unlimitedStepsCheck.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        unlimitedStepsCheck.setButtonTintList(ColorStateList.valueOf(Theme.PRIMARY_BTN));
+        unlimitedStepsCheck.setPadding(Theme.dp(ctx, 4), Theme.dp(ctx, 4), 0, Theme.dp(ctx, 4));
+        unlimitedStepsCheck.setChecked(curMaxSteps == 0);
+        if (curMaxSteps == 0) {
+            stepsEt.setEnabled(false);
+            stepsEt.setAlpha(0.55f);
+            stepsEt.setHint("当前：无限制");
+        }
+        unlimitedStepsCheck.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (isChecked) {
+                try {
+                    int parsed = Integer.parseInt(stepsEt.getText().toString().trim());
+                    if (parsed > 0) lastPositiveSteps[0] = parsed;
+                } catch (Exception ignored) {
+                }
+                stepsEt.setText("");
+                stepsEt.setHint("当前：无限制");
+                stepsEt.setEnabled(false);
+                stepsEt.setAlpha(0.55f);
+            } else {
+                stepsEt.setEnabled(true);
+                stepsEt.setAlpha(1f);
+                stepsEt.setHint("输入任意正整数（如 40 / 100），填 0 表示无限制");
+                if (stepsEt.getText().toString().trim().isEmpty()) {
+                    stepsEt.setText(String.valueOf(lastPositiveSteps[0]));
+                }
+            }
+        });
+        addWithTopMargin(form, unlimitedStepsCheck, 8);
 
         EditText dialectEt = addDarkField(ctx, form, "模型协议方言（auto / deepseek / openai / generic）",
             cfg.optString("provider_dialect", "auto"),
@@ -675,11 +925,23 @@ public final class UiSheets {
         saveBtn.setEllipsize(TextUtils.TruncateAt.END);
         saveBtn.setBackground(Theme.rounded(ctx, Theme.PRIMARY_BTN, 0, 14));
         saveBtn.setPadding(Theme.dp(ctx, 16), Theme.dp(ctx, 13), Theme.dp(ctx, 16), Theme.dp(ctx, 13));
+        final int fallbackMaxSteps = curMaxSteps;
         saveBtn.setOnClickListener(v -> {
-            int maxSteps = 25;
-            try {
-                maxSteps = Integer.parseInt(stepsEt.getText().toString().trim());
-            } catch (Exception ignored) {
+            int maxSteps;
+            if (unlimitedStepsCheck.isChecked()) {
+                maxSteps = 0;
+            } else {
+                String rawSteps = stepsEt.getText().toString().trim();
+                if (rawSteps.isEmpty()) {
+                    maxSteps = 0;
+                } else {
+                    try {
+                        int parsed = Integer.parseInt(rawSteps);
+                        maxSteps = parsed <= 0 ? 0 : parsed;
+                    } catch (Exception ignored) {
+                        maxSteps = Math.max(0, fallbackMaxSteps);
+                    }
+                }
             }
             host.dialog.dismiss();
             cb.onSave(
@@ -741,7 +1003,7 @@ public final class UiSheets {
         appName.setTypeface(Typeface.DEFAULT_BOLD);
         nameRow.addView(appName);
 
-        TextView verChip = Theme.pillChip(ctx, "v" + safeStr(info.appVersion, "0.2.0"), Theme.GREEN_BG, Theme.BRAND, Theme.BRAND);
+        TextView verChip = Theme.pillChip(ctx, "v" + safeStr(info.appVersion, "0.3.0"), Theme.GREEN_BG, Theme.BRAND, Theme.BRAND);
         LinearLayout.LayoutParams vcLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
@@ -782,7 +1044,7 @@ public final class UiSheets {
             {"高速桥接", safeStr(info.bridgeStatus, "按需启动")},
             {"应用包名", safeStr(info.packageName, ctx.getPackageName())}
         };
-        StringBuilder copyBuf = new StringBuilder("MinHarness v").append(safeStr(info.appVersion, "0.2.0")).append('\n');
+        StringBuilder copyBuf = new StringBuilder("MinHarness v").append(safeStr(info.appVersion, "0.3.0")).append('\n');
         for (int i = 0; i < rows.length; i++) {
             addInfoRow(ctx, infoCard, rows[i][0], rows[i][1], i > 0);
             copyBuf.append(rows[i][0]).append(": ").append(rows[i][1]).append('\n');
@@ -912,9 +1174,119 @@ public final class UiSheets {
         ));
         host.setScrollBody(sv, 12);
 
-        TextView closeBtn = makeSecondaryAction(ctx, "关闭");
+        LinearLayout actions = new LinearLayout(ctx);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+
+        TextView copyBtn = makeSecondaryAction(ctx, "复制全部");
+        copyBtn.setOnClickListener(v -> {
+            ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText(title, content != null ? content : ""));
+                Toast.makeText(ctx, "已复制内容到剪贴板", Toast.LENGTH_SHORT).show();
+            }
+        });
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        cLp.rightMargin = Theme.dp(ctx, 8);
+        actions.addView(copyBtn, cLp);
+
+        TextView closeBtn = makePrimaryAction(ctx, "关闭");
         closeBtn.setOnClickListener(v -> host.dialog.dismiss());
-        addWithTopMargin(host.sheet, closeBtn, 12);
+        actions.addView(closeBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        addWithTopMargin(host.sheet, actions, 12);
+
+        host.show();
+    }
+
+    public interface VirtualDisplayActionCallback {
+        void onAction(String operation);
+    }
+
+    public static void showVirtualDisplaySheet(
+        Context ctx,
+        JSONObject status,
+        android.graphics.Bitmap previewBmp,
+        VirtualDisplayActionCallback cb
+    ) {
+        BottomSheetHost host = new BottomSheetHost(ctx);
+        addHandle(ctx, host.sheet);
+        addSheetTitle(ctx, host.sheet, "后台虚拟副屏 (VirtualDisplay)");
+
+        BoundedScrollView sv = new BoundedScrollView(ctx);
+        LinearLayout body = new LinearLayout(ctx);
+        body.setOrientation(LinearLayout.VERTICAL);
+
+        boolean active = status != null && status.optBoolean("active", false);
+        int dispId = status != null ? status.optInt("display_id", 0) : 0;
+        int activeDisp = status != null ? status.optInt("active_display_id", 0) : 0;
+        int w = status != null ? status.optInt("width", 0) : 0;
+        int h = status != null ? status.optInt("height", 0) : 0;
+        int dpi = status != null ? status.optInt("dpi", 0) : 0;
+        int tier = status != null ? status.optInt("tier", 0) : 0;
+
+        TextView infoTv = new TextView(ctx);
+        infoTv.setText(
+            active
+                ? ("状态：已激活 VirtualDisplay #" + dispId + "\n分辨率：" + w + " × " + h + " @ " + dpi + "dpi (Tier " + tier + ")\n当前路由：" + (activeDisp > 0 ? "虚拟屏 #" + activeDisp : "主屏 Display 0"))
+                : ("状态：未创建虚拟副屏\n当前路由：主屏 Display " + activeDisp)
+        );
+        infoTv.setTextColor(Theme.TEXT_SOFT);
+        infoTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        infoTv.setLineSpacing(0f, 1.35f);
+        infoTv.setBackground(Theme.rounded(ctx, Theme.CODE_BG, Theme.HAIRLINE, 12));
+        int p = Theme.dp(ctx, 12);
+        infoTv.setPadding(p, p, p, p);
+        addWithTopMargin(body, infoTv, 10);
+
+        if (previewBmp != null) {
+            ImageView iv = new ImageView(ctx);
+            iv.setImageBitmap(previewBmp);
+            iv.setAdjustViewBounds(true);
+            iv.setMaxHeight(Theme.dp(ctx, 260));
+            iv.setBackground(Theme.rounded(ctx, Theme.CODE_BG, Theme.HAIRLINE, 12));
+            addWithTopMargin(body, iv, 10);
+        }
+
+        View createRow = makeActionRow(ctx, "创建并切换到虚拟副屏", "建立 1080×2400 后台虚拟屏并接管后续任务");
+        createRow.setOnClickListener(v -> {
+            host.dialog.dismiss();
+            cb.onAction("create");
+        });
+        addWithTopMargin(body, createRow, 10);
+
+        View mainRow = makeActionRow(ctx, "切换回手机主屏 (Display 0)", "保留虚拟屏但不占用主屏操作路由");
+        mainRow.setOnClickListener(v -> {
+            host.dialog.dismiss();
+            cb.onAction("use_main");
+        });
+        addWithTopMargin(body, mainRow, 8);
+
+        View destroyRow = makeActionRow(ctx, "销毁虚拟副屏", "释放 VirtualDisplay 与 ImageReader 资源");
+        destroyRow.setOnClickListener(v -> {
+            host.dialog.dismiss();
+            cb.onAction("destroy");
+        });
+        addWithTopMargin(body, destroyRow, 8);
+
+        sv.addView(body, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
+        ));
+        host.setScrollBody(sv, 6);
+
+        LinearLayout footer = new LinearLayout(ctx);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        TextView refBtn = makeSecondaryAction(ctx, "刷新预览");
+        refBtn.setOnClickListener(v -> {
+            host.dialog.dismiss();
+            cb.onAction("refresh");
+        });
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        rLp.rightMargin = Theme.dp(ctx, 8);
+        footer.addView(refBtn, rLp);
+
+        TextView closeBtn = makePrimaryAction(ctx, "关闭");
+        closeBtn.setOnClickListener(v -> host.dialog.dismiss());
+        footer.addView(closeBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        addWithTopMargin(host.sheet, footer, 12);
 
         host.show();
     }

@@ -2,7 +2,7 @@ use crate::events::{HarnessEvent, SessionStatus, TimestampedEvent};
 use crate::skills::{
     render_catalog_for_prompt, render_skill_for_agent, SaveSkillInput, SkillMeta, SkillStore,
 };
-use crate::tools::{build_gui_tools_full, parse_tool_call};
+use crate::tools::{build_gui_tools_with_dev, parse_tool_call};
 use crate::trajectory::{ConversationState, SessionMeta, TrajectoryStore};
 use anyhow::Result;
 use base64::Engine as _;
@@ -23,6 +23,7 @@ use uuid::Uuid;
 fn build_system_prompt(
     include_shell: bool,
     enable_vision: bool,
+    enable_dev_tools: bool,
     skill_catalog: &[SkillMeta],
 ) -> String {
     let mut prompt = String::from(
@@ -38,7 +39,8 @@ Core Operating Rules:
    - If SCREEN_OFF is reported, call `wake_screen`; if LOCKED with PIN/biometric, call `ask_user`.
    - Do NOT batch multiple GUI taps that depend on changing screens in one turn; wait for the updated screen state first (except `tap(EditText)` + `type_text` on an already visible field).
 4. NEVER guess passwords, SMS verification codes, CAPTCHAs, or execute irreversible financial payments on your own — ALWAYS call `ask_user(reason)`.
-5. Once the user's goal is achieved, immediately call `done(summary)` with a clear, structured answer matching the user's language (default Chinese)."#,
+5. Background VirtualDisplay: If the user asks you to run a task in the background without disturbing their foreground screen (or when already routed to a VirtualDisplay), use `virtual_display(operation="create")` or `virtual_display(operation="use_virtual")`, and when finished call `virtual_display(operation="use_main")` (or `destroy` if asked).
+6. Once the user's goal is achieved, immediately call `done(summary)` with a clear, structured answer matching the user's language (default Chinese)."#,
     );
 
     if enable_vision {
@@ -55,14 +57,29 @@ Visual Fallback Rule:
             r#"
 
 Root & KernelSU Power-User Rules:
-- You ALSO have native Root/KernelSU tools: `probe_system`, `create_ksu_module`, `ksu_module`, `download_github_release`, `read_notifications`, `clipboard`, and `shell`.
+- You ALSO have native Root/KernelSU tools: `probe_system`, `probe_forensics`, `create_ksu_module`, `ksu_module`, `download_github_release`, `read_notifications`, `clipboard`, and `shell`.
 - For hardware / real battery health / SoC / CPU / GPU / thermal / KernelSU module queries, ALWAYS prefer `probe_system` directly over clicking vendor Settings UI — vendor UIs hide true kernel fuel-gauge metrics (`charge_full`, `charge_full_design`, `cycle_count`, `qcom-battery/soh`, `resistance`). On dual-cell (2S, ~7.6-8.8V) phones, explain both `charge_full / charge_full_design` and fuel-gauge `soh`.
+- For battery drain, idle wakeup sources, wattage/power draw, FPS/frame jank (`gfxinfo`), or thermal CPU clamping diagnostics, call `probe_forensics(focus=...)` directly; when tuning performance/thermals, measure before & after with `probe_forensics` before packaging a `create_ksu_module` ZIP.
 - When building a custom Magisk/KernelSU performance/battery tuning module:
   1) First call `probe_system(scope="hardware")` to inspect EXACT real CPU policies, frequency tables, governors, GPU devfreq, uclamp, and thermal zones.
   2) Generate a conservative, hardware-matched, bootloop-safe module using `create_ksu_module`: `service.sh` MUST wait until `sys.boot_completed=1`, sleep a few seconds, guard every sysfs write with `[ -w <path> ]`, never block inside `post-fs-data.sh`, and never disable critical thermal safety.
   3) Unless explicitly asked to flash immediately, save the ZIP to `/sdcard/Download/MinHarness/<id>.zip` and report what it tunes; if asked to flash, call `ksu_module(operation="install", target=...)` (human-approved) and remind the user to reboot manually.
 - When installing community modules (Zygisk Next, LSPosed, PlayIntegrityFix, Tricky Store): first call `probe_system(scope="ksu")`, then `download_github_release` + `ksu_module(operation="install", target=...)`. Never auto-reboot.
 - If you must call `shell` (when `probe_system` does not cover what you need), ALWAYS fill `purpose` with a clear, plain-language explanation in the user's language (default Chinese) stating what the command reads or modifies so the user can decide whether to approve it."#,
+        );
+    }
+
+    if enable_dev_tools {
+        prompt.push_str(
+            r#"
+
+On-Device Native Android App & LSPosed Module Development (Method A, Zero-Gradle):
+- You have sandboxed native app & LSPosed module development tools: `dev_sdk_status`, `dev_install_sdk`, `dev_init_project`, `dev_list_files`, `dev_read_file`, `dev_write_file`, `dev_edit_file`, `dev_build_apk`, `dev_read_logcat`, and `dev_inspect_app`.
+- When developing an Android app or LSPosed module on-device, ALWAYS call `dev_sdk_status` first. If the SDK is missing and the user did not supply `local_archive` or `repo`, tell the user what components are missing or ask where to install the SDK from.
+- To create an LSPosed / Xposed module on-device: first call `dev_inspect_app` to inspect the target app's Activity/View classes and LSPosed status/logs, then call `dev_init_project(template="lsposed", target_packages=[...], description=...)` (uses `compileOnly` Xposed API 82 + `assets/xposed_init`). Edit `HookEntry.java` cleanly (always wrap hooks in `try/catch`, log with `XposedBridge.log`, and ONLY build safe UI/UX, accessibility, or debugging customizations — never build malware, ad-fraud, or security bypasses). After building & installing, remind the user to enable the module + scope in LSPosed Manager and force-stop the target app.
+- ALWAYS use `dev_init_project`, `dev_read_file`, `dev_write_file`, `dev_edit_file`, and `dev_build_apk` for coding and compiling instead of `shell` (avoids quoting issues and shell policy false positives).
+- Target standard Android SDK `android.jar` Java 8 APIs ONLY (no Gradle, no AndroidX/Material3/Compose, no unbundled Maven libraries unless `.jar` files are placed in `libs/`). Build clean UIs programmatically with `android.widget.*`, `GradientDrawable`, `Canvas`, and `TypedValue` dp scaling, and keep `android:exported="true"` on launcher activities.
+- Build with `dev_build_apk(project_id=..., install=false)` first to resolve compile errors cleanly; once clean, build with `install=true`, launch via `launch_app`, check crashes with `dev_read_logcat`, and verify UI visually (`inspect_screen_visual` if enabled)."#,
         );
     }
 
@@ -87,6 +104,7 @@ fn default_max_sessions() -> usize {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
+    /// Maximum steps per run/turn (0 = unlimited).
     pub max_steps: u32,
     pub settle_delay_ms: u64,
     pub stuck_threshold: u32,
@@ -107,12 +125,15 @@ pub struct AgentConfig {
     /// Enable Skill discovery, loading, and self-cultivation tools.
     #[serde(default = "default_true")]
     pub enable_skills: bool,
+    /// Enable on-device Method A native Android app development tools (`dev_*`).
+    #[serde(default = "default_true")]
+    pub enable_dev_tools: bool,
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            max_steps: 25,
+            max_steps: 40,
             settle_delay_ms: 650,
             stuck_threshold: 2,
             include_shell_tool: true,
@@ -123,16 +144,18 @@ impl Default for AgentConfig {
             max_prompt_tokens: 0,
             max_sessions: default_max_sessions(),
             enable_skills: true,
+            enable_dev_tools: true,
         }
     }
 }
 
-/// Optional per-run overrides (session continuation, preloaded skills, or practice-cultivation mode).
+/// Optional per-run overrides (session continuation, preloaded skills, practice mode, or virtual display).
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     pub continue_session_id: Option<String>,
     pub skill_ids: Vec<String>,
     pub practice_skill_id: Option<String>,
+    pub virtual_display: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,8 +313,28 @@ impl AgentRunner {
         .await
     }
 
-    /// Full entry point supporting multi-turn continuation, explicit skill preloading, and practice cultivation.
+    /// Full entry point supporting multi-turn continuation, explicit skill preloading, practice cultivation, and virtual display.
     pub async fn run_with_options(
+        &self,
+        task: &str,
+        opts: RunOptions,
+        cancel: CancellationToken,
+    ) -> Result<AgentRunResult> {
+        let use_vdisp = opts.virtual_display;
+        if use_vdisp {
+            let _ = self
+                .device
+                .virtual_display_control("use_virtual", None, None, None)
+                .await;
+        }
+        let res = self.run_with_options_inner(task, opts, cancel).await;
+        if use_vdisp {
+            let _ = self.device.set_active_display_id(0).await;
+        }
+        res
+    }
+
+    async fn run_with_options_inner(
         &self,
         task: &str,
         opts: RunOptions,
@@ -375,15 +418,17 @@ impl AgentRunner {
                 let sys_prompt = build_system_prompt(
                     self.cfg.include_shell_tool,
                     self.cfg.enable_vision,
+                    self.cfg.enable_dev_tools,
                     &catalog,
                 );
                 (sid, m, vec![ChatMessage::system(sys_prompt)], 0u32)
             };
 
-        let tools = build_gui_tools_full(
+        let tools = build_gui_tools_with_dev(
             self.cfg.include_shell_tool,
             self.cfg.enable_vision,
             skills_active,
+            self.cfg.enable_dev_tools,
         );
         let mut activated_skill_ids: HashSet<String> = HashSet::new();
 
@@ -449,7 +494,7 @@ impl AgentRunner {
                         &messages,
                         &activated_skill_ids,
                         SessionStatus::Cancelled,
-                        "cancelled during initial observation".to_string(),
+                        "已取消任务（初始化屏幕观察阶段）".to_string(),
                         step_offset,
                     )
                     .await;
@@ -471,7 +516,7 @@ impl AgentRunner {
                             &messages,
                             &activated_skill_ids,
                             SessionStatus::Failed,
-                            format!("initial screen observation failed: {}", err),
+                            format!("初始屏幕观察失败：{}", err),
                             step_offset,
                         )
                         .await;
@@ -487,15 +532,30 @@ impl AgentRunner {
         let mut prev_hash = last_snap.state_hash.clone();
         let mut identical_count: u32 = 0;
         let mut recent_history: VecDeque<(String, String)> = VecDeque::with_capacity(12);
-        let mut final_status = SessionStatus::MaxStepsReached;
-        let mut final_summary = format!("reached max_steps ({})", self.cfg.max_steps);
+        let final_status: SessionStatus;
+        let final_summary: String;
         let mut total_steps: u32 = step_offset;
+        let mut local_step: u32 = 0;
 
-        'agent_loop: for local_step in 1..=self.cfg.max_steps {
-            let step = step_offset + local_step;
+        'agent_loop: loop {
+            if self.cfg.max_steps > 0 && local_step >= self.cfg.max_steps {
+                final_status = SessionStatus::MaxStepsReached;
+                final_summary = format!(
+                    "已达到单次任务步数上限（{} 步，累计 {} 步），任务已暂停。如需继续完成剩余步骤，请点击下方「继续执行」。",
+                    self.cfg.max_steps, total_steps
+                );
+                break 'agent_loop;
+            }
+            let Some(next_local) = local_step.checked_add(1) else {
+                final_status = SessionStatus::MaxStepsReached;
+                final_summary = "已达到最大步数计数上限，任务已暂停。".to_string();
+                break 'agent_loop;
+            };
+            local_step = next_local;
+            let step = step_offset.saturating_add(local_step);
             if cancel.is_cancelled() {
                 final_status = SessionStatus::Cancelled;
-                final_summary = "cancelled by user or hardware kill switch".to_string();
+                final_summary = "任务已被用户或硬件急停中断".to_string();
                 break;
             }
             if self.cfg.max_prompt_tokens > 0
@@ -503,7 +563,7 @@ impl AgentRunner {
             {
                 final_status = SessionStatus::Failed;
                 final_summary = format!(
-                    "stopped: exceeded max_prompt_tokens budget ({})",
+                    "已停止：超出单次任务 Prompt Token 预算（{}）",
                     self.cfg.max_prompt_tokens
                 );
                 break;
@@ -578,10 +638,10 @@ impl AgentRunner {
                 Err(err) => {
                     if cancel.is_cancelled() {
                         final_status = SessionStatus::Cancelled;
-                        final_summary = "cancelled while waiting for model".to_string();
+                        final_summary = "任务已在等待模型响应时取消".to_string();
                     } else {
                         final_status = SessionStatus::Failed;
-                        final_summary = format!("model call error: {}", err);
+                        final_summary = format!("模型调用失败：{}", err);
                     }
                     break 'agent_loop;
                 }
@@ -631,7 +691,7 @@ impl AgentRunner {
             for tc in &resp.tool_calls {
                 if cancel.is_cancelled() {
                     final_status = SessionStatus::Cancelled;
-                    final_summary = "cancelled before action execution".to_string();
+                    final_summary = "任务已在执行动作前取消".to_string();
                     break 'agent_loop;
                 }
 
@@ -725,7 +785,7 @@ impl AgentRunner {
 
                         let Some(outcome) = outcome else {
                             final_status = SessionStatus::Cancelled;
-                            final_summary = "cancelled while waiting for user input".to_string();
+                            final_summary = "任务已在等待用户输入时取消".to_string();
                             break 'agent_loop;
                         };
 
@@ -743,7 +803,7 @@ impl AgentRunner {
                             final_status = SessionStatus::Cancelled;
                             final_summary = outcome
                                 .note
-                                .unwrap_or_else(|| "stopped by user at ask_user prompt".to_string());
+                                .unwrap_or_else(|| "用户已中止任务".to_string());
                             break 'agent_loop;
                         }
 
@@ -834,7 +894,7 @@ impl AgentRunner {
 
                         let Some(outcome) = outcome else {
                             final_status = SessionStatus::Cancelled;
-                            final_summary = "cancelled while waiting for policy approval".to_string();
+                            final_summary = "任务已在等待人工确认时取消".to_string();
                             break 'agent_loop;
                         };
 
@@ -1101,7 +1161,7 @@ impl AgentRunner {
                         }
                         Ok(None) => {
                             final_status = SessionStatus::Cancelled;
-                            final_summary = "cancelled during visual inspection".to_string();
+                            final_summary = "任务已在视觉截屏分析时取消".to_string();
                             break 'agent_loop;
                         }
                         Err(err) => {
@@ -1147,19 +1207,21 @@ impl AgentRunner {
                     continue;
                 }
 
-                // Notify floating overlay to dodge/ghost BEFORE physical touch lands
-                if let Some(pt) = action.target_norm_point(&last_snap) {
-                    self.emit(
-                        &session_id,
-                        HarnessEvent::ActionStarting {
-                            step,
-                            action: action.clone(),
-                            norm_point: Some(pt),
-                        },
-                    )
-                    .await;
-                    // Brief 25ms yield so local SSE listener can make the overlay non-touchable
-                    sleep(Duration::from_millis(25)).await;
+                // Notify floating overlay to dodge/ghost BEFORE physical touch lands (display 0 only)
+                if last_snap.display_id == 0 {
+                    if let Some(pt) = action.target_norm_point(&last_snap) {
+                        self.emit(
+                            &session_id,
+                            HarnessEvent::ActionStarting {
+                                step,
+                                action: action.clone(),
+                                norm_point: Some(pt),
+                            },
+                        )
+                        .await;
+                        // Brief 25ms yield so local SSE listener can make the overlay non-touchable
+                        sleep(Duration::from_millis(25)).await;
+                    }
                 }
 
                 // Execute action with full CancellationToken support
@@ -1167,7 +1229,7 @@ impl AgentRunner {
                 let exec_res = tokio::select! {
                     _ = cancel.cancelled() => {
                         final_status = SessionStatus::Cancelled;
-                        final_summary = "cancelled during action execution".to_string();
+                        final_summary = "任务已在执行操作时取消".to_string();
                         break 'agent_loop;
                     }
                     r = self.device.execute_action(&action, &last_snap) => r,
@@ -1208,7 +1270,7 @@ impl AgentRunner {
                     tokio::select! {
                         _ = cancel.cancelled() => {
                             final_status = SessionStatus::Cancelled;
-                            final_summary = "cancelled during settle delay".to_string();
+                            final_summary = "任务已在等待界面稳定时取消".to_string();
                             break 'agent_loop;
                         }
                         _ = sleep(Duration::from_millis(settle_ms)) => {}
@@ -1296,7 +1358,7 @@ impl AgentRunner {
                     }
                     Ok(None) => {
                         final_status = SessionStatus::Cancelled;
-                        final_summary = "cancelled during screen observation".to_string();
+                        final_summary = "任务已在屏幕观察时取消".to_string();
                         break 'agent_loop;
                     }
                     Err(err) => format!("[Observation warning: {}]", err),
@@ -1576,6 +1638,7 @@ mod tests {
                 is_root_available: true,
                 transport: "mock".into(),
                 dex_bridge_active: true,
+                active_display_id: 0,
             })
         }
 
@@ -1597,6 +1660,7 @@ mod tests {
                 foreground_package: "com.android.settings".into(),
                 foreground_activity: ".Settings".into(),
                 screen: ScreenSize::default(),
+                display_id: 0,
                 rotation: 0,
                 screen_on: true,
                 screen_locked: false,
@@ -1794,5 +1858,139 @@ mod tests {
         let (compacted, saved) = compact_old_screen_observations(&mut msgs, 2000);
         assert!(compacted >= 4);
         assert!(saved > 2000);
+    }
+
+    struct StepMockModel {
+        turn: AtomicUsize,
+        done_on_turn: usize,
+    }
+
+    #[async_trait]
+    impl ModelProvider for StepMockModel {
+        fn model_name(&self) -> &str {
+            "mock-step-model"
+        }
+
+        async fn chat(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &[ToolDefinition],
+        ) -> Result<ModelResponse> {
+            let t = self.turn.fetch_add(1, Ordering::SeqCst);
+            let tc = if t >= self.done_on_turn {
+                ToolCall {
+                    id: format!("call_done_{}", t),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "done".into(),
+                        arguments: r#"{"summary":"已完成全部步骤"}"#.into(),
+                    },
+                }
+            } else {
+                ToolCall {
+                    id: format!("call_tap_{}", t),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "tap".into(),
+                        arguments: r#"{"element_id":1}"#.into(),
+                    },
+                }
+            };
+            Ok(ModelResponse {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![tc],
+                usage: TokenUsage {
+                    prompt_tokens: 100,
+                    completion_tokens: 20,
+                    total_tokens: 120,
+                    prompt_cache_hit_tokens: 0,
+                    prompt_cache_miss_tokens: 100,
+                },
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn pauses_with_chinese_notice_at_max_steps_and_continues_session() {
+        let tmp = std::env::temp_dir().join(format!("mh_test_pause_{}", Uuid::new_v4()));
+        let store = TrajectoryStore::new(&tmp);
+        let (tx, _rx) = broadcast::channel(64);
+        let runner = AgentRunner::new(
+            AgentConfig {
+                max_steps: 2,
+                settle_delay_ms: 0,
+                capture_screenshots: false,
+                ..Default::default()
+            },
+            Arc::new(MockDevice {
+                screen_idx: AtomicUsize::new(0),
+                fail_observe: false,
+            }),
+            Arc::new(StepMockModel {
+                turn: AtomicUsize::new(0),
+                done_on_turn: 3,
+            }),
+            Arc::new(PolicyEngine::new(PolicyConfig::default())),
+            store.clone(),
+            Arc::new(ApprovalBroker::new()),
+            tx,
+        );
+
+        let res1 = runner
+            .run("执行多步任务", CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(res1.status, SessionStatus::MaxStepsReached);
+        assert_eq!(res1.total_steps, 2);
+        assert!(res1.summary.contains("已达到"));
+        assert!(!res1.summary.contains("reached max_steps"));
+
+        let res2 = runner
+            .run_with_session("继续执行", Some(&res1.session_id), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(res2.session_id, res1.session_id);
+        assert_eq!(res2.status, SessionStatus::Completed);
+        assert_eq!(res2.total_steps, 4);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn unlimited_max_steps_zero_runs_past_60_steps() {
+        let tmp = std::env::temp_dir().join(format!("mh_test_unlim_{}", Uuid::new_v4()));
+        let store = TrajectoryStore::new(&tmp);
+        let (tx, _rx) = broadcast::channel(128);
+        let runner = AgentRunner::new(
+            AgentConfig {
+                max_steps: 0,
+                settle_delay_ms: 0,
+                capture_screenshots: false,
+                stuck_threshold: 999,
+                ..Default::default()
+            },
+            Arc::new(MockDevice {
+                screen_idx: AtomicUsize::new(0),
+                fail_observe: false,
+            }),
+            Arc::new(StepMockModel {
+                turn: AtomicUsize::new(0),
+                done_on_turn: 64,
+            }),
+            Arc::new(PolicyEngine::new(PolicyConfig::default())),
+            store,
+            Arc::new(ApprovalBroker::new()),
+            tx,
+        );
+
+        let res = runner
+            .run("执行超长任务", CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(res.status, SessionStatus::Completed);
+        assert_eq!(res.total_steps, 65);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

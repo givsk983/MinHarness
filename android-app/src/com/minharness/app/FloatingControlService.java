@@ -1,25 +1,38 @@
 package com.minharness.app;
 
 import android.app.Notification;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
-import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.provider.Settings;
 import android.text.TextUtils;
+import android.transition.ChangeBounds;
+import android.transition.Fade;
+import android.transition.TransitionManager;
+import android.transition.TransitionSet;
+import android.util.DisplayMetrics;
 import android.util.TypedValue;
+import android.view.Display;
+import android.view.DisplayCutout;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.view.WindowMetrics;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -35,25 +48,46 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Dynamic-Island style floating pill & expandable mini AI assistant sheet over any app.
+ * Dual-mode floating control over any app:
+ * 1. Draggable Floating Capsule ("capsule")
+ * 2. Cutout-aware Top Dynamic Island ("island")
+ * Plus optional Android 16 (API 36+) Live Updates promoted ongoing status-bar pill.
  * Automatically ghosts (FLAG_NOT_TOUCHABLE + low alpha) during touch actions so it never intercepts taps.
  */
 public class FloatingControlService extends Service {
     public static final String ACTION_REFRESH_THEME = "com.minharness.app.ACTION_REFRESH_THEME";
+    public static final String ACTION_REFRESH_CONFIG = "com.minharness.app.ACTION_REFRESH_CONFIG";
+    public static final String ACTION_STOP_TASK = "com.minharness.app.ACTION_STOP_TASK";
+    public static final String STYLE_CAPSULE = "capsule";
+    public static final String STYLE_ISLAND = "island";
     public static volatile boolean isRunning = false;
 
-    private static final String CHANNEL_ID = "minharness_overlay_channel";
-    private static final int NOTIF_ID = 1001;
+    private static final String PREFS = "minharness_prefs";
+    private static final String KEY_OVERLAY_STYLE = "overlay_style";
+    private static final String KEY_LIVE_UPDATES = "live_updates_enabled";
 
     private WindowManager wm;
     private WindowManager.LayoutParams lp;
     private LinearLayout root;
 
+    // Mode 1: Draggable Capsule
     private LinearLayout capsule;
     private View capsuleDot;
     private TextView capsuleText;
     private FrameLayout capsuleStopBtn;
 
+    // Mode 2: Top Cutout-Aware Dynamic Island
+    private LinearLayout islandBar;
+    private LinearLayout islandLeftWing;
+    private View islandDot;
+    private TextView islandLeftText;
+    private View islandCutoutSpacer;
+    private LinearLayout islandRightWing;
+    private TextView islandRightText;
+    private ImageView islandIdleBrand;
+    private FrameLayout islandStopBtn;
+
+    // Shared Expandable Mini Assistant Sheet
     private LinearLayout miniSheet;
     private TextView statusFeed;
     private EditText taskInput;
@@ -72,26 +106,79 @@ public class FloatingControlService extends Service {
     private String currentApprovalDetail = "";
     private boolean approvalDetailExpanded = false;
 
+    private LinearLayout maxStepsBox;
+    private TextView maxStepsText;
+    private String lastSessionId = null;
+    private String pausedSessionId = null;
+    private String pausedNoticeText = "";
+
+    private String overlayStyle = STYLE_CAPSULE;
+    private boolean liveUpdatesEnabled = false;
+    private CutoutGeometry geom;
+
     private boolean taskRunning = false;
+    private boolean engineOnline = true;
     private boolean expanded = false;
     private boolean ghostedForTouch = false;
+    private boolean islandCompletedFlash = false;
+    private int currentStep = 0;
+    private int maxSteps = 40;
+    private String currentFullLabel = "MinHarness";
+    private String currentLeftTag = "就绪";
+    private String currentRightDetail = "";
+    private String currentShortChip = "AI";
+    private String currentNotifTitle = "MinHarness 悬浮助手";
+    private String currentNotifDetail = "点击返回对话 · 连按 3 次音量下键物理急停";
+    private String lastNotifSignature = "";
+
     private int savedCapsuleX = 0;
     private int savedCapsuleY = 0;
     private int sheetWidthPx = 0;
     private final Deque<String> recentSteps = new ArrayDeque<>();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Runnable restoreGhostTask = this::restoreFromGhost;
+    private final Runnable islandIdleCollapseTask = () -> {
+        islandCompletedFlash = false;
+        if (!taskRunning && currentApprovalId == null) {
+            currentFullLabel = "MinHarness";
+            currentLeftTag = "就绪";
+            currentRightDetail = "";
+            currentShortChip = "AI";
+            currentNotifTitle = "MinHarness 悬浮助手";
+            currentNotifDetail = "点击返回对话 · 连按 3 次音量下键物理急停";
+            if (capsuleText != null) {
+                capsuleText.setText("MinHarness");
+            }
+            if (STYLE_ISLAND.equals(overlayStyle) && islandBar != null && !expanded) {
+                applyIslandPresentation(true);
+            }
+            refreshNotification(false);
+        }
+    };
     private final ExecutorService io = Executors.newFixedThreadPool(3);
     private final HarnessApi.EventCallback sseListener = new HarnessApi.EventCallback() {
         @Override
         public void onConnectionState(boolean connected) {
             if (connected) {
+                engineOnline = true;
                 refreshInitialStatus();
             } else {
                 mainHandler.post(() -> {
-                    if (!taskRunning) {
-                        capsuleDot.setBackground(Theme.circle(Theme.RED));
-                        capsuleText.setText("引擎离线");
+                    engineOnline = false;
+                    if (!taskRunning && currentApprovalId == null) {
+                        islandCompletedFlash = false;
+                        setStatusLabels(
+                            false,
+                            "引擎离线",
+                            "已离线",
+                            "等待重连",
+                            "已离线",
+                            "MinHarness · 引擎离线",
+                            "正在等待本机 Rust 引擎重连…",
+                            false
+                        );
+                    } else {
+                        updateDotColors();
                     }
                 });
             }
@@ -103,6 +190,39 @@ public class FloatingControlService extends Service {
         }
     };
 
+    public static String getOverlayStyle(Context ctx) {
+        if (ctx == null) return STYLE_CAPSULE;
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, MODE_PRIVATE);
+        String s = sp.getString(KEY_OVERLAY_STYLE, STYLE_CAPSULE);
+        return STYLE_ISLAND.equals(s) ? STYLE_ISLAND : STYLE_CAPSULE;
+    }
+
+    public static void setOverlayStyle(Context ctx, String style) {
+        if (ctx == null) return;
+        String normalized = STYLE_ISLAND.equals(style) ? STYLE_ISLAND : STYLE_CAPSULE;
+        ctx.getSharedPreferences(PREFS, MODE_PRIVATE)
+            .edit()
+            .putString(KEY_OVERLAY_STYLE, normalized)
+            .apply();
+    }
+
+    public static boolean isIslandStyle(Context ctx) {
+        return STYLE_ISLAND.equals(getOverlayStyle(ctx));
+    }
+
+    public static boolean isLiveUpdatesEnabled(Context ctx) {
+        if (ctx == null) return false;
+        return ctx.getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_LIVE_UPDATES, false);
+    }
+
+    public static void setLiveUpdatesEnabled(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        ctx.getSharedPreferences(PREFS, MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_LIVE_UPDATES, enabled)
+            .apply();
+    }
+
     @Override
     public IBinder onBind(Intent intent) {
         return null;
@@ -113,6 +233,8 @@ public class FloatingControlService extends Service {
         super.onCreate();
         Theme.apply(this);
         HarnessApi.setAuthToken(DaemonManager.getOrCreateAuthToken(this));
+        overlayStyle = getOverlayStyle(this);
+        liveUpdatesEnabled = isLiveUpdatesEnabled(this);
         isRunning = true;
         startForegroundSafe();
         createOverlay();
@@ -122,11 +244,51 @@ public class FloatingControlService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_REFRESH_THEME.equals(intent.getAction())) {
-            Theme.apply(this);
-            rebuildOverlayForTheme();
+        if (intent != null) {
+            String action = intent.getAction();
+            if (ACTION_STOP_TASK.equals(action)) {
+                stopCurrentTask();
+                return START_STICKY;
+            }
+            if (ACTION_REFRESH_THEME.equals(action) || ACTION_REFRESH_CONFIG.equals(action)) {
+                Theme.apply(this);
+                overlayStyle = getOverlayStyle(this);
+                liveUpdatesEnabled = isLiveUpdatesEnabled(this);
+                rebuildOverlayPreservingState();
+                refreshNotification(true);
+                refreshInitialStatus();
+            }
         }
         return START_STICKY;
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        Theme.apply(this);
+        if (wm == null || root == null || lp == null) return;
+        geom = CutoutGeometry.compute(this, wm);
+        sheetWidthPx = Math.min(Theme.dp(this, 324), Math.max(Theme.dp(this, 240), geom.screenW - Theme.dp(this, 28)));
+        if (expanded) {
+            applyExpandedLayoutParams();
+        } else if (STYLE_ISLAND.equals(overlayStyle)) {
+            applyCollapsedWindowLayout();
+            applyIslandPresentation(false);
+        } else {
+            int capW = (capsule != null && capsule.getWidth() > 0) ? capsule.getWidth() : Theme.dp(this, 110);
+            int capH = (capsule != null && capsule.getHeight() > 0) ? capsule.getHeight() : Theme.dp(this, 40);
+            int margin = Theme.dp(this, 8);
+            int topMin = Theme.dp(this, 44);
+            int botMax = Math.max(topMin, geom.screenH - capH - Theme.dp(this, 48));
+            savedCapsuleX = clamp(savedCapsuleX, margin, Math.max(margin, geom.screenW - capW - margin));
+            savedCapsuleY = clamp(savedCapsuleY, topMin, botMax);
+            lp.x = savedCapsuleX;
+            lp.y = savedCapsuleY;
+        }
+        try {
+            wm.updateViewLayout(root, lp);
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -134,6 +296,7 @@ public class FloatingControlService extends Service {
         isRunning = false;
         HarnessEventHub.removeListener(sseListener);
         mainHandler.removeCallbacks(restoreGhostTask);
+        mainHandler.removeCallbacks(islandIdleCollapseTask);
         io.shutdownNow();
         if (wm != null && root != null) {
             try {
@@ -145,47 +308,75 @@ public class FloatingControlService extends Service {
     }
 
     private void startForegroundSafe() {
-        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        if (Build.VERSION.SDK_INT >= 26 && nm != null) {
-            NotificationChannel ch = new NotificationChannel(
-                CHANNEL_ID,
-                "MinHarness 悬浮助手",
-                NotificationManager.IMPORTANCE_LOW
-            );
-            nm.createNotificationChannel(ch);
-        }
-
-        Intent openIntent = new Intent(this, MainActivity.class);
-        openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        PendingIntent pi = PendingIntent.getActivity(
+        Notification notif = LiveUpdateNotifier.buildNotification(
             this,
-            0,
-            openIntent,
-            PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+            liveUpdatesEnabled,
+            taskRunning,
+            currentApprovalId != null,
+            currentStep,
+            maxSteps,
+            currentShortChip,
+            currentNotifTitle,
+            currentNotifDetail
         );
-
-        Notification.Builder nb = Build.VERSION.SDK_INT >= 26
-            ? new Notification.Builder(this, CHANNEL_ID)
-            : new Notification.Builder(this);
-        Notification notif = nb
-            .setContentTitle("MinHarness 悬浮助手")
-            .setContentText("点击返回对话 · 连按 3 次音量下键物理急停")
-            .setSmallIcon(R.drawable.ic_notif)
-            .setContentIntent(pi)
-            .setOngoing(true)
-            .build();
-
+        lastNotifSignature = computeNotifSignature();
         if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            startForeground(LiveUpdateNotifier.NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
         } else {
-            startForeground(NOTIF_ID, notif);
+            startForeground(LiveUpdateNotifier.NOTIF_ID, notif);
         }
     }
 
+    private String computeNotifSignature() {
+        boolean awaiting = currentApprovalId != null;
+        return liveUpdatesEnabled
+            + "|" + taskRunning
+            + "|" + awaiting
+            + "|" + currentStep
+            + "|" + maxSteps
+            + "|" + currentShortChip
+            + "|" + currentNotifTitle
+            + "|" + currentNotifDetail;
+    }
+
+    private void refreshNotification(boolean force) {
+        String sig = computeNotifSignature();
+        if (!force && sig.equals(lastNotifSignature)) {
+            return;
+        }
+        lastNotifSignature = sig;
+        Notification notif = LiveUpdateNotifier.buildNotification(
+            this,
+            liveUpdatesEnabled,
+            taskRunning,
+            currentApprovalId != null,
+            currentStep,
+            maxSteps,
+            currentShortChip,
+            currentNotifTitle,
+            currentNotifDetail
+        );
+        LiveUpdateNotifier.notifyUpdate(this, notif);
+    }
+
     private void createOverlay() {
+        if (!Settings.canDrawOverlays(this)) {
+            root = null;
+            capsule = null;
+            islandBar = null;
+            miniSheet = null;
+            return;
+        }
+
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-        int screenW = getResources().getDisplayMetrics().widthPixels;
-        sheetWidthPx = Math.min(Theme.dp(this, 324), Math.max(Theme.dp(this, 240), screenW - Theme.dp(this, 28)));
+        geom = CutoutGeometry.compute(this, wm);
+        sheetWidthPx = Math.min(Theme.dp(this, 324), Math.max(Theme.dp(this, 240), geom.screenW - Theme.dp(this, 28)));
+
+        boolean isIsland = STYLE_ISLAND.equals(overlayStyle);
+        if (savedCapsuleX == 0 && savedCapsuleY == 0) {
+            savedCapsuleX = Theme.dp(this, 16);
+            savedCapsuleY = Theme.dp(this, 120);
+        }
 
         lp = new WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -197,14 +388,10 @@ public class FloatingControlService extends Service {
                 | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         );
-        lp.gravity = Gravity.TOP | Gravity.START;
-        lp.x = Theme.dp(this, 16);
-        lp.y = Theme.dp(this, 120);
-        savedCapsuleX = lp.x;
-        savedCapsuleY = lp.y;
 
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
+        root.setGravity(isIsland ? Gravity.CENTER_HORIZONTAL : Gravity.NO_GRAVITY);
         // Critical: mh-android ui_tree.rs skips subtrees starting with "minharness_overlay"
         root.setContentDescription("minharness_overlay_root");
         root.setOnTouchListener((v, event) -> {
@@ -215,22 +402,74 @@ public class FloatingControlService extends Service {
             return false;
         });
 
-        buildCapsule();
-        buildMiniSheet();
+        capsule = null;
+        islandBar = null;
+        if (isIsland) {
+            buildIsland();
+            root.addView(islandBar);
+        } else {
+            buildCapsule();
+            root.addView(capsule);
+        }
 
-        root.addView(capsule);
+        buildMiniSheet();
         root.addView(miniSheet);
         miniSheet.setVisibility(View.GONE);
 
-        wm.addView(root, lp);
+        applyCollapsedWindowLayout();
+        if (isIsland) {
+            applyIslandPresentation(false);
+        }
+
+        try {
+            wm.addView(root, lp);
+        } catch (Exception ignored) {
+            root = null;
+        }
     }
 
-    private void rebuildOverlayForTheme() {
-        String prevLabel = capsuleText != null ? capsuleText.getText().toString() : "MinHarness";
+    private void applyCollapsedWindowLayout() {
+        if (lp == null) return;
+        boolean isIsland = STYLE_ISLAND.equals(overlayStyle);
+        lp.width = WindowManager.LayoutParams.WRAP_CONTENT;
+        lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
+        int baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+            | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+        if (ghostedForTouch) {
+            baseFlags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        }
+        if (isIsland) {
+            lp.flags = baseFlags | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+            lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            lp.x = geom.cutoutCenterOffsetX;
+            lp.y = geom.islandTopYPx;
+            if (Build.VERSION.SDK_INT >= 30) {
+                lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+                Api30.clearFitInsets(lp);
+            } else if (Build.VERSION.SDK_INT >= 28) {
+                lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            }
+        } else {
+            lp.flags = baseFlags;
+            lp.gravity = Gravity.TOP | Gravity.START;
+            lp.x = savedCapsuleX;
+            lp.y = savedCapsuleY;
+            if (Build.VERSION.SDK_INT >= 28) {
+                lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+            }
+        }
+    }
+
+    private void rebuildOverlayPreservingState() {
         String prevFeed = statusFeed != null ? statusFeed.getText().toString() : "随时在这里给 AI 下指令";
         String prevInput = taskInput != null ? taskInput.getText().toString() : "";
         String prevApprovalText = approvalText != null ? approvalText.getText().toString() : "";
-        String prevApprovalDetail = approvalActionDetail != null ? approvalActionDetail.getText().toString() : "";
+        String prevApprovalDetail = currentApprovalDetail;
+        boolean prevApprovalExpanded = approvalDetailExpanded;
+        String prevPausedSid = pausedSessionId;
+        String prevPausedNotice = pausedNoticeText;
         boolean wasExpanded = expanded;
         int prevX = savedCapsuleX;
         int prevY = savedCapsuleY;
@@ -242,21 +481,36 @@ public class FloatingControlService extends Service {
             }
         }
         expanded = false;
-        createOverlay();
         savedCapsuleX = prevX;
         savedCapsuleY = prevY;
-        lp.x = prevX;
-        lp.y = prevY;
-        updateRunningUi(taskRunning, prevLabel);
-        statusFeed.setText(prevFeed);
-        taskInput.setText(prevInput);
-        if (currentApprovalId != null) {
+        createOverlay();
+        if (root == null) {
+            return;
+        }
+
+        if (statusFeed != null) {
+            statusFeed.setText(prevFeed);
+        }
+        if (taskInput != null) {
+            taskInput.setText(prevInput);
+        }
+        applyUiToViews(false);
+
+        if (currentApprovalId != null && approvalBox != null) {
             applyApprovalRiskStyle(currentApprovalRisk);
             approvalText.setText(prevApprovalText);
             currentApprovalDetail = prevApprovalDetail;
-            approvalDetailExpanded = false;
+            approvalDetailExpanded = prevApprovalExpanded;
             updateApprovalDetailView();
             approvalBox.setVisibility(View.VISIBLE);
+            updateDotColors();
+        }
+        if (prevPausedSid != null && maxStepsBox != null && maxStepsText != null) {
+            pausedSessionId = prevPausedSid;
+            pausedNoticeText = prevPausedNotice;
+            maxStepsText.setText(prevPausedNotice);
+            maxStepsBox.setVisibility(View.VISIBLE);
+            updateDotColors();
         }
         if (wasExpanded) {
             setExpanded(true);
@@ -270,7 +524,7 @@ public class FloatingControlService extends Service {
 
     /**
      * Temporarily make the overlay touch-passthrough (FLAG_NOT_TOUCHABLE) before an automated tap/swipe
-     * so `input tap` NEVER gets intercepted by the floating capsule!
+     * so `input tap` NEVER gets intercepted by the floating control!
      */
     private void ghostForAutomatedTouch() {
         if (root == null || lp == null || wm == null || currentApprovalId != null) return;
@@ -315,7 +569,7 @@ public class FloatingControlService extends Service {
         capsule.addView(capsuleDot, dlp);
 
         capsuleText = new TextView(this);
-        capsuleText.setText("MinHarness");
+        capsuleText.setText(currentFullLabel);
         capsuleText.setTextColor(Theme.TEXT);
         capsuleText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         capsuleText.setTypeface(Typeface.DEFAULT_BOLD);
@@ -383,6 +637,262 @@ public class FloatingControlService extends Service {
                 return false;
             }
         });
+    }
+
+    private void buildIsland() {
+        islandBar = new LinearLayout(this);
+        islandBar.setOrientation(LinearLayout.HORIZONTAL);
+        islandBar.setGravity(Gravity.CENTER_VERTICAL);
+
+        GradientDrawable islandBg = new GradientDrawable();
+        islandBg.setColor(Color.parseColor("#FA050507"));
+        islandBg.setCornerRadius(Theme.dp(this, 99));
+        islandBg.setStroke(Theme.dp(this, 1), Color.parseColor("#2A2A34"));
+        islandBar.setBackground(islandBg);
+        islandBar.setElevation(Theme.dp(this, 6));
+        islandBar.setLayoutParams(new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, geom.islandHeightPx
+        ));
+
+        islandLeftWing = new LinearLayout(this);
+        islandLeftWing.setOrientation(LinearLayout.HORIZONTAL);
+        islandLeftWing.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+
+        islandDot = new View(this);
+        islandDot.setBackground(Theme.circle(Theme.GREEN));
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(Theme.dp(this, 7), Theme.dp(this, 7));
+        islandLeftWing.addView(islandDot, dotLp);
+
+        islandLeftText = new TextView(this);
+        islandLeftText.setTextColor(Color.parseColor("#F4F4F6"));
+        islandLeftText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        islandLeftText.setTypeface(Typeface.DEFAULT_BOLD);
+        islandLeftText.setSingleLine(true);
+        islandLeftText.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams ltLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        ltLp.leftMargin = Theme.dp(this, 6);
+        islandLeftWing.addView(islandLeftText, ltLp);
+        islandBar.addView(islandLeftWing);
+
+        islandCutoutSpacer = new View(this);
+        islandBar.addView(islandCutoutSpacer, new LinearLayout.LayoutParams(
+            Math.max(0, geom.cutoutGapPx), Theme.dp(this, 1)
+        ));
+
+        islandRightWing = new LinearLayout(this);
+        islandRightWing.setOrientation(LinearLayout.HORIZONTAL);
+        islandRightWing.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
+
+        islandRightText = new TextView(this);
+        islandRightText.setTextColor(Color.parseColor("#DCDCE6"));
+        islandRightText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        islandRightText.setSingleLine(true);
+        islandRightText.setEllipsize(TextUtils.TruncateAt.END);
+        islandRightText.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        islandRightWing.addView(islandRightText, new LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ));
+
+        islandIdleBrand = new ImageView(this);
+        islandIdleBrand.setImageResource(R.drawable.ic_notif);
+        islandIdleBrand.setColorFilter(Color.parseColor("#B0B0BE"));
+        islandIdleBrand.setAlpha(0.78f);
+        int brandSize = Theme.dp(this, 13);
+        islandRightWing.addView(islandIdleBrand, new LinearLayout.LayoutParams(brandSize, brandSize));
+
+        islandStopBtn = new FrameLayout(this);
+        islandStopBtn.setBackground(Theme.circle(Theme.RED));
+        ImageView stopIcon = new ImageView(this);
+        stopIcon.setImageResource(R.drawable.ic_stop);
+        stopIcon.setColorFilter(Color.WHITE);
+        int sp = Theme.dp(this, 4);
+        stopIcon.setPadding(sp, sp, sp, sp);
+        islandStopBtn.addView(stopIcon, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ));
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(Theme.dp(this, 22), Theme.dp(this, 22));
+        sLp.leftMargin = Theme.dp(this, 6);
+        islandStopBtn.setVisibility(View.GONE);
+        islandStopBtn.setOnClickListener(v -> stopCurrentTask());
+        islandRightWing.addView(islandStopBtn, sLp);
+
+        islandBar.addView(islandRightWing);
+
+        islandBar.setOnTouchListener(new View.OnTouchListener() {
+            private float downX, downY;
+            private boolean swipeConsumed;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downX = event.getRawX();
+                        downY = event.getRawY();
+                        swipeConsumed = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        float dx = event.getRawX() - downX;
+                        float dy = event.getRawY() - downY;
+                        if (!swipeConsumed && dy > Theme.dp(FloatingControlService.this, 18) && Math.abs(dy) > Math.abs(dx)) {
+                            swipeConsumed = true;
+                            setExpanded(true);
+                        } else if (Math.abs(dx) > Theme.dp(FloatingControlService.this, 14) || Math.abs(dy) > Theme.dp(FloatingControlService.this, 14)) {
+                            swipeConsumed = true;
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (!swipeConsumed) {
+                            setExpanded(true);
+                        }
+                        return true;
+                }
+                return false;
+            }
+        });
+    }
+
+    private void applyIslandPresentation(boolean animate) {
+        if (islandBar == null || root == null) return;
+        if (animate && !expanded && root.isAttachedToWindow()) {
+            TransitionSet ts = new TransitionSet();
+            ts.setOrdering(TransitionSet.ORDERING_TOGETHER);
+            ts.addTransition(new ChangeBounds());
+            ts.addTransition(new Fade(Fade.IN | Fade.OUT));
+            ts.setDuration(220);
+            ts.setInterpolator(new DecelerateInterpolator());
+            TransitionManager.beginDelayedTransition(root, ts);
+        }
+
+        boolean active = taskRunning || currentApprovalId != null || islandCompletedFlash;
+        LinearLayout.LayoutParams barLp = (LinearLayout.LayoutParams) islandBar.getLayoutParams();
+        if (barLp == null) {
+            barLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                geom.islandHeightPx
+            );
+        }
+
+        if (geom.isCenteredCutout) {
+            islandCutoutSpacer.setVisibility(View.VISIBLE);
+            LinearLayout.LayoutParams spLp = (LinearLayout.LayoutParams) islandCutoutSpacer.getLayoutParams();
+            spLp.width = geom.cutoutGapPx;
+            islandCutoutSpacer.setLayoutParams(spLp);
+
+            LinearLayout.LayoutParams lwLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f
+            );
+            islandLeftWing.setLayoutParams(lwLp);
+
+            LinearLayout.LayoutParams rwLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f
+            );
+            islandRightWing.setLayoutParams(rwLp);
+
+            if (!active) {
+                barLp.width = geom.cutoutGapPx + Theme.dp(this, 56);
+                barLp.height = geom.islandHeightPx;
+                islandBar.setPadding(Theme.dp(this, 9), 0, Theme.dp(this, 9), 0);
+                islandLeftWing.setGravity(Gravity.CENTER);
+                islandRightWing.setGravity(Gravity.CENTER);
+
+                LinearLayout.LayoutParams dotLp = (LinearLayout.LayoutParams) islandDot.getLayoutParams();
+                dotLp.rightMargin = 0;
+                islandDot.setLayoutParams(dotLp);
+
+                islandLeftText.setVisibility(View.GONE);
+                islandRightText.setVisibility(View.GONE);
+                islandStopBtn.setVisibility(View.GONE);
+                islandIdleBrand.setVisibility(View.VISIBLE);
+            } else {
+                barLp.width = Math.min(Theme.dp(this, 296), Math.max(Theme.dp(this, 224), geom.screenW - Theme.dp(this, 28)));
+                barLp.height = Math.max(geom.islandHeightPx, Theme.dp(this, 34));
+                islandBar.setPadding(Theme.dp(this, 12), 0, Theme.dp(this, 8), 0);
+                islandLeftWing.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+                islandRightWing.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
+
+                LinearLayout.LayoutParams dotLp = (LinearLayout.LayoutParams) islandDot.getLayoutParams();
+                dotLp.rightMargin = 0;
+                islandDot.setLayoutParams(dotLp);
+
+                LinearLayout.LayoutParams ltLp = new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+                );
+                ltLp.leftMargin = Theme.dp(this, 6);
+                islandLeftText.setLayoutParams(ltLp);
+                islandLeftText.setMaxWidth(Integer.MAX_VALUE);
+                islandLeftText.setText(currentLeftTag);
+                islandLeftText.setVisibility(View.VISIBLE);
+
+                LinearLayout.LayoutParams rtLp = (LinearLayout.LayoutParams) islandRightText.getLayoutParams();
+                rtLp.width = 0;
+                rtLp.weight = 1f;
+                rtLp.rightMargin = taskRunning ? Theme.dp(this, 2) : Theme.dp(this, 4);
+                islandRightText.setLayoutParams(rtLp);
+                islandRightText.setText(currentRightDetail);
+                islandRightText.setVisibility(View.VISIBLE);
+
+                islandIdleBrand.setVisibility(View.GONE);
+                islandStopBtn.setVisibility(taskRunning ? View.VISIBLE : View.GONE);
+            }
+        } else {
+            islandCutoutSpacer.setVisibility(View.GONE);
+            islandLeftWing.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT
+            ));
+            islandRightWing.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT
+            ));
+            islandLeftWing.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            islandRightWing.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
+
+            if (!active) {
+                barLp.width = LinearLayout.LayoutParams.WRAP_CONTENT;
+                barLp.height = geom.islandHeightPx;
+                islandBar.setPadding(Theme.dp(this, 11), 0, Theme.dp(this, 11), 0);
+
+                LinearLayout.LayoutParams dotLp = (LinearLayout.LayoutParams) islandDot.getLayoutParams();
+                dotLp.rightMargin = Theme.dp(this, 7);
+                islandDot.setLayoutParams(dotLp);
+
+                islandLeftText.setVisibility(View.GONE);
+                islandRightText.setVisibility(View.GONE);
+                islandStopBtn.setVisibility(View.GONE);
+                islandIdleBrand.setVisibility(View.VISIBLE);
+            } else {
+                barLp.width = LinearLayout.LayoutParams.WRAP_CONTENT;
+                barLp.height = Math.max(geom.islandHeightPx, Theme.dp(this, 34));
+                islandBar.setPadding(Theme.dp(this, 12), 0, Theme.dp(this, 8), 0);
+
+                LinearLayout.LayoutParams dotLp = (LinearLayout.LayoutParams) islandDot.getLayoutParams();
+                dotLp.rightMargin = 0;
+                islandDot.setLayoutParams(dotLp);
+
+                LinearLayout.LayoutParams ltLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                );
+                ltLp.leftMargin = Theme.dp(this, 7);
+                ltLp.rightMargin = taskRunning ? 0 : Theme.dp(this, 4);
+                islandLeftText.setLayoutParams(ltLp);
+                islandLeftText.setMaxWidth(Math.min(Theme.dp(this, 200), Math.max(Theme.dp(this, 120), geom.screenW - Theme.dp(this, 100))));
+                islandLeftText.setText(currentFullLabel);
+                islandLeftText.setVisibility(View.VISIBLE);
+
+                islandRightText.setVisibility(View.GONE);
+                islandIdleBrand.setVisibility(View.GONE);
+                islandStopBtn.setVisibility(taskRunning ? View.VISIBLE : View.GONE);
+            }
+        }
+
+        islandBar.setLayoutParams(barLp);
+        updateDotColors();
+        if (wm != null && lp != null && root.isAttachedToWindow() && !expanded) {
+            try {
+                wm.updateViewLayout(root, lp);
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     private void buildMiniSheet() {
@@ -535,6 +1045,58 @@ public class FloatingControlService extends Service {
         approvalBox.addView(abRow, abLp);
         miniSheet.addView(approvalBox, aLp);
 
+        // Inline Max-Steps Pause Card with Continue buttons
+        maxStepsBox = new LinearLayout(this);
+        maxStepsBox.setOrientation(LinearLayout.VERTICAL);
+        maxStepsBox.setBackground(Theme.rounded(this, Theme.AMBER_BG, Theme.AMBER, 16));
+        maxStepsBox.setPadding(Theme.dp(this, 12), Theme.dp(this, 10), Theme.dp(this, 12), Theme.dp(this, 10));
+        maxStepsBox.setVisibility(View.GONE);
+        LinearLayout.LayoutParams msLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        msLp.topMargin = Theme.dp(this, 10);
+
+        TextView msTitle = new TextView(this);
+        msTitle.setText("⏸ 已达到步数上限");
+        msTitle.setTextColor(Theme.AMBER);
+        msTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        msTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        maxStepsBox.addView(msTitle);
+
+        maxStepsText = new TextView(this);
+        maxStepsText.setTextColor(Theme.TEXT);
+        maxStepsText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        maxStepsText.setLineSpacing(0f, 1.3f);
+        LinearLayout.LayoutParams mstLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        mstLp.topMargin = Theme.dp(this, 4);
+        maxStepsBox.addView(maxStepsText, mstLp);
+
+        LinearLayout msRow = new LinearLayout(this);
+        msRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams msrLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        msrLp.topMargin = Theme.dp(this, 8);
+
+        TextView contBtn = Theme.pillChip(this, "▶ 继续执行", Theme.PRIMARY_BTN, 0, Theme.PRIMARY_BTN_TEXT);
+        contBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        contBtn.setGravity(Gravity.CENTER);
+        contBtn.setOnClickListener(v -> continueFromOverlay(null));
+
+        TextView unlimBtn = Theme.pillChip(this, "∞ 无限制继续", Theme.SURFACE_2, Theme.AMBER, Theme.AMBER);
+        unlimBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        unlimBtn.setGravity(Gravity.CENTER);
+        unlimBtn.setOnClickListener(v -> continueFromOverlay(0));
+
+        msRow.addView(contBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams uLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        uLp.leftMargin = Theme.dp(this, 8);
+        msRow.addView(unlimBtn, uLp);
+        maxStepsBox.addView(msRow, msrLp);
+        miniSheet.addView(maxStepsBox, msLp);
+
         statusFeed = new TextView(this);
         statusFeed.setText("随时在这里给 AI 下指令");
         statusFeed.setTextColor(Theme.MUTED);
@@ -589,37 +1151,76 @@ public class FloatingControlService extends Service {
         miniSheet.addView(inputPill, ipLp);
     }
 
+    private void applyExpandedLayoutParams() {
+        if (lp == null || miniSheet == null) return;
+        boolean isIsland = STYLE_ISLAND.equals(overlayStyle);
+        if (geom == null) {
+            geom = CutoutGeometry.compute(this, wm);
+        }
+        sheetWidthPx = Math.min(Theme.dp(this, 324), Math.max(Theme.dp(this, 240), geom.screenW - Theme.dp(this, 28)));
+        LinearLayout.LayoutParams mlp = (LinearLayout.LayoutParams) miniSheet.getLayoutParams();
+        if (mlp != null && mlp.width != sheetWidthPx) {
+            mlp.width = sheetWidthPx;
+            miniSheet.setLayoutParams(mlp);
+        }
+        lp.width = sheetWidthPx;
+        if (isIsland) {
+            lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            lp.x = 0;
+            int topSafe = Math.max(geom.statusBarH, geom.hasTopCutout ? geom.cutoutRect.bottom : 0);
+            lp.y = topSafe + Theme.dp(this, 8);
+        } else {
+            lp.gravity = Gravity.TOP | Gravity.START;
+            lp.x = Math.max(Theme.dp(this, 12), (geom.screenW - sheetWidthPx) / 2);
+            int topSafe = Theme.dp(this, 56);
+            int maxTop = Math.max(topSafe, geom.screenH / 3);
+            lp.y = Math.max(topSafe, Math.min(maxTop, savedCapsuleY));
+        }
+        lp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+        lp.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+            | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
+    }
+
     private void setExpanded(boolean exp) {
+        if (root == null || lp == null || wm == null) return;
         if (exp) restoreFromGhost();
-        int screenW = getResources().getDisplayMetrics().widthPixels;
-        int screenH = getResources().getDisplayMetrics().heightPixels;
-        if (exp && !expanded) {
+        boolean isIsland = STYLE_ISLAND.equals(overlayStyle);
+        geom = CutoutGeometry.compute(this, wm);
+        if (!isIsland && exp && !expanded) {
             savedCapsuleX = lp.x;
             savedCapsuleY = lp.y;
         }
         expanded = exp;
-        capsule.setVisibility(exp ? View.GONE : View.VISIBLE);
+        if (capsule != null) {
+            capsule.setVisibility(exp ? View.GONE : View.VISIBLE);
+        }
+        if (islandBar != null) {
+            islandBar.setVisibility(exp ? View.GONE : View.VISIBLE);
+        }
         miniSheet.setVisibility(exp ? View.VISIBLE : View.GONE);
         if (exp) {
-            sheetWidthPx = Math.min(Theme.dp(this, 324), Math.max(Theme.dp(this, 240), screenW - Theme.dp(this, 28)));
-            LinearLayout.LayoutParams mlp = (LinearLayout.LayoutParams) miniSheet.getLayoutParams();
-            if (mlp != null && mlp.width != sheetWidthPx) {
-                mlp.width = sheetWidthPx;
-                miniSheet.setLayoutParams(mlp);
+            applyExpandedLayoutParams();
+            if (isIsland) {
+                miniSheet.animate().cancel();
+                miniSheet.setPivotX(sheetWidthPx / 2f);
+                miniSheet.setPivotY(0f);
+                miniSheet.setScaleY(0.90f);
+                miniSheet.setAlpha(0f);
+                miniSheet.animate()
+                    .scaleY(1f)
+                    .alpha(1f)
+                    .setDuration(170)
+                    .setInterpolator(new DecelerateInterpolator())
+                    .start();
             }
-            lp.width = sheetWidthPx;
-            lp.x = Math.max(Theme.dp(this, 12), (screenW - sheetWidthPx) / 2);
-            int topSafe = Theme.dp(this, 56);
-            int maxTop = Math.max(topSafe, screenH / 3);
-            lp.y = Math.max(topSafe, Math.min(maxTop, savedCapsuleY));
-            lp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
-            lp.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-                | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
         } else {
-            lp.width = WindowManager.LayoutParams.WRAP_CONTENT;
-            lp.x = savedCapsuleX;
-            lp.y = savedCapsuleY;
-            lp.flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+            miniSheet.animate().cancel();
+            miniSheet.setScaleY(1f);
+            miniSheet.setAlpha(1f);
+            applyCollapsedWindowLayout();
+            if (isIsland) {
+                applyIslandPresentation(false);
+            }
         }
         try {
             wm.updateViewLayout(root, lp);
@@ -628,6 +1229,7 @@ public class FloatingControlService extends Service {
     }
 
     private void launchQuickTask() {
+        if (taskInput == null) return;
         String text = taskInput.getText().toString().trim();
         if (text.isEmpty()) return;
         taskInput.setText("");
@@ -659,10 +1261,26 @@ public class FloatingControlService extends Service {
     private void sendApproval(boolean approved) {
         String id = currentApprovalId;
         if (id == null) return;
-        String note = approvalNote.getText().toString().trim();
+        String note = approvalNote != null ? approvalNote.getText().toString().trim() : "";
         currentApprovalId = null;
-        approvalBox.setVisibility(View.GONE);
+        if (approvalBox != null) {
+            approvalBox.setVisibility(View.GONE);
+        }
         setExpanded(false);
+        if (taskRunning) {
+            setStatusLabels(
+                true,
+                "执行中…",
+                currentStep > 0 ? ("第 " + currentStep + " 步") : "执行中",
+                approved ? "已批准" : "已取消",
+                currentStep > 0 ? ("第" + currentStep + "步") : "执行中",
+                "MinHarness · 执行中",
+                approved ? "已批准继续执行" : "已取消操作",
+                true
+            );
+        } else {
+            refreshNotification(false);
+        }
         io.execute(() -> {
             try {
                 HarnessApi.resolveApproval(id, approved, note);
@@ -671,21 +1289,92 @@ public class FloatingControlService extends Service {
         });
     }
 
+    private void continueFromOverlay(Integer overrideMaxSteps) {
+        String sid = (pausedSessionId != null && !pausedSessionId.isEmpty() && !"null".equals(pausedSessionId))
+            ? pausedSessionId
+            : lastSessionId;
+        pausedSessionId = null;
+        if (maxStepsBox != null) {
+            maxStepsBox.setVisibility(View.GONE);
+        }
+        setExpanded(false);
+        HarnessEventHub.ensureHealthy();
+        String prompt = (overrideMaxSteps != null && overrideMaxSteps == 0)
+            ? "继续执行（不限步数），请接着当前进度完成未完成的任务"
+            : "继续执行，请接着当前进度完成未完成的任务";
+        io.execute(() -> {
+            try {
+                JSONObject res = HarnessApi.startTask(
+                    prompt, null, null, null, null, sid, null, null, overrideMaxSteps
+                );
+                if (!res.optBoolean("ok", false)) {
+                    String err = res.optString("error", "继续执行失败");
+                    mainHandler.post(() -> Toast.makeText(this, err, Toast.LENGTH_LONG).show());
+                }
+            } catch (Exception e) {
+                mainHandler.post(() -> Toast.makeText(this, "引擎未连接", Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
     private void refreshInitialStatus() {
         io.execute(() -> {
             try {
+                JSONObject cfgResp = HarnessApi.getConfig();
+                JSONObject cfg = cfgResp.optJSONObject("config");
+                if (cfg != null) {
+                    int ms = cfg.has("max_steps") ? cfg.optInt("max_steps", 40) : 40;
+                    maxSteps = Math.max(0, ms);
+                }
+            } catch (Exception ignored) {
+            }
+            try {
                 JSONObject s = HarnessApi.getStatus();
                 boolean running = s.optBoolean("running", false);
+                String activeSid = s.optString("active_session_id", "");
+                String lastSid = s.optString("last_session_id", "");
+                if (!activeSid.isEmpty() && !"null".equals(activeSid)) {
+                    lastSessionId = activeSid;
+                } else if (!lastSid.isEmpty() && !"null".equals(lastSid)) {
+                    lastSessionId = lastSid;
+                }
                 JSONArray pending = s.optJSONArray("pending_approvals");
                 mainHandler.post(() -> {
+                    engineOnline = true;
                     if (running) {
+                        pausedSessionId = null;
+                        if (maxStepsBox != null) {
+                            maxStepsBox.setVisibility(View.GONE);
+                        }
                         if (!taskRunning) {
-                            updateRunningUi(true, "执行中…");
+                            setStatusLabels(
+                                true,
+                                "执行中…",
+                                currentStep > 0 ? ("第 " + currentStep + " 步") : "执行中",
+                                "运行中",
+                                currentStep > 0 ? ("第" + currentStep + "步") : "执行中",
+                                "MinHarness · 执行中",
+                                "正在后台运行任务…",
+                                true
+                            );
                         }
                     } else {
-                        String cur = capsuleText != null ? capsuleText.getText().toString() : "";
-                        String idleLabel = "已完成".equals(cur) ? "已完成" : "MinHarness";
-                        updateRunningUi(false, idleLabel);
+                        boolean keepCompleted = ("已完成".equals(currentFullLabel) && islandCompletedFlash)
+                            || pausedSessionId != null;
+                        if (!keepCompleted) {
+                            setStatusLabels(
+                                false,
+                                "MinHarness",
+                                "就绪",
+                                "",
+                                "AI",
+                                "MinHarness 悬浮助手",
+                                "点击返回对话 · 连按 3 次音量下键物理急停",
+                                false
+                            );
+                        } else {
+                            updateDotColors();
+                        }
                     }
                     if (pending != null && pending.length() > 0) {
                         JSONObject p = pending.optJSONObject(0);
@@ -707,20 +1396,76 @@ public class FloatingControlService extends Service {
 
     private void handleEvent(JSONObject ev) {
         String type = ev.optString("type");
+        String evSid = ev.optString("session_id", "");
+        if (!evSid.isEmpty() && !"null".equals(evSid)) {
+            lastSessionId = evSid;
+        }
         if ("session_started".equals(type)) {
             recentSteps.clear();
-            appendStep("开始：" + ev.optString("task"));
-            updateRunningUi(true, "正在思考…");
+            currentStep = 0;
+            islandCompletedFlash = false;
+            pausedSessionId = null;
+            if (maxStepsBox != null) {
+                maxStepsBox.setVisibility(View.GONE);
+            }
+            String task = ev.optString("task", "");
+            appendStep("开始：" + task);
+            setStatusLabels(
+                true,
+                "正在思考…",
+                "思考中",
+                truncateLabel(task, "准备中"),
+                "思考中",
+                "MinHarness · 任务开始",
+                task.isEmpty() ? "正在思考并感知屏幕…" : task,
+                true
+            );
         } else if ("turn_started".equals(type)) {
-            appendStep("追问：" + ev.optString("task"));
-            updateRunningUi(true, "正在思考…");
+            islandCompletedFlash = false;
+            pausedSessionId = null;
+            if (maxStepsBox != null) {
+                maxStepsBox.setVisibility(View.GONE);
+            }
+            String task = ev.optString("task", "");
+            appendStep("追问：" + task);
+            setStatusLabels(
+                true,
+                "正在思考…",
+                "思考中",
+                truncateLabel(task, "追问中"),
+                "思考中",
+                "MinHarness · 继续对话",
+                task.isEmpty() ? "正在处理新指令…" : task,
+                true
+            );
         } else if ("step_observed".equals(type)) {
             int step = ev.optInt("step");
+            currentStep = step;
             String app = MainActivity.shortAppLabel(ev.optString("foreground_package"));
-            updateRunningUi(true, "第 " + step + " 步 · " + app);
+            setStatusLabels(
+                true,
+                "第 " + step + " 步 · " + app,
+                "第 " + step + " 步",
+                app,
+                "第" + step + "步",
+                "MinHarness · 第 " + step + " 步",
+                "正在观察「" + app + "」界面",
+                true
+            );
         } else if ("model_delta".equals(type)) {
-            if (taskRunning) {
-                capsuleText.setText("正在推理…");
+            if (taskRunning && currentApprovalId == null) {
+                currentFullLabel = "正在推理…";
+                currentLeftTag = currentStep > 0 ? ("第 " + currentStep + " 步") : "思考中";
+                currentRightDetail = "推理中…";
+                if (capsuleText != null) {
+                    capsuleText.setText("正在推理…");
+                }
+                if (islandLeftText != null && islandLeftText.getVisibility() == View.VISIBLE) {
+                    islandLeftText.setText(geom != null && geom.isCenteredCutout ? currentLeftTag : currentFullLabel);
+                }
+                if (islandRightText != null && islandRightText.getVisibility() == View.VISIBLE) {
+                    islandRightText.setText(currentRightDetail);
+                }
             }
         } else if ("action_starting".equals(type)) {
             ghostForAutomatedTouch();
@@ -728,6 +1473,7 @@ public class FloatingControlService extends Service {
             restoreFromGhost();
         } else if ("model_responded".equals(type)) {
             int step = ev.optInt("step");
+            currentStep = Math.max(currentStep, step);
             JSONArray calls = ev.optJSONArray("tool_calls");
             if (calls != null && calls.length() > 0) {
                 String lastHuman = null;
@@ -741,7 +1487,18 @@ public class FloatingControlService extends Service {
                     }
                 }
                 if (lastHuman != null) {
-                    updateRunningUi(true, lastHuman);
+                    String leftTag = currentStep > 0 ? ("第 " + currentStep + " 步") : "执行中";
+                    String chip = currentStep > 0 ? ("第" + currentStep + "步") : "执行中";
+                    setStatusLabels(
+                        true,
+                        lastHuman,
+                        leftTag,
+                        lastHuman,
+                        chip,
+                        "MinHarness · 第 " + Math.max(1, currentStep) + " 步",
+                        lastHuman,
+                        true
+                    );
                 }
             }
         } else if ("approval_requested".equals(type)) {
@@ -754,16 +1511,97 @@ public class FloatingControlService extends Service {
             );
         } else if ("approval_resolved".equals(type)) {
             currentApprovalId = null;
-            approvalBox.setVisibility(View.GONE);
+            if (approvalBox != null) {
+                approvalBox.setVisibility(View.GONE);
+            }
+            if (taskRunning) {
+                setStatusLabels(
+                    true,
+                    "执行中…",
+                    currentStep > 0 ? ("第 " + currentStep + " 步") : "执行中",
+                    "继续执行",
+                    currentStep > 0 ? ("第" + currentStep + "步") : "执行中",
+                    "MinHarness · 执行中",
+                    "人工确认完成，继续执行…",
+                    true
+                );
+            } else {
+                refreshNotification(false);
+            }
         } else if ("session_finished".equals(type)) {
             restoreFromGhost();
+            currentApprovalId = null;
+            if (approvalBox != null) {
+                approvalBox.setVisibility(View.GONE);
+            }
             String status = ev.optString("status");
-            appendStep("完成：" + ev.optString("summary"));
-            updateRunningUi(false, "completed".equals(status) ? "已完成" : "MinHarness");
+            String summary = ev.optString("summary", "");
+            int totalSteps = ev.optInt("total_steps", currentStep);
+            mainHandler.removeCallbacks(islandIdleCollapseTask);
+            if ("max_steps_reached".equals(status)) {
+                pausedSessionId = (!evSid.isEmpty() && !"null".equals(evSid)) ? evSid : lastSessionId;
+                pausedNoticeText = MainActivity.formatMaxStepsNotice(summary, totalSteps);
+                appendStep("暂停：已达步数上限（" + totalSteps + " 步）");
+                if (maxStepsBox != null && maxStepsText != null) {
+                    maxStepsText.setText(pausedNoticeText);
+                    maxStepsBox.setVisibility(View.VISIBLE);
+                }
+                islandCompletedFlash = false;
+                setStatusLabels(
+                    false,
+                    "已达步数上限",
+                    "已暂停",
+                    "点此继续",
+                    "已暂停",
+                    "MinHarness · 已达步数上限",
+                    pausedNoticeText,
+                    true
+                );
+                if (!MainActivity.isInForeground && root != null) {
+                    setExpanded(true);
+                }
+            } else {
+                pausedSessionId = null;
+                if (maxStepsBox != null) {
+                    maxStepsBox.setVisibility(View.GONE);
+                }
+                boolean ok = "completed".equals(status);
+                String humanFinish = ok
+                    ? summary
+                    : MainActivity.formatStatusErrorNotice(status, summary);
+                appendStep((ok ? "完成：" : "结束：") + humanFinish);
+                if (ok) {
+                    islandCompletedFlash = true;
+                    setStatusLabels(
+                        false,
+                        "已完成",
+                        "已完成",
+                        "点击查看",
+                        "已完成",
+                        "MinHarness · 已完成",
+                        summary.isEmpty() ? "任务已完成 · 点击返回对话" : summary,
+                        true
+                    );
+                    mainHandler.postDelayed(islandIdleCollapseTask, 4500);
+                } else {
+                    islandCompletedFlash = false;
+                    setStatusLabels(
+                        false,
+                        "MinHarness",
+                        "就绪",
+                        "",
+                        "AI",
+                        "MinHarness 悬浮助手",
+                        humanFinish.isEmpty() ? "任务已结束 · 点击返回对话" : humanFinish,
+                        true
+                    );
+                }
+            }
         }
     }
 
     private void applyApprovalRiskStyle(String risk) {
+        if (approvalBox == null || approvalRiskPill == null) return;
         String r = risk == null ? "" : risk.toLowerCase();
         if ("low".equals(r)) {
             approvalBox.setBackground(Theme.rounded(this, Theme.GREEN_BG, Theme.GREEN, 16));
@@ -796,6 +1634,7 @@ public class FloatingControlService extends Service {
     }
 
     private void updateApprovalDetailView() {
+        if (approvalDetailScroll == null || approvalDetailToggle == null || approvalActionDetail == null) return;
         if (currentApprovalDetail == null || currentApprovalDetail.isEmpty()) {
             approvalDetailScroll.setVisibility(View.GONE);
             approvalDetailToggle.setVisibility(View.GONE);
@@ -818,43 +1657,239 @@ public class FloatingControlService extends Service {
 
     private void showApprovalOverlay(String reqId, int step, String reason, String risk, JSONObject actionObj) {
         restoreFromGhost();
+        mainHandler.removeCallbacks(islandIdleCollapseTask);
+        islandCompletedFlash = false;
         currentApprovalId = reqId;
         currentApprovalRisk = risk == null ? "" : risk;
-        applyApprovalRiskStyle(currentApprovalRisk);
-        approvalText.setText("第 " + step + " 步：" + reason);
-        currentApprovalDetail = MainActivity.formatApprovalActionPreview(actionObj);
-        approvalDetailExpanded = false;
-        updateApprovalDetailView();
-        approvalNote.setText("");
-        approvalBox.setVisibility(View.VISIBLE);
+        currentStep = Math.max(currentStep, step);
+
+        if (approvalBox != null) {
+            applyApprovalRiskStyle(currentApprovalRisk);
+            approvalText.setText("第 " + step + " 步：" + reason);
+            currentApprovalDetail = MainActivity.formatApprovalActionPreview(actionObj);
+            approvalDetailExpanded = false;
+            updateApprovalDetailView();
+            approvalNote.setText("");
+            approvalBox.setVisibility(View.VISIBLE);
+        }
+
         String r = currentApprovalRisk.toLowerCase();
-        capsuleDot.setBackground(Theme.circle("low".equals(r) ? Theme.GREEN : ("critical".equals(r) ? Theme.RED : Theme.AMBER)));
-        capsuleText.setText("low".equals(r) ? "只读确认" : "需要确认");
+        String full = "low".equals(r) ? "只读确认" : "需要确认";
+        String right = "low".equals(r) ? "只读确认" : ("critical".equals(r) ? "高危确认" : "点击查看");
+        currentFullLabel = full;
+        currentLeftTag = "需确认";
+        currentRightDetail = right;
+        currentShortChip = "需确认";
+        currentNotifTitle = "MinHarness · " + full + " (第 " + step + " 步)";
+        currentNotifDetail = (reason != null && !reason.trim().isEmpty())
+            ? reason.trim()
+            : "请在悬浮窗或主界面确认操作";
+
+        if (capsuleText != null) {
+            capsuleText.setText(full);
+        }
+        if (STYLE_ISLAND.equals(overlayStyle) && islandBar != null) {
+            applyIslandPresentation(true);
+        } else {
+            updateDotColors();
+        }
+        refreshNotification(false);
+
         // Avoid popping a duplicate expanded sheet on top of MainActivity when user is already viewing it
-        if (!MainActivity.isInForeground) {
+        if (!MainActivity.isInForeground && root != null) {
             setExpanded(true);
         }
     }
 
-    private void updateRunningUi(boolean running, String label) {
+    private void setStatusLabels(
+        boolean running,
+        String fullLabel,
+        String leftTag,
+        String rightDetail,
+        String shortChip,
+        String notifTitle,
+        String notifDetail,
+        boolean animateIsland
+    ) {
+        if (running) {
+            mainHandler.removeCallbacks(islandIdleCollapseTask);
+            islandCompletedFlash = false;
+        }
         taskRunning = running;
-        capsuleText.setText(label);
-        capsuleDot.setBackground(Theme.circle(running ? Theme.ACCENT : Theme.GREEN));
-        capsuleStopBtn.setVisibility(running ? View.VISIBLE : View.GONE);
-        sheetActionCircle.setBackground(Theme.circle(running ? Theme.RED : Theme.PRIMARY_BTN));
-        sheetActionIcon.setImageResource(running ? R.drawable.ic_stop : R.drawable.ic_send);
-        sheetActionIcon.setColorFilter(running ? Color.WHITE : Theme.PRIMARY_BTN_TEXT);
+        currentFullLabel = fullLabel;
+        currentLeftTag = leftTag;
+        currentRightDetail = rightDetail;
+        currentShortChip = shortChip;
+        currentNotifTitle = notifTitle;
+        currentNotifDetail = notifDetail;
+        applyUiToViews(animateIsland);
+        refreshNotification(false);
+    }
+
+    private void applyUiToViews(boolean animateIsland) {
+        if (capsuleText != null) {
+            capsuleText.setText(currentFullLabel);
+        }
+        if (capsuleStopBtn != null) {
+            capsuleStopBtn.setVisibility(taskRunning ? View.VISIBLE : View.GONE);
+        }
+        if (sheetActionCircle != null && sheetActionIcon != null) {
+            sheetActionCircle.setBackground(Theme.circle(taskRunning ? Theme.RED : Theme.PRIMARY_BTN));
+            sheetActionIcon.setImageResource(taskRunning ? R.drawable.ic_stop : R.drawable.ic_send);
+            sheetActionIcon.setColorFilter(taskRunning ? Color.WHITE : Theme.PRIMARY_BTN_TEXT);
+        }
+        if (STYLE_ISLAND.equals(overlayStyle) && islandBar != null) {
+            applyIslandPresentation(animateIsland);
+        } else {
+            updateDotColors();
+        }
+    }
+
+    private void updateDotColors() {
+        int color;
+        if (currentApprovalId != null) {
+            String r = currentApprovalRisk.toLowerCase();
+            color = "low".equals(r) ? Theme.GREEN : ("critical".equals(r) ? Theme.RED : Theme.AMBER);
+        } else if (pausedSessionId != null) {
+            color = Theme.AMBER;
+        } else if (!engineOnline && !taskRunning) {
+            color = Theme.RED;
+        } else if (taskRunning) {
+            color = Theme.ACCENT;
+        } else {
+            color = Theme.GREEN;
+        }
+        if (capsuleDot != null) {
+            capsuleDot.setBackground(Theme.circle(color));
+        }
+        if (islandDot != null) {
+            islandDot.setBackground(Theme.circle(color));
+        }
     }
 
     private void appendStep(String line) {
         if (line.length() > 64) line = line.substring(0, 63) + "…";
         recentSteps.addLast("• " + line);
         while (recentSteps.size() > 3) recentSteps.removeFirst();
+        if (statusFeed == null) return;
         StringBuilder sb = new StringBuilder();
         for (String s : recentSteps) {
             if (sb.length() > 0) sb.append('\n');
             sb.append(s);
         }
         statusFeed.setText(sb.toString());
+    }
+
+    private static String truncateLabel(String raw, String fallback) {
+        if (raw == null) return fallback;
+        String t = raw.trim();
+        if (t.isEmpty()) return fallback;
+        return t.length() > 14 ? (t.substring(0, 13) + "…") : t;
+    }
+
+    private static int clamp(int val, int min, int max) {
+        if (max < min) return min;
+        return Math.max(min, Math.min(max, val));
+    }
+
+    private static final class CutoutGeometry {
+        int screenW;
+        int screenH;
+        int statusBarH;
+        boolean hasTopCutout;
+        final Rect cutoutRect = new Rect();
+        boolean isCenteredCutout;
+        int cutoutCenterOffsetX;
+        int cutoutGapPx;
+        int islandHeightPx;
+        int islandTopYPx;
+
+        static CutoutGeometry compute(Context ctx, WindowManager wm) {
+            CutoutGeometry g = new CutoutGeometry();
+            DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+            g.screenW = dm.widthPixels;
+            g.screenH = dm.heightPixels;
+            g.statusBarH = readStatusBarHeightPx(ctx);
+
+            if (Build.VERSION.SDK_INT >= 30 && wm != null) {
+                Api30.populateGeometry(ctx, wm, g);
+            } else if (wm != null) {
+                @SuppressWarnings("deprecation")
+                Display d = wm.getDefaultDisplay();
+                if (d != null) {
+                    DisplayCutout dc = d.getCutout();
+                    if (dc != null) {
+                        Rect top = dc.getBoundingRectTop();
+                        if (top != null) {
+                            g.cutoutRect.set(top);
+                        }
+                    }
+                }
+            }
+
+            if (g.screenW <= 0) g.screenW = 1080;
+            if (g.screenH <= 0) g.screenH = 2400;
+            if (g.statusBarH <= 0) g.statusBarH = Theme.dp(ctx, 28);
+
+            g.hasTopCutout = !g.cutoutRect.isEmpty() && g.cutoutRect.width() > 0 && g.cutoutRect.height() > 0;
+            g.isCenteredCutout = g.hasTopCutout && Math.abs(g.cutoutRect.centerX() - g.screenW / 2) <= g.screenW / 6;
+            g.cutoutCenterOffsetX = g.isCenteredCutout ? (g.cutoutRect.centerX() - g.screenW / 2) : 0;
+            g.cutoutGapPx = g.isCenteredCutout
+                ? clamp(g.cutoutRect.width() + Theme.dp(ctx, 10), Theme.dp(ctx, 36), Theme.dp(ctx, 84))
+                : 0;
+            g.islandHeightPx = g.hasTopCutout
+                ? clamp(g.cutoutRect.bottom - Theme.dp(ctx, 6), Theme.dp(ctx, 28), Theme.dp(ctx, 36))
+                : Theme.dp(ctx, 30);
+            g.islandTopYPx = g.hasTopCutout
+                ? (g.cutoutRect.top > Theme.dp(ctx, 2)
+                    ? Math.max(Theme.dp(ctx, 3), g.cutoutRect.top - Theme.dp(ctx, 2))
+                    : clamp((g.cutoutRect.bottom - g.islandHeightPx) / 2, Theme.dp(ctx, 4), Theme.dp(ctx, 10)))
+                : Math.max(Theme.dp(ctx, 4), (g.statusBarH - g.islandHeightPx) / 2);
+            return g;
+        }
+
+        private static int readStatusBarHeightPx(Context ctx) {
+            int resId = ctx.getResources().getIdentifier("status_bar_height", "dimen", "android");
+            if (resId > 0) {
+                int px = ctx.getResources().getDimensionPixelSize(resId);
+                if (px > 0) return px;
+            }
+            return Theme.dp(ctx, 28);
+        }
+    }
+
+    /**
+     * Nested class isolating Android 11+ (API 30) WindowMetrics / Insets calls.
+     */
+    private static final class Api30 {
+        static void populateGeometry(Context ctx, WindowManager wm, CutoutGeometry g) {
+            try {
+                WindowMetrics metrics = wm.getMaximumWindowMetrics();
+                Rect bounds = metrics.getBounds();
+                if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                    g.screenW = bounds.width();
+                    g.screenH = bounds.height();
+                }
+                WindowInsets wi = metrics.getWindowInsets();
+                if (wi != null) {
+                    android.graphics.Insets sb = wi.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars());
+                    if (sb != null && sb.top > 0) {
+                        g.statusBarH = sb.top;
+                    }
+                    DisplayCutout dc = wi.getDisplayCutout();
+                    if (dc != null) {
+                        Rect top = dc.getBoundingRectTop();
+                        if (top != null) {
+                            g.cutoutRect.set(top);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        static void clearFitInsets(WindowManager.LayoutParams lp) {
+            lp.setFitInsetsTypes(0);
+        }
     }
 }

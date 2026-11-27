@@ -15,47 +15,39 @@ Lightweight Rust AI GUI & Root/KernelSU Automation Harness for Rooted Android (A
 
 ## Highlights
 
+- **Headless Background VirtualDisplay Execution (`DeviceBridge` + Agent)**:
+  - Runs GUI automation invisibly on an isolated background `VirtualDisplay` (`DisplayManager` + `ImageReader` RGBA frame capture + multi-display `UiAutomation` + `input -d <id>` + `am start --display <id>`) without waking or disturbing the user's physical display (`display 0`).
+  - Toggleable per task via CLI (`--virtual-display`), Web UI (`后台虚拟屏执行`), Android App Settings Hub (with live screenshot preview), or MCP (`android_virtual_display` / `android_run_task`), automatically tearing down and restoring display `0` on completion.
+- **On-Device Native Android App & LSPosed Module Factory (Zero-Gradle)**:
+  - Compiles, DEXes, zipaligns, v3-signs, and installs standalone Android APKs and **LSPosed / Xposed modules** directly on-device on Android ART (`aapt2` + `ecj` + `d8` + `apksigner`), bundled in `minharness-dev-sdk-arm64.tar.gz`.
+  - Ships a self-contained `compileOnly` `lib/xposed-api-82.jar` stub, `template="lsposed"` starter scaffolding (`assets/xposed_init`, `HookEntry.java`, `res/values/arrays.xml` `xposedscope`, LSPosed manifest metadata), and read-only `dev_inspect_app` (package metadata, Top Activity view hierarchy, and Zygisk LSPosed module logs).
+- **Standard MCP Server (`POST /mcp` & `stdio`) + Root Power/Thermal/FPS Forensics**:
+  - Exposes a compliant JSON-RPC 2.0 MCP Server (`protocolVersion: "2024-11-05"`) over authenticated HTTP Streamable (`POST /mcp`) and `minharness mcp` (`stdio`), offering 10 guarded tools (`android_device_info`, `android_observe`, `android_action`, `android_virtual_display`, `android_probe_system`, `android_forensics`, `android_shell`, `android_dev_project`, `android_list_apps`, `android_run_task`) and 4 read-only resources enforced by `mh-policy`.
+  - Read-only `forensics` (`minharness forensics`) samples live battery voltage/current/wattage, CPU/GPU frequencies, `/sys/class/wakeup/*` & `batterystats` wakelocks/alarms, `gfxinfo` / display refresh rates, and `thermalservice` CPU policy throttling.
 - **Multi-AI Access & Instant Model Switching (`mh-model`)**:
-  - **OpenAI Codex (Responses API `/v1/responses`)**: Native support for `gpt-5.3-codex`, `gpt-5.2-codex`, `gpt-5.1-codex`, `codex-mini-latest`, and `gpt-5` with SSE streaming & reasoning summaries.
-  - **Codex CLI / ChatGPT OAuth (`codex_oauth`)**: Directly uses `~/.codex/auth.json` (auto-detected on Mac/Linux/Termux or pasted in Web UI / Android App) against `chatgpt.com/backend-api/codex/responses`, with automatic JWT `chatgpt_account_id` extraction and OAuth `refresh_token` renewal.
-  - **Anthropic Claude (`/v1/messages`)**: Native tool-use, Extended Thinking budgets, base64 vision, and prompt-cache tracking.
-  - **Google Gemini Native (`generateContent` / `streamGenerateContent?alt=sse`)**: Native `functionDeclarations` + schema sanitization, thinking budgets, and inline visual screenshots.
-  - **DeepSeek / OpenAI Chat / OpenRouter / Ollama & Custom Relays**: Full OpenAI-compatible protocol with optional zero-key local Ollama/LM Studio support and online model list discovery (`/api/providers/:id/models`).
-  - Switch provider & model seamlessly anytime from CLI, Web UI, or Android App (even mid-conversation).
-- **Self-Cultivating Skill System (`mh-core` Skill Workshop)**:
-  - Standard `SKILL.md` (YAML frontmatter + Markdown SOP) + `meta.json` + immutable version history (`history/vN.md` with rollback).
-  - **4 Ways to Cultivate Skills**:
-    1. **Distill from Real Trajectories**: One-click convert any executed phone trajectory into a generalized, reusable Skill (or reinforce an existing Skill with newly discovered pitfalls).
-    2. **One-Sentence AI Bootstrap**: Describe a desired workflow and let the active AI model author a structured v1 `SKILL.md`.
-    3. **Practice & Feedback Evolution**: Run a Skill in Practice Mode, accumulate field lessons (`record_skill_lesson`), feed coaching critiques, and evolve `v1 -> v2 -> v3`.
-    4. **Manual Authoring & `SKILL.md` Import/Export**: Full editing and standard `SKILL.md` portability.
-  - **XP & Maturity Progression**: Skills automatically track runs, success rates, and XP (`Lv.1` → `Lv.2` → `Lv.3` → `Lv.4`), with prefix-cache-friendly progressive disclosure and prompt-injection static auditing in `mh-policy`.
-- **Smart HITL Shell Approval & Static Read-Only Analysis (`mh-policy` + UI)**:
-  - `shell` tool calls carry a plain-language `purpose` summary; a quote-aware static analyzer distinguishes strictly read-only inspection (`Low` risk) from potentially mutating (`High`) and Root (`High` / `Critical`) commands.
-  - Approval cards across Android App, Floating Overlay, and Web UI show color-coded risk badges, human-readable intent, and a compact collapsible command preview (tap to inspect full command) so Approve/Cancel buttons always stay in view.
-- **Built-in Native Android APK (`MinHarness.apk`)**:
-  - Single APK bundling the stripped ARM64 Rust daemon (`libminharness.so`) with seamless auto-restart on APK upgrades.
-  - Conversational Chat UI (light/dark themes, Markdown rendering, multi-turn follow-ups, live streaming thinking), top multi-provider model switcher, bottom Skill quick-picker, touch-passthrough floating control capsule, and inline HITL approval cards.
-- **Persistent DEX Bridge (`DeviceBridge`) & Expanded Root/KernelSU Power-User Toolkit**:
-  - Fast `UiAutomation` + compressed JPEG capture + `IClipboard` bridge with transparent shell fallback.
-  - Zero-approval read-only `probe_system` covering true fuel-gauge battery health, CPU frequency tables, WALT scheduler, `cpu_boost`, `msm_performance`, Adreno KGSL power levels, block I/O scheduler, thermal policies, and KernelSU environment, plus pure-Rust KSU module ZIP packaging and verified GitHub release downloads.
+  - Supports **OpenAI Codex** (`/v1/responses` & ChatGPT OAuth `codex_oauth` via `~/.codex/auth.json` with auto-refresh), **Anthropic Claude** (`/v1/messages` with Extended Thinking & prompt caching), **Google Gemini** (`generateContent` / SSE with thinking depth & vision), and **DeepSeek / OpenAI Chat / OpenRouter / Ollama & Custom Relays**, with live model discovery and mid-session switching.
+- **Self-Cultivating Skill System (`mh-core` Skill Workshop) & Smart HITL Safety (`mh-policy`)**:
+  - Standard `SKILL.md` + `meta.json` + immutable version history (`history/vN.md`), cultivating skills from real trajectories, one-sentence AI bootstrap, practice mode + coaching critiques, or manual authoring, with XP progression (`Lv.1`–`Lv.4`) and prompt-injection auditing.
+  - Quote-aware static Shell analyzer (`Low` read-only vs `High`/`Critical` mutating/Root) with collapsible command previews across Android App, Web UI, and touch-passthrough Floating Overlay.
+- **All-in-One Native Android APK (`MinHarness.apk`) + Android 16 Live Updates**:
+  - Bundles the stripped ARM64 Rust daemon (`libminharness.so`) with seamless auto-restart on upgrades, dark/light Chat UI, Android 16 (`API 36`) promoted Live Update status-bar progress chips (`LiveUpdateNotifier`), Floating Overlay, and Web Console.
 
 ## Architecture
 
-- **`crates/mh-android`**: Dual-transport Android backend (`adb` / `local`), persistent `DeviceBridge` RPC client, `quick-xml` landscape-aware UI tree pruner, dynamic app resolver, Root/KSU geek tools, and `AsyncFd` hardware kill switch.
-- **`crates/mh-policy`**: 3-tier safety engine (`observe_only` / `safe_gui` / `full_auto`), 4-tier risk classification (`low` / `medium` / `high` / `critical`), quote-aware read-only shell analyzer, anti-bypass shell/script & Skill content auditing, sensitive URI/element/package interception, and HITL gating.
-- **`crates/mh-model`**: Multi-protocol AI engine (`rustls`, zero OpenSSL) supporting `openai_chat`, `openai_responses`, `codex_oauth`, `anthropic`, and `gemini`, with SSE streaming, vision, exponential backoff retry, Codex OAuth refresh, and remote model discovery.
-- **`crates/mh-core`**: Multi-turn Agent Loop, `SkillStore` & `SkillCultivator`, context compaction, cycle/stuck escalation, `ApprovalBroker`, and atomic JSONL `TrajectoryStore`.
-- **`crates/mh-daemon`**: Single-binary CLI + authenticated Axum HTTP/SSE/WebSocket daemon & embedded Web UI (with AI Provider Manager & Skill Workshop).
-- **`android-app/`**: Pure Android SDK (zero Gradle/Maven bloat) native app + `FeatureSheets` (Multi-AI & Skill Workshop) + `DeviceBridge` + `FloatingControlService`.
+- **`crates/mh-android`**: Dual-transport Android backend (`adb` / `local`), persistent `DeviceBridge` RPC client (including VirtualDisplay & multi-display UiAutomation), `quick-xml` UI tree pruner, on-device Method A builder (`dev_builder.rs`), Root/KSU & forensics probes, and `AsyncFd` hardware kill switch.
+- **`crates/mh-policy`**: 3-tier safety engine (`observe_only` / `safe_gui` / `full_auto`), 4-tier risk classification (`low` / `medium` / `high` / `critical`), quote-aware read-only shell analyzer, anti-bypass & Skill auditing, sensitive URI/element/package interception, and HITL gating.
+- **`crates/mh-model`**: Multi-protocol AI engine (`rustls`, zero OpenSSL) supporting `openai_chat`, `openai_responses`, `codex_oauth`, `anthropic`, and `gemini`, with SSE streaming, vision, exponential backoff retry, OAuth renewal, and remote model discovery.
+- **`crates/mh-core`**: Multi-turn Agent Loop (with automatic VirtualDisplay routing & cleanup), `SkillStore` & `SkillCultivator`, context compaction, cycle/stuck escalation, `ApprovalBroker`, and atomic JSONL `TrajectoryStore`.
+- **`crates/mh-daemon`**: Single-binary CLI + authenticated Axum HTTP/SSE/WebSocket daemon, standard JSON-RPC 2.0 MCP Server (HTTP `/mcp` & `stdio`), and embedded Web UI.
+- **`android-app/`**: Pure Android SDK (zero Gradle/Maven bloat) native app + `DeviceBridge` + `FeatureSheets` + `FloatingControlService` + Android 16 `LiveUpdateNotifier`.
 
 ## Quick Start
 
 ### Option 1: Install Android APK Directly (Recommended for Rooted Android)
 
 1. Download and install `MinHarness.apk` from [Releases](https://github.com/givsk983/MinHarness/releases) on your rooted Android phone, and grant Superuser (Root) permission in KernelSU / Magisk / APatch.
-2. Tap the top model pill or **Menu → Settings → AI Providers**, configure DeepSeek / OpenAI Codex / Codex OAuth (`auth.json`) / Claude / Gemini / Ollama, and switch models with one tap.
-3. Open **Skill Workshop** from the drawer or composer bar to cultivate skills, or tap **Distill into Skill** after any completed task.
+2. (Optional, for on-device APK & LSPosed building) Download `minharness-dev-sdk-arm64.tar.gz` from [Releases](https://github.com/givsk983/MinHarness/releases) and extract it to `/data/local/tmp/mh-sdk/`, or import via **Settings → MCP & LSPosed SDK**.
+3. Configure DeepSeek / OpenAI Codex / Codex OAuth / Claude / Gemini / Ollama in **Menu → Settings → AI Providers**, toggle **VirtualDisplay** or **Forensics** anytime, and run tasks hands-free.
 
 ### Option 2: Run from Mac / Linux via ADB
 
@@ -66,27 +58,29 @@ export OPENAI_API_KEY="sk-..."
 export ANTHROPIC_API_KEY="sk-ant-..."
 export GEMINI_API_KEY="AIza..."
 
-# 1. Manage AI providers & switch models
+# 1. Run GUI automation invisibly inside a background VirtualDisplay
+cargo run -- --transport adb run --virtual-display "Open Settings and check storage usage"
+
+# 2. Sample real-time power, kernel wakeup sources, FPS & thermal clamping
+cargo run -- --transport adb forensics --focus all --sample-secs 3
+
+# 3. Expose your rooted phone as a standard MCP Server (stdio or HTTP POST /mcp)
+cargo run -- --transport adb mcp
+cargo run -- --transport adb serve --bind 127.0.0.1:18080
+
+# 4. Manage AI providers & cultivate Skills
 cargo run -- providers list
-cargo run -- providers import-codex              # auto-import ~/.codex/auth.json
-cargo run -- providers use codex --model gpt-5.3-codex
-cargo run -- --provider anthropic --model claude-sonnet-4-5 run "Check real battery health"
-
-# 2. Manage & cultivate Skills
-cargo run -- skills list
 cargo run -- skills cultivate --goal "Check unread messages and summarize daily tasks"
-cargo run -- skills cultivate --from-session <session_id> --feedback "Skip splash ads first"
-cargo run -- run "Summarize unread messages" --skill wechat-unread-digest
-
-# 3. Start authenticated Web UI (with AI Provider Manager & Skill Workshop)
-cargo run -- serve --bind 127.0.0.1:18080
 ```
 
-### Build Android ARM64 Binary & APK from Source
+### Build Android ARM64 Binary, APK & On-Device SDK from Source
 
 ```bash
 ./scripts/build-apk.sh --rebuild-rust
 # Output: dist/MinHarness.apk
+
+./scripts/build-dev-sdk.sh
+# Output: dist/minharness-dev-sdk-arm64.tar.gz (includes lib/xposed-api-82.jar)
 ```
 
 ## Hardware Kill Switch

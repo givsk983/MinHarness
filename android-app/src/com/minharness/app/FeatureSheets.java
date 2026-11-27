@@ -34,7 +34,8 @@ public final class FeatureSheets {
 
     public interface ProviderEditCallback {
         void onSave(JSONObject payload, boolean setActive);
-        void onFetchModels(String providerId, EditText modelsEt);
+        void onFetchModels(String providerId, JSONObject formOverrides, EditText modelsEt);
+        void onResetModels(String providerId, EditText defModelEt, EditText modelsEt);
         void onDelete(String providerId);
     }
 
@@ -233,8 +234,8 @@ public final class FeatureSheets {
 
         EditText defModelEt = UiSheets.addDarkField(
             ctx, form, "默认模型 ID",
-            p.optString("default_model", "gpt-5.3-codex"),
-            "gpt-5.3-codex / claude-sonnet-4-5 / deepseek-flash",
+            p.optString("default_model", "gpt-6.1-sol"),
+            "gpt-6.1-sol / claude-sonnet-5-5 / gemini-4-hydrogen / deepseek-flash",
             InputType.TYPE_CLASS_TEXT
         );
 
@@ -252,12 +253,6 @@ public final class FeatureSheets {
             "model-1, model-2",
             InputType.TYPE_CLASS_TEXT
         );
-
-        if (!isNew) {
-            TextView fetchBtn = UiSheets.makeSecondaryAction(ctx, "🔄 在线拉取此接口可用模型列表");
-            fetchBtn.setOnClickListener(v -> cb.onFetchModels(p.optString("id"), modelsEt));
-            UiSheets.addWithTopMargin(form, fetchBtn, 8);
-        }
 
         // OAuth extra fields (shown when kind == codex_oauth)
         LinearLayout oauthBox = new LinearLayout(ctx);
@@ -278,6 +273,36 @@ public final class FeatureSheets {
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
         );
         oauthBox.setVisibility("codex_oauth".equals(selectedKind[0]) ? View.VISIBLE : View.GONE);
+
+        LinearLayout modelActRow = new LinearLayout(ctx);
+        modelActRow.setOrientation(LinearLayout.HORIZONTAL);
+        TextView fetchBtn = UiSheets.makeSecondaryAction(ctx, "🔄 在线拉取模型");
+        fetchBtn.setOnClickListener(v -> {
+            String targetId = isNew ? idEt.getText().toString().trim() : p.optString("id");
+            if (targetId.isEmpty()) targetId = "custom";
+            JSONObject overrides = new JSONObject();
+            try {
+                overrides.put("base_url", urlEt.getText().toString().trim());
+                overrides.put("kind", selectedKind[0]);
+                String k = keyEt.getText().toString().trim();
+                if (!k.isEmpty()) overrides.put("api_key", k);
+                String af = authFileEt.getText().toString().trim();
+                if (!af.isEmpty()) overrides.put("auth_file", af);
+                String ac = acctEt.getText().toString().trim();
+                if (!ac.isEmpty()) overrides.put("account_id", ac);
+            } catch (Exception ignored) {
+            }
+            cb.onFetchModels(targetId, overrides, modelsEt);
+        });
+        modelActRow.addView(fetchBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        if (!isNew && isBuiltinProviderId(p.optString("id"))) {
+            TextView resetBtn = UiSheets.makeSecondaryAction(ctx, "↺ 恢复最新预设");
+            resetBtn.setOnClickListener(v -> cb.onResetModels(p.optString("id"), defModelEt, modelsEt));
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            rLp.leftMargin = Theme.dp(ctx, 8);
+            modelActRow.addView(resetBtn, rLp);
+        }
+        UiSheets.addWithTopMargin(form, modelActRow, 8);
         form.addView(oauthBox);
 
         final TextView[] kindTabs = new TextView[kinds.length];
@@ -353,6 +378,17 @@ public final class FeatureSheets {
         }
 
         host.show();
+    }
+
+    private static boolean isBuiltinProviderId(String id) {
+        return "deepseek".equals(id)
+            || "codex".equals(id)
+            || "codex-oauth".equals(id)
+            || "openai".equals(id)
+            || "anthropic".equals(id)
+            || "gemini".equals(id)
+            || "openrouter".equals(id)
+            || "ollama".equals(id);
     }
 
     private static JSONObject collectProviderPayload(

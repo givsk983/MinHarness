@@ -1,5 +1,6 @@
 package com.minharness.app;
 
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.KeyguardManager;
 import android.app.UiAutomation;
 import android.content.ClipData;
@@ -8,14 +9,22 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
+import android.graphics.PixelFormat;
 import android.graphics.Point;
 import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
+import android.hardware.display.VirtualDisplayConfig;
+import android.media.Image;
+import android.media.ImageReader;
 import android.os.Build;
+import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Base64;
+import android.util.SparseArray;
 import android.view.Display;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -27,6 +36,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStreamReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
@@ -40,9 +50,22 @@ import java.util.List;
  */
 public final class DeviceBridge {
     private static UiAutomation uiAutomation;
+    private static String uiAutomationError = "";
     private static HandlerThread uiThread;
     private static Context systemContext;
     private static Object clipboardService;
+
+    private static VirtualDisplay virtualDisplay;
+    private static ImageReader virtualImageReader;
+    private static HandlerThread vdisplayThread;
+    private static final Object vdisplayLock = new Object();
+    private static Image latestVirtualImage;
+    private static int virtualDisplayId = -1;
+    private static int virtualWidth = 0;
+    private static int virtualHeight = 0;
+    private static int virtualDpi = 0;
+    private static int virtualFlags = 0;
+    private static int virtualTier = 0;
 
     public static void main(String[] args) {
         if (Looper.myLooper() == null) {
@@ -59,6 +82,9 @@ public final class DeviceBridge {
             JSONObject ready = new JSONObject();
             ready.put("ready", true);
             ready.put("ui_automation", uiAutomation != null);
+            if (!uiAutomationError.isEmpty()) {
+                ready.put("ui_automation_error", uiAutomationError);
+            }
             ready.put("system_context", systemContext != null);
             ready.put("clipboard", clipboardService != null);
             emit(ready);
@@ -78,6 +104,7 @@ public final class DeviceBridge {
         } catch (Throwable ignored) {
         } finally {
             shutdown();
+            System.exit(0);
         }
     }
 
@@ -115,10 +142,13 @@ public final class DeviceBridge {
     }
 
     private static void initUiAutomation() {
+        uiAutomationError = "";
+        UiAutomation ua = null;
+        HandlerThread thread = null;
         try {
-            uiThread = new HandlerThread("MinHarnessUiAuto");
-            uiThread.start();
-            Looper looper = uiThread.getLooper();
+            thread = new HandlerThread("MinHarnessUiAuto");
+            thread.start();
+            Looper looper = thread.getLooper();
 
             Class<?> connClass = Class.forName("android.app.UiAutomationConnection");
             Object conn = connClass.getDeclaredConstructor().newInstance();
@@ -127,7 +157,7 @@ public final class DeviceBridge {
             Constructor<UiAutomation> ctor =
                 UiAutomation.class.getDeclaredConstructor(Looper.class, iConnClass);
             ctor.setAccessible(true);
-            UiAutomation ua = ctor.newInstance(looper, conn);
+            ua = ctor.newInstance(looper, conn);
 
             // Connect with FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES (1) if available, else no-arg connect()
             boolean connected = false;
@@ -143,20 +173,42 @@ public final class DeviceBridge {
                 connectNoArg.setAccessible(true);
                 connectNoArg.invoke(ua);
             }
+
+            // Actively verify connection: an unconnected zombie handle (id=-1) throws IllegalStateException
+            AccessibilityServiceInfo info = ua.getServiceInfo();
+            if (info == null) {
+                throw new IllegalStateException("UiAutomation.getServiceInfo() returned null after connect");
+            }
+            info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                | AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+            ua.setServiceInfo(info);
+
             uiAutomation = ua;
-        } catch (Throwable ignored) {
+            uiThread = thread;
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            uiAutomationError = cause.getClass().getSimpleName() + ": " + cause.getMessage();
             uiAutomation = null;
-            if (uiThread != null) {
+            if (ua != null) {
                 try {
-                    uiThread.quitSafely();
+                    Method disc = UiAutomation.class.getDeclaredMethod("disconnect");
+                    disc.setAccessible(true);
+                    disc.invoke(ua);
                 } catch (Throwable ignored2) {
                 }
-                uiThread = null;
             }
+            if (thread != null) {
+                try {
+                    thread.quitSafely();
+                } catch (Throwable ignored2) {
+                }
+            }
+            uiThread = null;
         }
     }
 
     private static void shutdown() {
+        destroyVirtualDisplayInternal();
         if (uiAutomation != null) {
             try {
                 Method disc = UiAutomation.class.getDeclaredMethod("disconnect");
@@ -175,6 +227,45 @@ public final class DeviceBridge {
         }
     }
 
+    private static void destroyVirtualDisplayInternal() {
+        synchronized (vdisplayLock) {
+            if (latestVirtualImage != null) {
+                try {
+                    latestVirtualImage.close();
+                } catch (Throwable ignored) {
+                }
+                latestVirtualImage = null;
+            }
+        }
+        if (virtualDisplay != null) {
+            try {
+                virtualDisplay.release();
+            } catch (Throwable ignored) {
+            }
+            virtualDisplay = null;
+        }
+        if (virtualImageReader != null) {
+            try {
+                virtualImageReader.close();
+            } catch (Throwable ignored) {
+            }
+            virtualImageReader = null;
+        }
+        if (vdisplayThread != null) {
+            try {
+                vdisplayThread.quitSafely();
+            } catch (Throwable ignored) {
+            }
+            vdisplayThread = null;
+        }
+        virtualDisplayId = -1;
+        virtualWidth = 0;
+        virtualHeight = 0;
+        virtualDpi = 0;
+        virtualFlags = 0;
+        virtualTier = 0;
+    }
+
     private static JSONObject handleCommand(String raw) {
         JSONObject out = new JSONObject();
         try {
@@ -184,11 +275,28 @@ public final class DeviceBridge {
                 case "ping":
                     out.put("ok", true);
                     out.put("ui_automation", uiAutomation != null);
+                    out.put("virtual_display_id", virtualDisplayId);
                     return out;
 
                 case "display_info":
                     out.put("ok", true);
                     fillDisplayInfo(out);
+                    return out;
+
+                case "vdisplay_create":
+                    return createVirtualDisplay(
+                        req.optInt("width", 1080),
+                        req.optInt("height", 2400),
+                        req.optInt("dpi", 420)
+                    );
+
+                case "vdisplay_info":
+                    return getVirtualDisplayInfo();
+
+                case "vdisplay_destroy":
+                    destroyVirtualDisplayInternal();
+                    out.put("ok", true);
+                    out.put("destroyed", true);
                     return out;
 
                 case "clip_set":
@@ -207,10 +315,10 @@ public final class DeviceBridge {
                     return out;
 
                 case "dump_ui":
-                    return dumpUiTree();
+                    return dumpUiTree(req.optInt("display_id", 0));
 
                 case "screenshot":
-                    return captureScreenshot(req.optInt("quality", 78));
+                    return captureScreenshot(req.optInt("quality", 78), req.optInt("display_id", 0));
 
                 default:
                     out.put("ok", false);
@@ -225,6 +333,139 @@ public final class DeviceBridge {
             }
             return out;
         }
+    }
+
+    private static JSONObject getVirtualDisplayInfo() throws Exception {
+        JSONObject out = new JSONObject();
+        boolean active = virtualDisplay != null && virtualDisplayId > 0;
+        out.put("ok", true);
+        out.put("active", active);
+        out.put("display_id", active ? virtualDisplayId : 0);
+        out.put("width", active ? virtualWidth : 0);
+        out.put("height", active ? virtualHeight : 0);
+        out.put("dpi", active ? virtualDpi : 0);
+        out.put("flags", active ? virtualFlags : 0);
+        out.put("tier", active ? virtualTier : 0);
+        return out;
+    }
+
+    private static JSONObject createVirtualDisplay(int reqW, int reqH, int reqDpi) throws Exception {
+        if (virtualDisplay != null && virtualDisplayId > 0) {
+            return getVirtualDisplayInfo();
+        }
+        destroyVirtualDisplayInternal();
+        if (systemContext == null) {
+            throw new IllegalStateException("systemContext unavailable");
+        }
+        DisplayManager dm = (DisplayManager) systemContext.getSystemService(Context.DISPLAY_SERVICE);
+        if (dm == null) {
+            throw new IllegalStateException("DisplayManager unavailable");
+        }
+
+        int w = Math.max(360, Math.min(2160, reqW));
+        int h = Math.max(640, Math.min(3840, reqH));
+        int dpi = Math.max(160, Math.min(640, reqDpi));
+
+        vdisplayThread = new HandlerThread("MinHarnessVDisplay");
+        vdisplayThread.start();
+        Handler vdHandler = new Handler(vdisplayThread.getLooper());
+
+        ImageReader reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 4);
+        reader.setOnImageAvailableListener(r -> {
+            try {
+                Image img = r.acquireLatestImage();
+                if (img != null) {
+                    synchronized (vdisplayLock) {
+                        if (latestVirtualImage != null) {
+                            try {
+                                latestVirtualImage.close();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        latestVirtualImage = img;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }, vdHandler);
+
+        int[] tierFlags = new int[] {
+            1 | 8 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 16384,
+            1 | 8 | 64 | 128 | 256 | 1024,
+            1 | 8 | 2
+        };
+
+        VirtualDisplay created = null;
+        int usedFlags = 0;
+        int usedTier = 0;
+        Throwable lastErr = null;
+
+        for (int i = 0; i < tierFlags.length; i++) {
+            int f = tierFlags[i];
+            try {
+                VirtualDisplay vd = null;
+                if (Build.VERSION.SDK_INT >= 33) {
+                    try {
+                        VirtualDisplayConfig cfg = new VirtualDisplayConfig.Builder("MinHarnessVirtual", w, h, dpi)
+                            .setSurface(reader.getSurface())
+                            .setFlags(f)
+                            .build();
+                        vd = dm.createVirtualDisplay(cfg, vdHandler, null);
+                    } catch (Throwable configErr) {
+                        lastErr = configErr;
+                    }
+                }
+                if (vd == null) {
+                    vd = dm.createVirtualDisplay(
+                        "MinHarnessVirtual",
+                        w,
+                        h,
+                        dpi,
+                        reader.getSurface(),
+                        f,
+                        null,
+                        vdHandler
+                    );
+                }
+                if (vd != null && vd.getDisplay() != null && vd.getDisplay().getDisplayId() > 0) {
+                    created = vd;
+                    usedFlags = f;
+                    usedTier = i + 1;
+                    break;
+                }
+                if (vd != null) {
+                    try {
+                        vd.release();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } catch (Throwable t) {
+                lastErr = t;
+            }
+        }
+
+        if (created == null) {
+            try {
+                reader.close();
+            } catch (Throwable ignored) {
+            }
+            destroyVirtualDisplayInternal();
+            String errMsg = lastErr != null
+                ? (lastErr.getClass().getSimpleName() + ": " + lastErr.getMessage())
+                : "DisplayManager.createVirtualDisplay returned null";
+            throw new IllegalStateException("createVirtualDisplay failed across all tiers: " + errMsg);
+        }
+
+        virtualImageReader = reader;
+        virtualDisplay = created;
+        virtualDisplayId = created.getDisplay().getDisplayId();
+        virtualWidth = w;
+        virtualHeight = h;
+        virtualDpi = dpi;
+        virtualFlags = usedFlags;
+        virtualTier = usedTier;
+
+        return getVirtualDisplayInfo();
     }
 
     @SuppressWarnings("deprecation")
@@ -270,15 +511,140 @@ public final class DeviceBridge {
         }
     }
 
-    private static JSONObject dumpUiTree() throws Exception {
+    private static JSONObject dumpUiTree(int displayId) throws Exception {
         JSONObject out = new JSONObject();
         if (uiAutomation == null) {
+            initUiAutomation();
+        }
+        if (uiAutomation == null) {
             out.put("ok", false);
-            out.put("error", "UiAutomation unavailable");
+            out.put(
+                "error",
+                "UiAutomation unavailable"
+                    + (uiAutomationError.isEmpty() ? "" : " (" + uiAutomationError + ")")
+            );
+            return out;
+        }
+
+        if (displayId > 0) {
+            int w = (displayId == virtualDisplayId && virtualWidth > 0) ? virtualWidth : 1080;
+            int h = (displayId == virtualDisplayId && virtualHeight > 0) ? virtualHeight : 2400;
+            int rot = 0;
+            try {
+                if (systemContext != null) {
+                    DisplayManager dm = (DisplayManager) systemContext.getSystemService(Context.DISPLAY_SERVICE);
+                    Display disp = dm != null ? dm.getDisplay(displayId) : null;
+                    if (disp != null) {
+                        Point pt = new Point();
+                        disp.getRealSize(pt);
+                        if (pt.x > 0 && pt.y > 0) {
+                            w = pt.x;
+                            h = pt.y;
+                        }
+                        rot = disp.getRotation();
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            out.put("width", w);
+            out.put("height", h);
+            out.put("rotation", rot);
+            out.put("screen_on", true);
+            out.put("screen_locked", false);
+            out.put("display_id", displayId);
+
+            StringBuilder xml = new StringBuilder(16384);
+            xml.append("<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>\n");
+            xml.append("<hierarchy rotation=\"").append(rot).append("\">");
+
+            String fgPackage = "";
+            int dumpedRoots = 0;
+            int windowsCount = 0;
+            try {
+                AccessibilityServiceInfo info = uiAutomation.getServiceInfo();
+                if (info != null
+                    && (info.flags & AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS) == 0) {
+                    info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                        | AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+                    uiAutomation.setServiceInfo(info);
+                }
+
+                List<AccessibilityWindowInfo> windows = null;
+                for (int attempt = 0; attempt < 3; attempt++) {
+                    SparseArray<List<AccessibilityWindowInfo>> all = uiAutomation.getWindowsOnAllDisplays();
+                    windows = (all != null) ? all.get(displayId) : null;
+                    if (windows != null && !windows.isEmpty()) {
+                        break;
+                    }
+                    if (attempt < 2) {
+                        try {
+                            Thread.sleep(150);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                }
+
+                if (windows != null && !windows.isEmpty()) {
+                    windowsCount = windows.size();
+                    for (AccessibilityWindowInfo win : windows) {
+                        if (win == null) continue;
+                        AccessibilityNodeInfo root = win.getRoot();
+                        if (root != null) {
+                            if (win.getType() == AccessibilityWindowInfo.TYPE_APPLICATION && fgPackage.isEmpty()) {
+                                CharSequence pkg = root.getPackageName();
+                                if (pkg != null) fgPackage = pkg.toString();
+                            }
+                            appendNodeXml(xml, root, 0, true);
+                            root.recycle();
+                            dumpedRoots++;
+                        }
+                    }
+                }
+
+                if (dumpedRoots == 0) {
+                    AccessibilityNodeInfo activeRoot = uiAutomation.getRootInActiveWindow();
+                    if (activeRoot != null) {
+                        AccessibilityWindowInfo activeWin = activeRoot.getWindow();
+                        if (activeWin != null && activeWin.getDisplayId() == displayId) {
+                            if (fgPackage.isEmpty()) {
+                                CharSequence pkg = activeRoot.getPackageName();
+                                if (pkg != null) fgPackage = pkg.toString();
+                            }
+                            appendNodeXml(xml, activeRoot, 0, true);
+                            dumpedRoots++;
+                        }
+                        activeRoot.recycle();
+                    }
+                }
+            } catch (Throwable t) {
+                if (t instanceof IllegalStateException) {
+                    uiAutomationError = t.getClass().getSimpleName() + ": " + t.getMessage();
+                    uiAutomation = null;
+                    if (uiThread != null) {
+                        try {
+                            uiThread.quitSafely();
+                        } catch (Throwable ignored) {
+                        }
+                        uiThread = null;
+                    }
+                }
+                out.put("ok", false);
+                out.put("error", t.getClass().getSimpleName() + ": " + t.getMessage());
+                return out;
+            }
+
+            xml.append("</hierarchy>");
+            out.put("ok", true);
+            out.put("xml", xml.toString());
+            out.put("package", fgPackage);
+            out.put("windows_count", windowsCount);
             return out;
         }
 
         fillDisplayInfo(out);
+        out.put("display_id", 0);
         int rotation = out.optInt("rotation", 0);
 
         StringBuilder xml = new StringBuilder(16384);
@@ -289,17 +655,28 @@ public final class DeviceBridge {
         int dumpedRoots = 0;
 
         try {
-            List<AccessibilityWindowInfo> windows = uiAutomation.getWindows();
+            List<AccessibilityWindowInfo> windows = null;
+            try {
+                SparseArray<List<AccessibilityWindowInfo>> all = uiAutomation.getWindowsOnAllDisplays();
+                if (all != null) {
+                    windows = all.get(0);
+                }
+            } catch (Throwable ignored) {
+            }
+            if (windows == null) {
+                windows = uiAutomation.getWindows();
+            }
             if (windows != null && !windows.isEmpty()) {
                 for (AccessibilityWindowInfo win : windows) {
                     if (win == null) continue;
+                    if (win.getDisplayId() != 0) continue;
                     AccessibilityNodeInfo root = win.getRoot();
                     if (root != null) {
                         if (win.getType() == AccessibilityWindowInfo.TYPE_APPLICATION && fgPackage.isEmpty()) {
                             CharSequence pkg = root.getPackageName();
                             if (pkg != null) fgPackage = pkg.toString();
                         }
-                        appendNodeXml(xml, root, 0);
+                        appendNodeXml(xml, root, 0, false);
                         root.recycle();
                         dumpedRoots++;
                     }
@@ -317,7 +694,7 @@ public final class DeviceBridge {
             }
             CharSequence pkg = root.getPackageName();
             if (pkg != null) fgPackage = pkg.toString();
-            appendNodeXml(xml, root, 0);
+            appendNodeXml(xml, root, 0, false);
             root.recycle();
         }
 
@@ -328,12 +705,17 @@ public final class DeviceBridge {
         return out;
     }
 
-    private static void appendNodeXml(StringBuilder sb, AccessibilityNodeInfo node, int depth) {
+    private static void appendNodeXml(StringBuilder sb, AccessibilityNodeInfo node, int depth, boolean isVirtual) {
         if (node == null || depth > 40) return;
-        if (!node.isVisibleToUser()) return;
 
         Rect bounds = new Rect();
         node.getBoundsInScreen(bounds);
+
+        if (!node.isVisibleToUser()) {
+            if (!isVirtual || (bounds.isEmpty() && node.getChildCount() <= 0)) {
+                return;
+            }
+        }
 
         sb.append("<node");
         appendAttr(sb, "text", csToStr(node.getText()));
@@ -365,7 +747,7 @@ public final class DeviceBridge {
         for (int i = 0; i < childCount; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
-                appendNodeXml(sb, child, depth + 1);
+                appendNodeXml(sb, child, depth + 1, isVirtual);
                 child.recycle();
             }
         }
@@ -396,19 +778,72 @@ public final class DeviceBridge {
         sb.append('"');
     }
 
-    private static JSONObject captureScreenshot(int quality) throws Exception {
+    private static JSONObject captureScreenshot(int quality, int displayId) throws Exception {
         JSONObject out = new JSONObject();
-        if (uiAutomation == null) {
-            out.put("ok", false);
-            out.put("error", "UiAutomation unavailable");
-            return out;
+        Bitmap bmp = null;
+
+        if (displayId > 0) {
+            if (displayId != virtualDisplayId || virtualImageReader == null) {
+                out.put("ok", false);
+                out.put("error", "virtual display #" + displayId + " is not active");
+                return out;
+            }
+            synchronized (vdisplayLock) {
+                try {
+                    Image fresh = virtualImageReader.acquireLatestImage();
+                    if (fresh != null) {
+                        if (latestVirtualImage != null) {
+                            try {
+                                latestVirtualImage.close();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        latestVirtualImage = fresh;
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (latestVirtualImage == null) {
+                    out.put("ok", false);
+                    out.put("error", "virtual display has no rendered frame yet; launch an app first");
+                    return out;
+                }
+                Image.Plane[] planes = latestVirtualImage.getPlanes();
+                if (planes == null || planes.length == 0) {
+                    out.put("ok", false);
+                    out.put("error", "virtual display image has no planes");
+                    return out;
+                }
+                ByteBuffer buffer = planes[0].getBuffer();
+                buffer.rewind();
+                int pixelStride = planes[0].getPixelStride();
+                int rowStride = planes[0].getRowStride();
+                int imgW = latestVirtualImage.getWidth();
+                int imgH = latestVirtualImage.getHeight();
+                int rowPadding = rowStride - pixelStride * imgW;
+                int bufW = imgW + (pixelStride > 0 ? rowPadding / pixelStride : 0);
+                Bitmap full = Bitmap.createBitmap(bufW, imgH, Bitmap.Config.ARGB_8888);
+                full.copyPixelsFromBuffer(buffer);
+                if (bufW != imgW) {
+                    bmp = Bitmap.createBitmap(full, 0, 0, imgW, imgH);
+                    full.recycle();
+                } else {
+                    bmp = full;
+                }
+            }
+        } else {
+            if (uiAutomation == null) {
+                out.put("ok", false);
+                out.put("error", "UiAutomation unavailable");
+                return out;
+            }
+            bmp = uiAutomation.takeScreenshot();
+            if (bmp == null) {
+                out.put("ok", false);
+                out.put("error", "takeScreenshot returned null");
+                return out;
+            }
         }
-        Bitmap bmp = uiAutomation.takeScreenshot();
-        if (bmp == null) {
-            out.put("ok", false);
-            out.put("error", "takeScreenshot returned null");
-            return out;
-        }
+
         try {
             Bitmap target = bmp;
             int maxDim = 1080;

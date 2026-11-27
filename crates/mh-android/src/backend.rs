@@ -1,9 +1,15 @@
 use crate::apps::{resolve_package_with_labels, AppEntry};
-use crate::bridge::DeviceBridgeClient;
+use crate::bridge::{DeviceBridgeClient, VirtualDisplayInfo};
+use crate::dev_builder::{
+    build_art_java_cmd, clip_utf8_head_tail, merge_apk_with_dex_and_align, parse_manifest_meta,
+    render_lsposed_starter_project, render_starter_project, sanitize_rel_path,
+    stream_download_github_release_to_file, validate_local_archive_path, validate_package_name,
+    validate_project_id, DevConfig, SdkComponentCheck, SdkStatusReport,
+};
 use crate::geek::{
-    build_ksu_module_command, build_ksu_module_zip_from_spec, build_probe_script,
-    fetch_github_release_asset, sanitize_dest_dir, sanitize_output_zip_path, validate_module_id,
-    KsuModuleSpec,
+    build_forensics_script, build_ksu_module_command, build_ksu_module_zip_from_spec,
+    build_probe_script, fetch_github_release_asset, sanitize_dest_dir, sanitize_output_zip_path,
+    validate_module_id, KsuModuleSpec,
 };
 use crate::types::{DeviceInfo, GuiAction, ScreenSize, UiSnapshot};
 use crate::ui_tree::{compute_state_hash, parse_ui_xml_with_meta, UiTreeOptions};
@@ -11,7 +17,7 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::sync::{OnceCell, RwLock};
@@ -58,6 +64,8 @@ pub struct DeviceConfig {
     pub command_timeout_secs: u64,
     #[serde(default)]
     pub github_proxy: Option<String>,
+    #[serde(default)]
+    pub dev: DevConfig,
 }
 
 impl Default for DeviceConfig {
@@ -76,6 +84,7 @@ impl Default for DeviceConfig {
             enable_dex_bridge: true,
             command_timeout_secs: 25,
             github_proxy: None,
+            dev: DevConfig::default(),
         }
     }
 }
@@ -88,6 +97,49 @@ pub trait DeviceBackend: Send + Sync {
     async fn execute_action(&self, action: &GuiAction, last_snapshot: &UiSnapshot) -> Result<String>;
     async fn run_shell(&self, cmd: &str, as_root: bool) -> Result<String>;
     async fn update_runtime_config(&self, _github_proxy: Option<String>) {}
+    async fn dev_sdk_status(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::json!({
+            "ok": false,
+            "ready": false,
+            "xposed_ready": false,
+            "error": "dev SDK status unavailable on this backend"
+        }))
+    }
+    async fn active_display_id(&self) -> u32 {
+        0
+    }
+    async fn set_active_display_id(&self, _display_id: u32) -> Result<()> {
+        Ok(())
+    }
+    async fn virtual_display_status(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::json!({
+            "ok": false,
+            "active": false,
+            "display_id": 0,
+            "active_display_id": 0,
+            "error": "virtual display unavailable on this backend"
+        }))
+    }
+    async fn virtual_display_control(
+        &self,
+        _operation: &str,
+        _width: Option<u32>,
+        _height: Option<u32>,
+        _dpi: Option<u32>,
+    ) -> Result<serde_json::Value> {
+        Err(anyhow!("virtual display unavailable on this backend"))
+    }
+    async fn virtual_display_screenshot(&self) -> Result<(Vec<u8>, String)> {
+        Err(anyhow!("virtual display screenshot unavailable on this backend"))
+    }
+    async fn run_forensics(
+        &self,
+        _focus: &str,
+        _package_name: Option<&str>,
+        _sample_secs: u32,
+    ) -> Result<String> {
+        Err(anyhow!("forensics unavailable on this backend"))
+    }
 }
 
 struct CachedPackages {
@@ -103,6 +155,8 @@ pub struct ShellDeviceBackend {
     ksu_no_new_privs: OnceCell<bool>,
     bridge: DeviceBridgeClient,
     xml_seq: AtomicU64,
+    active_display_id: AtomicU32,
+    vdisplay_meta: RwLock<Option<VirtualDisplayInfo>>,
 }
 
 impl ShellDeviceBackend {
@@ -116,6 +170,17 @@ impl ShellDeviceBackend {
             ksu_no_new_privs: OnceCell::new(),
             bridge,
             xml_seq: AtomicU64::new(1),
+            active_display_id: AtomicU32::new(0),
+            vdisplay_meta: RwLock::new(None),
+        }
+    }
+
+    fn input_prefix(&self) -> String {
+        let disp = self.active_display_id.load(Ordering::Relaxed);
+        if disp > 0 {
+            format!("input -d {}", disp)
+        } else {
+            "input".to_string()
         }
     }
 
@@ -359,10 +424,14 @@ impl ShellDeviceBackend {
         clear_first: bool,
         press_enter: bool,
     ) -> Result<String> {
+        let inp = self.input_prefix();
         if clear_first {
             let _ = self
                 .exec_text(
-                    "input keyevent KEYCODE_MOVE_END; input keycombination 113 29; input keyevent KEYCODE_DEL",
+                    &format!(
+                        "{inp} keyevent KEYCODE_MOVE_END; {inp} keycombination 113 29; {inp} keyevent KEYCODE_DEL",
+                        inp = inp
+                    ),
                     false,
                 )
                 .await;
@@ -410,7 +479,9 @@ impl ShellDeviceBackend {
         };
 
         if press_enter {
-            let _ = self.exec_text("input keyevent KEYCODE_ENTER", false).await;
+            let _ = self
+                .exec_text(&format!("{} keyevent KEYCODE_ENTER", inp), false)
+                .await;
         }
 
         Ok(format!(
@@ -424,7 +495,7 @@ impl ShellDeviceBackend {
     async fn input_ascii(&self, text: &str) -> Result<()> {
         // Escape `%` first, then spaces to `%s` for Android `input text`
         let escaped = text.replace('%', "%%").replace(' ', "%s");
-        let cmd = format!("input text {}", shell_single_quote(&escaped));
+        let cmd = format!("{} text {}", self.input_prefix(), shell_single_quote(&escaped));
         self.exec_text(&cmd, false).await?;
         Ok(())
     }
@@ -454,7 +525,8 @@ impl ShellDeviceBackend {
         let saved_clip = self.bridge.clip_get().await.ok();
         self.write_clipboard_impl(text).await?;
         sleep(Duration::from_millis(80)).await;
-        self.exec_text("input keyevent KEYCODE_PASTE", false).await?;
+        self.exec_text(&format!("{} keyevent KEYCODE_PASTE", self.input_prefix()), false)
+            .await?;
         if let Some(prev) = saved_clip {
             if prev != text {
                 sleep(Duration::from_millis(60)).await;
@@ -520,13 +592,1123 @@ impl ShellDeviceBackend {
         Ok(sha)
     }
 
+    async fn read_device_file(&self, src_path: &str) -> Result<Vec<u8>> {
+        match self.cfg.transport {
+            TransportMode::Local => tokio::fs::read(src_path)
+                .await
+                .with_context(|| format!("failed to read {}", src_path)),
+            TransportMode::Adb => {
+                let tmp = std::env::temp_dir().join(format!(
+                    "mh_pull_{}.bin",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                ));
+                let mut c = Command::new(&self.cfg.adb_path);
+                if let Some(serial) = self.cfg.serial.as_deref().filter(|s| !s.is_empty()) {
+                    c.args(["-s", serial]);
+                }
+                c.args(["pull", src_path, tmp.to_string_lossy().as_ref()]);
+                c.kill_on_drop(true);
+                let out = timeout(Duration::from_secs(60), c.output()).await??;
+                if !out.status.success() {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(anyhow!(
+                        "adb pull '{}' failed: {} {}",
+                        src_path,
+                        String::from_utf8_lossy(&out.stderr).trim(),
+                        String::from_utf8_lossy(&out.stdout).trim()
+                    ));
+                }
+                let bytes = tokio::fs::read(&tmp).await;
+                let _ = tokio::fs::remove_file(&tmp).await;
+                bytes.with_context(|| format!("failed reading pulled temp file for {}", src_path))
+            }
+        }
+    }
+
+    fn dev_sdk_dir(&self) -> &str {
+        let s = self.cfg.dev.sdk_dir.trim().trim_end_matches('/');
+        if s.is_empty() {
+            crate::dev_builder::DEFAULT_DEV_SDK_DIR
+        } else {
+            s
+        }
+    }
+
+    fn dev_projects_dir(&self) -> &str {
+        let s = self.cfg.dev.projects_dir.trim().trim_end_matches('/');
+        if s.is_empty() {
+            crate::dev_builder::DEFAULT_DEV_PROJECTS_DIR
+        } else {
+            s
+        }
+    }
+
+    fn dev_build_timeout_secs(&self) -> u64 {
+        self.cfg.dev.build_timeout_secs.clamp(30, 600)
+    }
+
+    async fn probe_dev_sdk_status(&self) -> Result<SdkStatusReport> {
+        let sdk_dir = self.dev_sdk_dir().to_string();
+        let projects_dir = self.dev_projects_dir().to_string();
+        let sdk_q = shell_single_quote(&sdk_dir);
+        let proj_q = shell_single_quote(&projects_dir);
+
+        let items = [
+            ("aapt2", "bin/aapt2", true),
+            ("ecj-art", "dex/ecj-art.jar", false),
+            ("d8-art", "dex/d8-art.jar", false),
+            ("apksigner-art", "dex/apksigner-art.jar", false),
+            ("android.jar", "lib/android.jar", false),
+            ("core-lambda-stubs", "lib/core-lambda-stubs.jar", false),
+            ("debug.keystore", "keys/debug.keystore", false),
+            ("xposed-api-82", "lib/xposed-api-82.jar", false),
+        ];
+
+        let mut checks_cmd = String::from("SDK=");
+        checks_cmd.push_str(&sdk_q);
+        checks_cmd.push_str("; PROJ=");
+        checks_cmd.push_str(&proj_q);
+        checks_cmd.push_str(
+            "; ART=''; for r in /apex/com.android.art/bin/dalvikvm64 /apex/com.android.art/bin/dalvikvm /system/bin/dalvikvm64 /system/bin/dalvikvm /system/bin/app_process64 /system/bin/app_process; do [ -x \"$r\" ] && ART=\"$r\" && break; done; echo \"ART:$ART\"; ",
+        );
+        for (name, rel, need_exec) in items {
+            let cond = if need_exec {
+                "[ -x \"$p\" ]"
+            } else {
+                "[ -s \"$p\" ]"
+            };
+            checks_cmd.push_str(&format!(
+                "p=\"$SDK/{rel}\"; if {cond}; then sz=$(wc -c < \"$p\" 2>/dev/null | tr -d ' '); echo \"ITEM:{name}|{rel}|1|${{sz:-0}}\"; else echo \"ITEM:{name}|{rel}|0|0\"; fi; ",
+                rel = rel,
+                cond = cond,
+                name = name
+            ));
+        }
+        checks_cmd.push_str(
+            "if [ -d \"$PROJ\" ]; then for d in \"$PROJ\"/*; do [ -d \"$d\" ] && echo \"PROJ:$(basename \"$d\")\"; done; fi; true",
+        );
+
+        let out = self.exec_text_timeout(&checks_cmd, false, 15).await?;
+        let mut art_runtime = None;
+        let mut components = Vec::new();
+        let mut missing = Vec::new();
+        let mut projects = Vec::new();
+        let mut xposed_ready = false;
+
+        for line in out.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("ART:") {
+                if !rest.trim().is_empty() {
+                    art_runtime = Some(rest.trim().to_string());
+                }
+            } else if let Some(rest) = line.strip_prefix("ITEM:") {
+                let parts: Vec<&str> = rest.splitn(4, '|').collect();
+                if parts.len() == 4 {
+                    let present = parts[2] == "1";
+                    let size_bytes = parts[3].parse::<u64>().unwrap_or(0);
+                    if parts[0] == "xposed-api-82" {
+                        xposed_ready = present;
+                    } else if !present {
+                        missing.push(format!("{} ({})", parts[0], parts[1]));
+                    }
+                    components.push(SdkComponentCheck {
+                        name: parts[0].to_string(),
+                        rel_path: parts[1].to_string(),
+                        present,
+                        size_bytes,
+                    });
+                }
+            } else if let Some(p) = line.strip_prefix("PROJ:") {
+                let p = p.trim();
+                if !p.is_empty() {
+                    projects.push(p.to_string());
+                }
+            }
+        }
+        if art_runtime.is_none() {
+            missing.push("Android ART runtime (dalvikvm/app_process)".to_string());
+        }
+        let ready = missing.is_empty() && components.len() >= 7;
+
+        Ok(SdkStatusReport {
+            sdk_dir,
+            projects_dir,
+            ready,
+            xposed_ready,
+            art_runtime,
+            components,
+            missing,
+            projects,
+        })
+    }
+
+    async fn dev_install_sdk(
+        &self,
+        repo: Option<&str>,
+        asset_pattern: Option<&str>,
+        local_archive: Option<&str>,
+    ) -> Result<String> {
+        let sdk_dir = self.dev_sdk_dir().to_string();
+        let sdk_q = shell_single_quote(&sdk_dir);
+        let source_note;
+
+        let (archive_on_device, remove_after) = if let Some(local) =
+            local_archive.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let clean = validate_local_archive_path(local)?;
+            source_note = format!("local archive: {}", clean);
+            (clean, false)
+        } else {
+            let repo_slug = repo
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let cfg_repo = self.cfg.dev.sdk_github_repo.trim();
+                    if cfg_repo.is_empty() {
+                        None
+                    } else {
+                        Some(cfg_repo)
+                    }
+                })
+                .ok_or_else(|| {
+                    anyhow!(
+                        "dev_install_sdk requires either `local_archive` (e.g. /sdcard/Download/minharness-dev-sdk-arm64.tar.gz) or `repo` (owner/repo)"
+                    )
+                })?;
+
+            let proxy = self.github_proxy.read().await.clone();
+            let tmp_local = std::env::temp_dir().join(format!(
+                "mh_sdk_dl_{}.archive",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let dl_target = if self.cfg.transport == TransportMode::Local {
+                std::path::PathBuf::from(format!("{}.downloading", sdk_dir))
+            } else {
+                tmp_local.clone()
+            };
+
+            let streamed = stream_download_github_release_to_file(
+                repo_slug,
+                asset_pattern,
+                proxy.as_deref(),
+                &dl_target,
+            )
+            .await?;
+
+            let ext = if streamed.asset_name.to_ascii_lowercase().ends_with(".zip") {
+                "zip"
+            } else {
+                "tar.gz"
+            };
+            let device_archive = format!("/data/local/tmp/_mh_sdk_install.{}", ext);
+
+            if self.cfg.transport == TransportMode::Local {
+                tokio::fs::rename(&dl_target, &device_archive)
+                    .await
+                    .context("failed staging downloaded SDK archive")?;
+            } else {
+                let mut c = Command::new(&self.cfg.adb_path);
+                if let Some(serial) = self.cfg.serial.as_deref().filter(|s| !s.is_empty()) {
+                    c.args(["-s", serial]);
+                }
+                c.args(["push", dl_target.to_string_lossy().as_ref(), &device_archive]);
+                c.kill_on_drop(true);
+                let out = timeout(Duration::from_secs(180), c.output()).await??;
+                let _ = tokio::fs::remove_file(&dl_target).await;
+                if !out.status.success() {
+                    return Err(anyhow!(
+                        "adb push SDK archive failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+            }
+
+            if let Some(expected) = streamed.expected_sha256 {
+                let got = self
+                    .exec_text(
+                        &format!(
+                            "sha256sum {} 2>/dev/null | cut -d' ' -f1",
+                            shell_single_quote(&device_archive)
+                        ),
+                        false,
+                    )
+                    .await
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !got.is_empty() && got != expected {
+                    let _ = self
+                        .exec_text(
+                            &format!("rm -f {}", shell_single_quote(&device_archive)),
+                            false,
+                        )
+                        .await;
+                    return Err(anyhow!(
+                        "SDK archive SHA-256 mismatch: expected {}, got {}",
+                        expected,
+                        got
+                    ));
+                }
+            }
+
+            source_note = format!(
+                "GitHub {} ({}) - {} ({} bytes)",
+                streamed.repo, streamed.tag, streamed.asset_name, streamed.bytes_written
+            );
+            (device_archive, true)
+        };
+
+        let arch_q = shell_single_quote(&archive_on_device);
+        let lower = archive_on_device.to_ascii_lowercase();
+        let extract_step = if lower.ends_with(".zip") {
+            format!("unzip -oq {arch_q} -d {sdk_q}")
+        } else {
+            format!("tar -xzf {arch_q} -C {sdk_q}")
+        };
+
+        let install_cmd = format!(
+            "mkdir -p {sdk_q} && [ -f {arch_q} ] || {{ echo 'archive not found: {archive_on_device}'; exit 2; }}; \
+             {extract_step} && \
+             if [ ! -f {sdk_q}/bin/aapt2 ] && [ -d {sdk_q}/mh-sdk ]; then cp -rf {sdk_q}/mh-sdk/* {sdk_q}/ && rm -rf {sdk_q}/mh-sdk; fi && \
+             chmod -R a+rX {sdk_q} && \
+             chmod 0755 {sdk_q}/bin/* 2>/dev/null || true && \
+             chmod 0444 {sdk_q}/dex/*.jar 2>/dev/null || true && \
+             mkdir -p {sdk_q}/.art-cache/dalvik-cache && \
+             chmod 0777 {sdk_q}/.art-cache {sdk_q}/.art-cache/dalvik-cache",
+            sdk_q = sdk_q,
+            arch_q = arch_q,
+            archive_on_device = archive_on_device,
+            extract_step = extract_step
+        );
+
+        let res = self.exec_text_timeout(&install_cmd, false, 180).await;
+        if remove_after {
+            let _ = self
+                .exec_text(&format!("rm -f {}", arch_q), false)
+                .await;
+        }
+        res?;
+
+        let status = self.probe_dev_sdk_status().await?;
+        Ok(format!(
+            "SDK installation finished ({}).\nsdk_dir: {}\nready: {}\nmissing: {}",
+            source_note,
+            status.sdk_dir,
+            status.ready,
+            if status.missing.is_empty() {
+                "none".to_string()
+            } else {
+                status.missing.join(", ")
+            }
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dev_init_project(
+        &self,
+        project_id: &str,
+        app_name: &str,
+        package_name: &str,
+        min_sdk: Option<u32>,
+        target_sdk: Option<u32>,
+        template: Option<&str>,
+        target_packages: &[String],
+        description: Option<&str>,
+    ) -> Result<String> {
+        let clean_id = validate_project_id(project_id)?;
+        let clean_pkg = validate_package_name(package_name)?;
+        let clean_name = app_name.trim();
+        if clean_name.is_empty() {
+            return Err(anyhow!("app_name cannot be empty"));
+        }
+        let tpl = template
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "app".to_string());
+        let proj_root = self.dev_projects_dir().to_string();
+        let proj_dir = format!("{}/{}", proj_root, clean_id);
+        let manifest_path = format!("{}/AndroidManifest.xml", proj_dir);
+        let check = self
+            .exec_text(
+                &format!(
+                    "if [ -e {} ]; then echo EXISTS; fi",
+                    shell_single_quote(&manifest_path)
+                ),
+                false,
+            )
+            .await?;
+        if check.contains("EXISTS") {
+            return Err(anyhow!(
+                "project '{}' already exists at {} (use dev_read_file/dev_write_file/dev_edit_file)",
+                clean_id,
+                proj_dir
+            ));
+        }
+
+        let files = match tpl.as_str() {
+            "app" | "standard" => render_starter_project(
+                clean_name,
+                &clean_pkg,
+                min_sdk.unwrap_or(29),
+                target_sdk.unwrap_or(35),
+            ),
+            "lsposed" | "xposed" => {
+                let mut clean_targets = Vec::with_capacity(target_packages.len());
+                for p in target_packages {
+                    let trimmed = p.trim();
+                    if !trimmed.is_empty() {
+                        clean_targets.push(validate_package_name(trimmed)?);
+                    }
+                }
+                render_lsposed_starter_project(
+                    clean_name,
+                    &clean_pkg,
+                    description,
+                    &clean_targets,
+                    min_sdk.unwrap_or(29),
+                    target_sdk.unwrap_or(35),
+                )
+            }
+            other => {
+                return Err(anyhow!(
+                    "unsupported project template '{}' (allowed: app, lsposed)",
+                    other
+                ))
+            }
+        };
+        let mut created = Vec::with_capacity(files.len());
+        for (rel, body) in &files {
+            let full = format!("{}/{}", proj_dir, rel);
+            let _ = self.write_device_file(&full, body.as_bytes()).await?;
+            created.push(rel.clone());
+        }
+
+        let prep_cmd = format!(
+            "mkdir -p {root} {dir}/libs {dir}/build {dir}/dist && chmod 0777 {root} && chmod -R a+rwX {dir}",
+            root = shell_single_quote(&proj_root),
+            dir = shell_single_quote(&proj_dir)
+        );
+        let _ = self
+            .exec_text(&prep_cmd, self.cfg.transport == TransportMode::Local && self.cfg.use_root)
+            .await;
+
+        Ok(format!(
+            "Initialized native Android project '{}' ({}, template={}):\n- path: {}\n- package: {}\n- files:\n  - {}",
+            clean_id,
+            clean_name,
+            tpl,
+            proj_dir,
+            clean_pkg,
+            created.join("\n  - ")
+        ))
+    }
+
+    async fn dev_list_files(&self, project_id: Option<&str>, include_build: bool) -> Result<String> {
+        let proj_root = self.dev_projects_dir().to_string();
+        match project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            None => {
+                let cmd = format!(
+                    "if [ -d {root} ]; then find {root} -mindepth 1 -maxdepth 1 -type d | sort; else echo '(no projects directory yet)'; fi",
+                    root = shell_single_quote(&proj_root)
+                );
+                let out = self.exec_text(&cmd, false).await?;
+                Ok(out.trim().to_string())
+            }
+            Some(pid) => {
+                let clean_id = validate_project_id(pid)?;
+                let proj_dir = format!("{}/{}", proj_root, clean_id);
+                let prune = if include_build {
+                    ""
+                } else {
+                    "-path './build' -prune -o "
+                };
+                let cmd = format!(
+                    "cd {dir} 2>/dev/null || {{ echo 'project not found: {clean_id}'; exit 2; }}; \
+                     find . {prune}-type f -print | sed 's|^\\./||' | sort | head -n 300",
+                    dir = shell_single_quote(&proj_dir),
+                    clean_id = clean_id,
+                    prune = prune
+                );
+                let out = self.exec_text(&cmd, false).await?;
+                Ok(if out.trim().is_empty() {
+                    "(empty project)".to_string()
+                } else {
+                    out.trim().to_string()
+                })
+            }
+        }
+    }
+
+    async fn dev_read_file(
+        &self,
+        project_id: &str,
+        rel_path: &str,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+    ) -> Result<String> {
+        let clean_id = validate_project_id(project_id)?;
+        let clean_rel = sanitize_rel_path(rel_path)?;
+        let full = format!("{}/{}/{}", self.dev_projects_dir(), clean_id, clean_rel);
+        let bytes = self.read_device_file(&full).await?;
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text.lines().collect();
+        let total = lines.len();
+        if total == 0 {
+            return Ok(format!("{} (empty file)", clean_rel));
+        }
+        let s = start_line.unwrap_or(1).max(1).min(total);
+        let e = end_line
+            .unwrap_or_else(|| (s + 399).min(total))
+            .max(s)
+            .min(total);
+        let mut out = format!("{} (lines {}-{} of {}):\n", clean_rel, s, e, total);
+        for idx in s..=e {
+            out.push_str(&format!("{:>4}: {}\n", idx, lines[idx - 1]));
+        }
+        Ok(clip_utf8_head_tail(&out, 12_000, 4_000))
+    }
+
+    async fn dev_write_file(&self, project_id: &str, rel_path: &str, content: &str) -> Result<String> {
+        let clean_id = validate_project_id(project_id)?;
+        let clean_rel = sanitize_rel_path(rel_path)?;
+        let proj_dir = format!("{}/{}", self.dev_projects_dir(), clean_id);
+        let full = format!("{}/{}", proj_dir, clean_rel);
+        let _ = self.write_device_file(&full, content.as_bytes()).await?;
+        let perm_cmd = format!(
+            "chmod -R a+rwX {} 2>/dev/null || true",
+            shell_single_quote(&proj_dir)
+        );
+        let _ = self
+            .exec_text(&perm_cmd, self.cfg.transport == TransportMode::Local && self.cfg.use_root)
+            .await;
+        Ok(format!(
+            "Wrote {} ({} bytes, {} lines) in project '{}'.",
+            clean_rel,
+            content.len(),
+            content.lines().count(),
+            clean_id
+        ))
+    }
+
+    async fn dev_edit_file(
+        &self,
+        project_id: &str,
+        rel_path: &str,
+        old_text: &str,
+        new_text: &str,
+        replace_all: bool,
+    ) -> Result<String> {
+        if old_text.is_empty() {
+            return Err(anyhow!(
+                "old_text cannot be empty; use dev_write_file to create or overwrite a file"
+            ));
+        }
+        let clean_id = validate_project_id(project_id)?;
+        let clean_rel = sanitize_rel_path(rel_path)?;
+        let proj_dir = format!("{}/{}", self.dev_projects_dir(), clean_id);
+        let full = format!("{}/{}", proj_dir, clean_rel);
+        let bytes = self.read_device_file(&full).await?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| anyhow!("cannot edit non-UTF-8 file '{}'", clean_rel))?;
+
+        let count = text.matches(old_text).count();
+        if count == 0 {
+            return Err(anyhow!(
+                "old_text not found in '{}' (read the file first to match exact text/whitespace)",
+                clean_rel
+            ));
+        }
+        if count > 1 && !replace_all {
+            return Err(anyhow!(
+                "old_text matched {} times in '{}'; include more surrounding lines or pass replace_all=true",
+                count,
+                clean_rel
+            ));
+        }
+        let updated = if replace_all {
+            text.replace(old_text, new_text)
+        } else {
+            text.replacen(old_text, new_text, 1)
+        };
+        let _ = self.write_device_file(&full, updated.as_bytes()).await?;
+        let perm_cmd = format!(
+            "chmod -R a+rwX {} 2>/dev/null || true",
+            shell_single_quote(&proj_dir)
+        );
+        let _ = self
+            .exec_text(&perm_cmd, self.cfg.transport == TransportMode::Local && self.cfg.use_root)
+            .await;
+        Ok(format!(
+            "Edited '{}' in project '{}' ({} replacement{}).",
+            clean_rel,
+            clean_id,
+            if replace_all { count } else { 1 },
+            if replace_all && count > 1 { "s" } else { "" }
+        ))
+    }
+
+    async fn dev_build_apk(&self, project_id: &str, install: bool, clean: bool) -> Result<String> {
+        let t_total = Instant::now();
+        let clean_id = validate_project_id(project_id)?;
+        let sdk_dir = self.dev_sdk_dir().to_string();
+        let proj_dir = format!("{}/{}", self.dev_projects_dir(), clean_id);
+        let timeout_secs = self.dev_build_timeout_secs();
+
+        let status = self.probe_dev_sdk_status().await?;
+        if !status.ready {
+            return Err(anyhow!(
+                "Dev SDK is not ready at '{}'. Missing: {}. Run dev_install_sdk first.",
+                sdk_dir,
+                status.missing.join(", ")
+            ));
+        }
+
+        let manifest_path = format!("{}/AndroidManifest.xml", proj_dir);
+        let manifest_bytes = self
+            .read_device_file(&manifest_path)
+            .await
+            .with_context(|| format!("missing AndroidManifest.xml in project '{}'", clean_id))?;
+        let manifest_str = String::from_utf8_lossy(&manifest_bytes);
+        let (pkg_opt, min_sdk_opt) = parse_manifest_meta(&manifest_str);
+        let package_name = pkg_opt.unwrap_or_else(|| "unknown.package".to_string());
+        let min_sdk = min_sdk_opt.unwrap_or(29).clamp(21, 36);
+
+        let proj_q = shell_single_quote(&proj_dir);
+        let sdk_q = shell_single_quote(&sdk_dir);
+
+        // Ensure project permissions allow UID 2000 compiler processes to write build outputs
+        let _ = self
+            .exec_text(
+                &format!("mkdir -p {p}/build {p}/dist && chmod -R a+rwX {p}", p = proj_q),
+                self.cfg.transport == TransportMode::Local && self.cfg.use_root,
+            )
+            .await;
+
+        // Stage 1: aapt2 compile & link (incremental via resource + assets stamp)
+        let t1 = Instant::now();
+        let clean_flag = if clean { "1" } else { "0" };
+        let stage1_cmd = format!(
+            "cd {p} && \
+             STAMP=$(find AndroidManifest.xml res assets -type f 2>/dev/null | sort | while read -r f; do st=$(stat -c '%s:%Y' \"$f\" 2>/dev/null || ls -ln \"$f\"); echo \"$f:$st\"; done); \
+             PREV=$(cat build/.res_stamp 2>/dev/null || true); \
+             if [ {clean} = 1 ] || [ ! -s build/base.apk ] || [ ! -d build/gen ] || [ \"$STAMP\" != \"$PREV\" ]; then \
+               rm -rf build/res_flat.zip build/gen build/base.apk && \
+               mkdir -p build/gen build/classes build/dex dist && \
+               {sdk}/bin/aapt2 compile --dir res -o build/res_flat.zip && \
+               ASSETS_FLAG=''; [ -d assets ] && ASSETS_FLAG='-A assets'; \
+               {sdk}/bin/aapt2 link -I {sdk}/lib/android.jar $ASSETS_FLAG --manifest AndroidManifest.xml --java build/gen -o build/base.apk build/res_flat.zip && \
+               printf '%s' \"$STAMP\" > build/.res_stamp && \
+               echo 'AAPT2:RAN'; \
+             else \
+               echo 'AAPT2:CACHED'; \
+             fi",
+            p = proj_q,
+            sdk = sdk_q,
+            clean = clean_flag
+        );
+        let aapt_out = self
+            .exec_text_timeout(&stage1_cmd, false, timeout_secs)
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "Build failed at stage [aapt2]:\n{}",
+                    clip_utf8_head_tail(&e.to_string(), 1200, 6500)
+                )
+            })?;
+        let aapt_cached = aapt_out.contains("AAPT2:CACHED");
+        let aapt_ms = t1.elapsed().as_millis();
+
+        // Stage 2: ECJ compilation on Android ART (includes compileOnly xposed-api-82.jar if installed)
+        let t2 = Instant::now();
+        let ecj_jar = format!("{}/dex/ecj-art.jar", sdk_dir);
+        let ecj_inner = build_art_java_cmd(
+            &sdk_dir,
+            &ecj_jar,
+            "org.eclipse.jdt.internal.compiler.batch.Main",
+            "-source 1.8 -target 1.8 -encoding UTF-8 -proc:none -nowarn -bootclasspath \"$BCP\" $CP_FLAG -d build/classes @build/sources.txt",
+        );
+        let stage2_cmd = format!(
+            "cd {p} && \
+             rm -rf build/classes && mkdir -p build/classes && \
+             find src build/gen -name '*.java' 2>/dev/null | sort > build/sources.txt && \
+             [ -s build/sources.txt ] || {{ echo 'No .java source files found under src/ or build/gen/'; exit 2; }}; \
+             BCP=\"{sdk}/lib/android.jar:{sdk}/lib/core-lambda-stubs.jar\"; \
+             [ -f \"{sdk}/lib/xposed-api-82.jar\" ] && BCP=\"$BCP:{sdk}/lib/xposed-api-82.jar\"; \
+             LIBS=''; for j in libs/*.jar; do [ -f \"$j\" ] && LIBS=\"${{LIBS:+$LIBS:}}$j\"; done; \
+             CP_FLAG=''; [ -n \"$LIBS\" ] && CP_FLAG=\"-classpath $LIBS\"; \
+             {ecj_inner}",
+            p = proj_q,
+            sdk = sdk_dir,
+            ecj_inner = ecj_inner
+        );
+        self.exec_text_timeout(&stage2_cmd, false, timeout_secs)
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "Build failed at stage [ecj]:\n{}",
+                    clip_utf8_head_tail(&e.to_string(), 1200, 6500)
+                )
+            })?;
+        let ecj_ms = t2.elapsed().as_millis();
+
+        // Stage 3: D8 dexing on Android ART (+ optional cached libs/*.jar dexing + compileOnly xposed lib)
+        let t3 = Instant::now();
+        let d8_jar = format!("{}/dex/d8-art.jar", sdk_dir);
+        let xposed_d8_arg = if status.xposed_ready {
+            format!(
+                " --lib {}",
+                shell_single_quote(&format!("{}/lib/xposed-api-82.jar", sdk_dir))
+            )
+        } else {
+            String::new()
+        };
+        let d8_app_inner = build_art_java_cmd(
+            &sdk_dir,
+            &d8_jar,
+            "com.android.tools.r8.D8",
+            &format!(
+                "--min-api {} --thread-count 2 --lib {}/lib/android.jar{} --output build/dex @build/classes.txt",
+                min_sdk,
+                shell_single_quote(&sdk_dir),
+                xposed_d8_arg
+            ),
+        );
+        let d8_deps_inner = build_art_java_cmd(
+            &sdk_dir,
+            &d8_jar,
+            "com.android.tools.r8.D8",
+            &format!(
+                "--min-api {} --thread-count 2 --lib {}/lib/android.jar{} --output build/deps_dex libs/*.jar",
+                min_sdk,
+                shell_single_quote(&sdk_dir),
+                xposed_d8_arg
+            ),
+        );
+        let stage3_cmd = format!(
+            "cd {p} && \
+             rm -rf build/dex && mkdir -p build/dex && \
+             find build/classes -name '*.class' | sort > build/classes.txt && \
+             [ -s build/classes.txt ] || {{ echo 'ecj produced no .class files'; exit 2; }}; \
+             {d8_app_inner} && \
+             if ls libs/*.jar >/dev/null 2>&1; then \
+               DSTAMP=$(ls -l libs/*.jar 2>/dev/null); \
+               DPREV=$(cat build/deps_dex/.stamp 2>/dev/null || true); \
+               if [ {clean} = 1 ] || [ ! -s build/deps_dex/classes.dex ] || [ \"$DSTAMP\" != \"$DPREV\" ]; then \
+                 rm -rf build/deps_dex && mkdir -p build/deps_dex && \
+                 {d8_deps_inner} && \
+                 printf '%s' \"$DSTAMP\" > build/deps_dex/.stamp; \
+               fi; \
+             else \
+               rm -rf build/deps_dex; \
+             fi && \
+             (ls build/dex/classes*.dex build/deps_dex/classes*.dex 2>/dev/null | sort || true)",
+            p = proj_q,
+            clean = clean_flag,
+            d8_app_inner = d8_app_inner,
+            d8_deps_inner = d8_deps_inner
+        );
+        let dex_list_out = self
+            .exec_text_timeout(&stage3_cmd, false, timeout_secs)
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "Build failed at stage [d8]:\n{}",
+                    clip_utf8_head_tail(&e.to_string(), 1200, 6500)
+                )
+            })?;
+        let d8_ms = t3.elapsed().as_millis();
+
+        // Stage 4: Pure-Rust ZIP merge + 4B/4KB zipalign
+        let t4 = Instant::now();
+        let base_apk_path = format!("{}/build/base.apk", proj_dir);
+        let base_bytes = self
+            .read_device_file(&base_apk_path)
+            .await
+            .context("failed to read build/base.apk")?;
+
+        let mut dex_entries: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut dex_idx = 1usize;
+        for line in dex_list_out.lines() {
+            let rel = line.trim();
+            if rel.ends_with(".dex") {
+                let full_dex = format!("{}/{}", proj_dir, rel);
+                let dex_bytes = self
+                    .read_device_file(&full_dex)
+                    .await
+                    .with_context(|| format!("failed to read {}", full_dex))?;
+                let zip_dex_name = if dex_idx == 1 {
+                    "classes.dex".to_string()
+                } else {
+                    format!("classes{}.dex", dex_idx)
+                };
+                dex_entries.push((zip_dex_name, dex_bytes));
+                dex_idx += 1;
+            }
+        }
+        if dex_entries.is_empty() {
+            return Err(anyhow!("Build failed at stage [zip]: d8 produced no .dex files"));
+        }
+
+        let aligned_bytes = merge_apk_with_dex_and_align(&base_bytes, &dex_entries)
+            .context("Build failed at stage [rust-zipalign]")?;
+        let aligned_path = format!("{}/build/aligned.apk", proj_dir);
+        let _ = self.write_device_file(&aligned_path, &aligned_bytes).await?;
+        let _ = self
+            .exec_text(
+                &format!(
+                    "chmod 0666 {} && chmod 0777 {}/dist",
+                    shell_single_quote(&aligned_path),
+                    proj_q
+                ),
+                self.cfg.transport == TransportMode::Local && self.cfg.use_root,
+            )
+            .await;
+        let merge_ms = t4.elapsed().as_millis();
+
+        // Stage 5: APK v2 signing on Android ART
+        let t5 = Instant::now();
+        let signer_jar = format!("{}/dex/apksigner-art.jar", sdk_dir);
+        let out_apk = format!("{}/dist/{}.apk", proj_dir, clean_id);
+        let sign_inner = build_art_java_cmd(
+            &sdk_dir,
+            &signer_jar,
+            "com.android.apksigner.ApkSignerTool",
+            &format!(
+                "sign --ks {sdk}/keys/debug.keystore --ks-type PKCS12 --ks-pass pass:android --key-pass pass:android --v1-signing-enabled true --v2-signing-enabled true --out dist/{id}.apk build/aligned.apk",
+                sdk = shell_single_quote(&sdk_dir),
+                id = clean_id
+            ),
+        );
+        let stage5_cmd = format!(
+            "cd {p} && {sign_inner} && chmod 0644 dist/{id}.apk && wc -c < dist/{id}.apk",
+            p = proj_q,
+            sign_inner = sign_inner,
+            id = clean_id
+        );
+        let apk_sz_out = self
+            .exec_text_timeout(&stage5_cmd, false, timeout_secs)
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "Build failed at stage [apksigner]:\n{}",
+                    clip_utf8_head_tail(&e.to_string(), 1200, 6500)
+                )
+            })?;
+        let apk_bytes = apk_sz_out.trim().lines().last().unwrap_or("0").trim();
+        let sign_ms = t5.elapsed().as_millis();
+
+        // Stage 6: Optional installation
+        let mut install_note = "not requested".to_string();
+        if install {
+            let install_cmd = format!("pm install -r {}", shell_single_quote(&out_apk));
+            let res = match self.exec_text_timeout(&install_cmd, false, 60).await {
+                Ok(out) => Ok(out),
+                Err(_) if self.cfg.use_root => {
+                    self.exec_text_timeout(&install_cmd, true, 60).await
+                }
+                Err(e) => Err(e),
+            };
+            match res {
+                Ok(out) => {
+                    *self.packages_cache.write().await = None;
+                    install_note = format!("installed ({})", out.trim());
+                }
+                Err(e) => {
+                    return Err(anyhow!(
+                        "APK built at {} ({} bytes), but `pm install -r` failed:\n{}",
+                        out_apk,
+                        apk_bytes,
+                        e
+                    ));
+                }
+            }
+        }
+
+        let xposed_note = match self
+            .read_device_file(&format!("{}/assets/xposed_init", proj_dir))
+            .await
+        {
+            Ok(bytes) => {
+                let entry = String::from_utf8_lossy(&bytes).trim().to_string();
+                if entry.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "\n- lsposed_module: true (entry: {})\n- activation: Open LSPosed Manager -> Modules -> enable & tick target scope -> force-stop target app",
+                        entry
+                    )
+                }
+            }
+            Err(_) => String::new(),
+        };
+
+        Ok(format!(
+            "APK build succeeded for '{}' ({}):\n\
+             - apk: {} ({} bytes)\n\
+             - stages: aapt2={}ms ({}), ecj={}ms, d8={}ms ({} dex), zip+align={}ms, sign={}ms\n\
+             - total: {}ms\n\
+             - install: {}{}",
+            clean_id,
+            package_name,
+            out_apk,
+            apk_bytes,
+            aapt_ms,
+            if aapt_cached { "cached" } else { "compiled" },
+            ecj_ms,
+            d8_ms,
+            dex_entries.len(),
+            merge_ms,
+            sign_ms,
+            t_total.elapsed().as_millis(),
+            install_note,
+            xposed_note
+        ))
+    }
+
+    async fn dev_inspect_app(
+        &self,
+        package_name: Option<&str>,
+        mode: Option<&str>,
+    ) -> Result<String> {
+        let m = mode
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "all".to_string());
+        let want_all = m == "all";
+        let want_pkg = want_all || m == "package";
+        let want_ui = want_all || m == "ui";
+        let want_lsp = want_all || m == "lsposed";
+        if !want_pkg && !want_ui && !want_lsp {
+            return Err(anyhow!(
+                "unsupported dev_inspect_app mode '{}' (allowed: all, ui, package, lsposed)",
+                m
+            ));
+        }
+
+        let clean_pkg = package_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(validate_package_name)
+            .transpose()?;
+
+        let mut script = String::new();
+        if let Some(ref pkg) = clean_pkg {
+            script.push_str(&format!("TARGET_PKG={}\n", shell_single_quote(pkg)));
+        } else {
+            script.push_str(
+                r#"TARGET_PKG=$(dumpsys activity activities 2>/dev/null | grep -m 1 -E "topResumedActivity|mResumedActivity" | sed -n 's/.* \([a-zA-Z0-9_.]*\)\/.*/\1/p')
+"#,
+            );
+        }
+
+        if want_pkg {
+            script.push_str(
+                r#"echo "=== [PACKAGE METADATA] ==="
+echo "target_pkg=${TARGET_PKG:-none}"
+if [ -n "$TARGET_PKG" ]; then
+  dumpsys package "$TARGET_PKG" 2>/dev/null | grep -E "versionName=|versionCode=|codePath=|Activity:" | head -n 30
+fi
+"#,
+            );
+        }
+        if want_ui {
+            script.push_str(
+                r#"echo "=== [TOP ACTIVITY & VIEW HIERARCHY] ==="
+dumpsys activity top 2>/dev/null | grep -E "ACTIVITY |View Hierarchy:|android\.widget\.|androidx\.|com\.|id/" | head -n 60
+"#,
+            );
+        }
+        if want_lsp {
+            script.push_str(
+                r#"echo "=== [LSPOSED ENVIRONMENT & RECENT MODULE LOGS] ==="
+for p in /data/adb/modules/zygisk_lsposed/module.prop /data/adb/modules/riru_lsposed/module.prop; do
+  [ -r "$p" ] && echo "--- $p ---" && cat "$p"
+done
+LATEST_LOG=$(ls -t /data/adb/lspd/log/modules_*.log 2>/dev/null | head -n 1)
+if [ -n "$LATEST_LOG" ]; then
+  echo "--- tail $LATEST_LOG ---"
+  tail -n 35 "$LATEST_LOG" 2>/dev/null
+else
+  echo "(no modules_*.log found under /data/adb/lspd/log)"
+fi
+"#,
+            );
+        }
+
+        let out = self.exec_text_timeout(&script, true, 20).await?;
+        Ok(clip_utf8_head_tail(out.trim(), 1200, 7500))
+    }
+
+    async fn virtual_display_status_impl(&self) -> Result<serde_json::Value> {
+        let active_disp = self.active_display_id.load(Ordering::Relaxed);
+        let info = match self.bridge.virtual_display_info().await {
+            Ok(i) => i,
+            Err(_) => self.vdisplay_meta.read().await.clone().unwrap_or(VirtualDisplayInfo {
+                active: false,
+                display_id: 0,
+                width: 0,
+                height: 0,
+                dpi: 0,
+                flags: 0,
+                tier: 0,
+            }),
+        };
+        Ok(serde_json::json!({
+            "ok": true,
+            "active": info.active,
+            "display_id": info.display_id,
+            "width": info.width,
+            "height": info.height,
+            "dpi": info.dpi,
+            "flags": info.flags,
+            "tier": info.tier,
+            "active_display_id": active_disp,
+            "routed_to_virtual": active_disp > 0 && active_disp == info.display_id
+        }))
+    }
+
+    async fn virtual_display_control_impl(
+        &self,
+        operation: &str,
+        width: Option<u32>,
+        height: Option<u32>,
+        dpi: Option<u32>,
+    ) -> Result<serde_json::Value> {
+        let op = operation.trim().to_ascii_lowercase();
+        match op.as_str() {
+            "status" => self.virtual_display_status_impl().await,
+            "create" => {
+                let info = self.bridge.create_virtual_display(width, height, dpi).await?;
+                *self.vdisplay_meta.write().await = Some(info.clone());
+                self.active_display_id.store(info.display_id, Ordering::Relaxed);
+                self.virtual_display_status_impl().await
+            }
+            "use_virtual" => {
+                let cur = self
+                    .bridge
+                    .virtual_display_info()
+                    .await
+                    .ok()
+                    .filter(|i| i.active && i.display_id > 0);
+                let info = match cur {
+                    Some(i) => i,
+                    None => {
+                        let created = self.bridge.create_virtual_display(width, height, dpi).await?;
+                        *self.vdisplay_meta.write().await = Some(created.clone());
+                        created
+                    }
+                };
+                self.active_display_id.store(info.display_id, Ordering::Relaxed);
+                self.virtual_display_status_impl().await
+            }
+            "use_main" => {
+                self.active_display_id.store(0, Ordering::Relaxed);
+                self.virtual_display_status_impl().await
+            }
+            "destroy" => {
+                self.active_display_id.store(0, Ordering::Relaxed);
+                let _ = self.bridge.destroy_virtual_display().await;
+                *self.vdisplay_meta.write().await = None;
+                self.virtual_display_status_impl().await
+            }
+            other => Err(anyhow!(
+                "unsupported virtual_display operation '{}' (allowed: status, create, destroy, use_virtual, use_main)",
+                other
+            )),
+        }
+    }
+
+    async fn run_forensics_impl(
+        &self,
+        focus: &str,
+        package_name: Option<&str>,
+        sample_secs: u32,
+    ) -> Result<String> {
+        let secs = sample_secs.clamp(1, 8);
+        let script = build_forensics_script(focus, package_name, secs)?;
+        let out = self
+            .exec_text_timeout(&script, true, secs as u64 + 25)
+            .await?;
+        Ok(clip_utf8_head_tail(out.trim(), 2000, 9000))
+    }
+
+    async fn dev_read_logcat(
+        &self,
+        package_name: Option<&str>,
+        tag: Option<&str>,
+        errors_only: bool,
+        lines: Option<u32>,
+    ) -> Result<String> {
+        let count = lines.unwrap_or(120).clamp(10, 500);
+        let cmd = if let Some(pkg) = package_name.map(str::trim).filter(|s| !s.is_empty()) {
+            let clean_pkg = validate_package_name(pkg)?;
+            let pkg_q = shell_single_quote(&clean_pkg);
+            if errors_only {
+                format!(
+                    "PID=$(pidof -s {p} 2>/dev/null || true); \
+                     if [ -n \"$PID\" ]; then logcat -d --pid=\"$PID\" -t {n} *:E; \
+                     else logcat -d -t {n} *:E; fi",
+                    p = pkg_q,
+                    n = count
+                )
+            } else {
+                format!(
+                    "PID=$(pidof -s {p} 2>/dev/null || true); \
+                     if [ -n \"$PID\" ]; then logcat -d --pid=\"$PID\" -t {n}; \
+                     else logcat -d -t {n} AndroidRuntime:E System.err:W *:S; fi",
+                    p = pkg_q,
+                    n = count
+                )
+            }
+        } else if let Some(t) = tag.map(str::trim).filter(|s| !s.is_empty()) {
+            if !t
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                return Err(anyhow!("invalid logcat tag '{}'", t));
+            }
+            let level = if errors_only { "E" } else { "V" };
+            format!(
+                "logcat -d -t {n} -s {tag}:{lvl}",
+                n = count,
+                tag = shell_single_quote(t),
+                lvl = level
+            )
+        } else if errors_only {
+            format!("logcat -d -t {n} *:E", n = count)
+        } else {
+            format!("logcat -d -t {n}", n = count)
+        };
+
+        let out = self.exec_text_timeout(&cmd, false, 15).await?;
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            Ok("(logcat buffer empty for filter)".to_string())
+        } else {
+            Ok(clip_utf8_head_tail(trimmed, 500, 6500))
+        }
+    }
+
     async fn launch_package(&self, pkg: &str, known_activity: Option<&str>) -> Result<()> {
+        let disp_id = self.active_display_id.load(Ordering::Relaxed);
+        let disp_flag = if disp_id > 0 {
+            format!("--display {} ", disp_id)
+        } else {
+            String::new()
+        };
+
         if let Some(comp) = known_activity.filter(|s| s.contains('/')) {
             let cmd = format!(
-                "am start -W -n {} >/dev/null 2>&1",
+                "am start {}-W -n {} >/dev/null 2>&1",
+                disp_flag,
                 shell_single_quote(comp)
             );
-            if self.exec_text(&cmd, false).await.is_ok() {
+            if self.exec_text(&cmd, disp_id > 0).await.is_ok() {
                 return Ok(());
             }
         }
@@ -540,16 +1722,41 @@ impl ShellDeviceBackend {
             let comp = resolved.trim();
             if comp.contains('/') && !comp.contains(' ') && !comp.contains("No activity") {
                 let start_cmd = format!(
-                    "am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n {} >/dev/null 2>&1",
+                    "am start {}-W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n {} >/dev/null 2>&1",
+                    disp_flag,
                     shell_single_quote(comp)
                 );
-                if self.exec_text(&start_cmd, false).await.is_ok() {
+                if self.exec_text(&start_cmd, disp_id > 0).await.is_ok() {
                     return Ok(());
                 }
             }
         }
 
-        // Fallback to monkey
+        if disp_id > 0 {
+            // Try DeviceBridge app list to locate launcher component; monkey does not target virtual displays
+            if let Ok(apps) = self.bridge.list_apps().await {
+                if let Some(comp) = apps
+                    .into_iter()
+                    .find(|a| a.package == pkg)
+                    .and_then(|a| a.launcher_activity)
+                {
+                    let start_cmd = format!(
+                        "am start --display {} -W -n {} >/dev/null 2>&1",
+                        disp_id,
+                        shell_single_quote(&comp)
+                    );
+                    self.exec_text(&start_cmd, true).await?;
+                    return Ok(());
+                }
+            }
+            return Err(anyhow!(
+                "could not resolve launcher activity for '{}' on virtual display #{}",
+                pkg,
+                disp_id
+            ));
+        }
+
+        // Fallback to monkey on main display
         let monkey_cmd = format!(
             "monkey -p {} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1",
             shell_single_quote(pkg)
@@ -563,6 +1770,56 @@ impl ShellDeviceBackend {
 impl DeviceBackend for ShellDeviceBackend {
     async fn update_runtime_config(&self, github_proxy: Option<String>) {
         *self.github_proxy.write().await = github_proxy.filter(|s| !s.trim().is_empty());
+    }
+
+    async fn dev_sdk_status(&self) -> Result<serde_json::Value> {
+        let report = self.probe_dev_sdk_status().await?;
+        let mut val = serde_json::to_value(report)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+        }
+        Ok(val)
+    }
+
+    async fn active_display_id(&self) -> u32 {
+        self.active_display_id.load(Ordering::Relaxed)
+    }
+
+    async fn set_active_display_id(&self, display_id: u32) -> Result<()> {
+        self.active_display_id.store(display_id, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn virtual_display_status(&self) -> Result<serde_json::Value> {
+        self.virtual_display_status_impl().await
+    }
+
+    async fn virtual_display_control(
+        &self,
+        operation: &str,
+        width: Option<u32>,
+        height: Option<u32>,
+        dpi: Option<u32>,
+    ) -> Result<serde_json::Value> {
+        self.virtual_display_control_impl(operation, width, height, dpi)
+            .await
+    }
+
+    async fn virtual_display_screenshot(&self) -> Result<(Vec<u8>, String)> {
+        let info = self.bridge.virtual_display_info().await?;
+        if !info.active || info.display_id == 0 {
+            return Err(anyhow!("virtual display is not active"));
+        }
+        self.bridge.screenshot_on_display(80, info.display_id).await
+    }
+
+    async fn run_forensics(
+        &self,
+        focus: &str,
+        package_name: Option<&str>,
+        sample_secs: u32,
+    ) -> Result<String> {
+        self.run_forensics_impl(focus, package_name, sample_secs).await
     }
 
     async fn device_info(&self) -> Result<DeviceInfo> {
@@ -606,6 +1863,7 @@ impl DeviceBackend for ShellDeviceBackend {
         };
 
         let dex_bridge_active = self.bridge.is_connected().await;
+        let active_display_id = self.active_display_id.load(Ordering::Relaxed);
 
         Ok(DeviceInfo {
             model,
@@ -616,6 +1874,7 @@ impl DeviceBackend for ShellDeviceBackend {
             is_root_available,
             transport: format!("{:?}", self.cfg.transport).to_lowercase(),
             dex_bridge_active,
+            active_display_id,
         })
     }
 
@@ -633,6 +1892,67 @@ impl DeviceBackend for ShellDeviceBackend {
 
     async fn observe(&self, capture_screenshot: bool) -> Result<UiSnapshot> {
         let t0 = Instant::now();
+        let disp_id = self.active_display_id.load(Ordering::Relaxed);
+
+        if disp_id > 0 {
+            let act_cmd = format!(
+                "dumpsys activity activities 2>/dev/null | grep -A 8 -E 'Display #{}' | grep -m 2 -E 'topResumedActivity|mResumedActivity|ResumedActivity'",
+                disp_id
+            );
+            let (ui_res, ss_res, act_res) = tokio::join!(
+                self.bridge.dump_ui_on_display(disp_id),
+                async {
+                    if capture_screenshot {
+                        self.bridge.screenshot_on_display(78, disp_id).await.ok()
+                    } else {
+                        None
+                    }
+                },
+                self.exec_text(&act_cmd, false)
+            );
+            let (xml, bridge_pkg, bridge_disp) = ui_res?;
+            let raw_screen = bridge_disp
+                .as_ref()
+                .map(|d| d.screen)
+                .unwrap_or_default();
+            let act_text = act_res.unwrap_or_default();
+            let (mut fg_pkg, fg_act) = parse_foreground(&act_text, "");
+            if fg_pkg == "unknown" {
+                if let Some(bp) = bridge_pkg {
+                    fg_pkg = bp;
+                } else {
+                    fg_pkg = "virtual_display".to_string();
+                }
+            }
+            let parsed = parse_ui_xml_with_meta(
+                &xml,
+                &UiTreeOptions {
+                    max_nodes: 150,
+                    screen: raw_screen,
+                },
+            )?;
+            let rotation = bridge_disp.as_ref().map(|d| d.rotation).unwrap_or(0);
+            let state_hash = compute_state_hash(&fg_pkg, &fg_act, &parsed.nodes);
+            let (screenshot_png, screenshot_mime) = match ss_res {
+                Some((b, m)) => (Some(b), Some(m)),
+                None => (None, None),
+            };
+            return Ok(UiSnapshot {
+                foreground_package: fg_pkg,
+                foreground_activity: fg_act,
+                screen: raw_screen,
+                display_id: disp_id,
+                rotation,
+                screen_on: true,
+                screen_locked: false,
+                keyboard_visible: false,
+                nodes: parsed.nodes,
+                state_hash,
+                capture_ms: t0.elapsed().as_millis() as u64,
+                screenshot_png,
+                screenshot_mime,
+            });
+        }
 
         let meta_cmd = concat!(
             "wm size; echo '---MH---'; ",
@@ -715,6 +2035,7 @@ impl DeviceBackend for ShellDeviceBackend {
                 foreground_package: fg_pkg,
                 foreground_activity: fg_act,
                 screen: effective_screen,
+                display_id: 0,
                 rotation,
                 screen_on,
                 screen_locked,
@@ -776,6 +2097,7 @@ impl DeviceBackend for ShellDeviceBackend {
             foreground_package: fg_pkg,
             foreground_activity: fg_act,
             screen: parsed.effective_screen,
+            display_id: 0,
             rotation: parsed.rotation,
             screen_on,
             screen_locked,
@@ -789,6 +2111,8 @@ impl DeviceBackend for ShellDeviceBackend {
     }
 
     async fn execute_action(&self, action: &GuiAction, snap: &UiSnapshot) -> Result<String> {
+        let disp_id = self.active_display_id.load(Ordering::Relaxed);
+        let inp = self.input_prefix();
         match action {
             GuiAction::LaunchApp { query } => {
                 let (installed, labeled) = self.get_cached_apps(false).await?;
@@ -805,26 +2129,46 @@ impl DeviceBackend for ShellDeviceBackend {
                     }
                 };
                 self.launch_package(&pkg, act.as_deref()).await?;
-                Ok(format!("launched app {} (query: '{}')", pkg, query))
+                Ok(format!(
+                    "launched app {} (query: '{}', display={})",
+                    pkg,
+                    query,
+                    if disp_id > 0 {
+                        format!(" #{}", disp_id)
+                    } else {
+                        " main".to_string()
+                    }
+                ))
             }
             GuiAction::OpenUri { uri } => {
+                let disp_flag = if disp_id > 0 {
+                    format!("--display {} ", disp_id)
+                } else {
+                    String::new()
+                };
                 let cmd = format!(
-                    "am start -a android.intent.action.VIEW -d {}",
+                    "am start {}-a android.intent.action.VIEW -d {}",
+                    disp_flag,
                     shell_single_quote(uri)
                 );
-                self.exec_text(&cmd, false).await?;
+                self.exec_text(&cmd, disp_id > 0).await?;
                 Ok(format!("opened URI {}", uri))
             }
             GuiAction::Tap { element_id, x, y } => {
                 let (px, py, desc) = resolve_target_point(snap, *element_id, *x, *y)?;
-                let cmd = format!("input tap {} {}", px, py);
-                self.exec_text(&cmd, false).await?;
+                let cmd = format!("{} tap {} {}", inp, px, py);
+                self.exec_text(&cmd, disp_id > 0).await?;
                 Ok(format!("tapped ({}, {}) {}", px, py, desc))
             }
             GuiAction::DoubleTap { element_id, x, y } => {
                 let (px, py, desc) = resolve_target_point(snap, *element_id, *x, *y)?;
-                let cmd = format!("input tap {x} {y} && sleep 0.08 && input tap {x} {y}", x = px, y = py);
-                self.exec_text(&cmd, false).await?;
+                let cmd = format!(
+                    "{inp} tap {x} {y} && sleep 0.08 && {inp} tap {x} {y}",
+                    inp = inp,
+                    x = px,
+                    y = py
+                );
+                self.exec_text(&cmd, disp_id > 0).await?;
                 Ok(format!("double-tapped ({}, {}) {}", px, py, desc))
             }
             GuiAction::LongPress {
@@ -835,8 +2179,8 @@ impl DeviceBackend for ShellDeviceBackend {
             } => {
                 let (px, py, desc) = resolve_target_point(snap, *element_id, *x, *y)?;
                 let dur = duration_ms.unwrap_or(700).clamp(300, 3000);
-                let cmd = format!("input swipe {} {} {} {} {}", px, py, px, py, dur);
-                self.exec_text(&cmd, false).await?;
+                let cmd = format!("{} swipe {} {} {} {} {}", inp, px, py, px, py, dur);
+                self.exec_text(&cmd, disp_id > 0).await?;
                 Ok(format!("long-pressed ({}, {}) for {}ms {}", px, py, dur, desc))
             }
             GuiAction::Swipe {
@@ -849,8 +2193,8 @@ impl DeviceBackend for ShellDeviceBackend {
                 let (px1, py1) = snap.norm_to_pixel(*x1, *y1);
                 let (px2, py2) = snap.norm_to_pixel(*x2, *y2);
                 let dur = duration_ms.unwrap_or(320).clamp(80, 2500);
-                let cmd = format!("input swipe {} {} {} {} {}", px1, py1, px2, py2, dur);
-                self.exec_text(&cmd, false).await?;
+                let cmd = format!("{} swipe {} {} {} {} {}", inp, px1, py1, px2, py2, dur);
+                self.exec_text(&cmd, disp_id > 0).await?;
                 Ok(format!(
                     "swiped ({},{}) -> ({},{}) in {}ms",
                     px1, py1, px2, py2, dur
@@ -884,8 +2228,8 @@ impl DeviceBackend for ShellDeviceBackend {
                     "left" => (cx - dx, cy, cx + dx, cy),  // reveal content to left
                     other => return Err(anyhow!("invalid scroll direction '{}'", other)),
                 };
-                let cmd = format!("input swipe {} {} {} {} 320", x1, y1, x2, y2);
-                self.exec_text(&cmd, false).await?;
+                let cmd = format!("{} swipe {} {} {} {} 320", inp, x1, y1, x2, y2);
+                self.exec_text(&cmd, disp_id > 0).await?;
                 Ok(format!(
                     "scrolled {} ({},{}) -> ({},{})",
                     dir, x1, y1, x2, y2
@@ -897,8 +2241,8 @@ impl DeviceBackend for ShellDeviceBackend {
                 press_enter,
             } => self.type_text_impl(text, *clear_first, *press_enter).await,
             GuiAction::PressKey { key } => {
-                let cmd = format!("input keyevent {}", key.keycode());
-                self.exec_text(&cmd, false).await?;
+                let cmd = format!("{} keyevent {}", inp, key.keycode());
+                self.exec_text(&cmd, disp_id > 0).await?;
                 Ok(format!("pressed {:?}", key))
             }
             GuiAction::WakeScreen => {
@@ -1072,6 +2416,144 @@ impl DeviceBackend for ShellDeviceBackend {
             | GuiAction::RecordSkillLesson { .. } => {
                 Ok("skill actions are handled by mh-core AgentRunner".to_string())
             }
+            GuiAction::DevSdkStatus => {
+                let st = self.probe_dev_sdk_status().await?;
+                let comps: Vec<String> = st
+                    .components
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "  - {}: {} ({} bytes)",
+                            c.name,
+                            if c.present { "OK" } else { "MISSING" },
+                            c.size_bytes
+                        )
+                    })
+                    .collect();
+                Ok(format!(
+                    "Dev SDK Status:\n- sdk_dir: {}\n- projects_dir: {}\n- ready: {}\n- xposed_ready: {}\n- art_runtime: {}\n- components:\n{}\n- missing: {}\n- projects: {}",
+                    st.sdk_dir,
+                    st.projects_dir,
+                    st.ready,
+                    st.xposed_ready,
+                    st.art_runtime.as_deref().unwrap_or("none"),
+                    comps.join("\n"),
+                    if st.missing.is_empty() {
+                        "none".to_string()
+                    } else {
+                        st.missing.join(", ")
+                    },
+                    if st.projects.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        st.projects.join(", ")
+                    }
+                ))
+            }
+            GuiAction::DevInstallSdk {
+                repo,
+                asset_pattern,
+                local_archive,
+            } => {
+                self.dev_install_sdk(
+                    repo.as_deref(),
+                    asset_pattern.as_deref(),
+                    local_archive.as_deref(),
+                )
+                .await
+            }
+            GuiAction::DevInitProject {
+                project_id,
+                app_name,
+                package_name,
+                min_sdk,
+                target_sdk,
+                template,
+                target_packages,
+                description,
+            } => {
+                self.dev_init_project(
+                    project_id,
+                    app_name,
+                    package_name,
+                    *min_sdk,
+                    *target_sdk,
+                    template.as_deref(),
+                    target_packages,
+                    description.as_deref(),
+                )
+                .await
+            }
+            GuiAction::DevListFiles {
+                project_id,
+                include_build,
+            } => self.dev_list_files(project_id.as_deref(), *include_build).await,
+            GuiAction::DevReadFile {
+                project_id,
+                path,
+                start_line,
+                end_line,
+            } => {
+                self.dev_read_file(project_id, path, *start_line, *end_line)
+                    .await
+            }
+            GuiAction::DevWriteFile {
+                project_id,
+                path,
+                content,
+            } => self.dev_write_file(project_id, path, content).await,
+            GuiAction::DevEditFile {
+                project_id,
+                path,
+                old_text,
+                new_text,
+                replace_all,
+            } => {
+                self.dev_edit_file(project_id, path, old_text, new_text, *replace_all)
+                    .await
+            }
+            GuiAction::DevBuildApk {
+                project_id,
+                install,
+                clean,
+            } => self.dev_build_apk(project_id, *install, *clean).await,
+            GuiAction::DevReadLogcat {
+                package_name,
+                tag,
+                errors_only,
+                lines,
+            } => {
+                self.dev_read_logcat(
+                    package_name.as_deref(),
+                    tag.as_deref(),
+                    *errors_only,
+                    *lines,
+                )
+                .await
+            }
+            GuiAction::DevInspectApp { package_name, mode } => {
+                self.dev_inspect_app(package_name.as_deref(), mode.as_deref())
+                    .await
+            }
+            GuiAction::VirtualDisplay {
+                operation,
+                width,
+                height,
+                dpi,
+            } => {
+                let v = self
+                    .virtual_display_control_impl(operation, *width, *height, *dpi)
+                    .await?;
+                Ok(serde_json::to_string_pretty(&v)?)
+            }
+            GuiAction::ProbeForensics {
+                focus,
+                package_name,
+                sample_secs,
+            } => {
+                self.run_forensics_impl(focus, package_name.as_deref(), sample_secs.unwrap_or(3))
+                    .await
+            }
             GuiAction::AskUser { reason } => Ok(format!("asked user: {}", reason)),
             GuiAction::Done { summary } => Ok(format!("done: {}", summary)),
             GuiAction::Fail { reason } => Ok(format!("failed: {}", reason)),
@@ -1190,5 +2672,285 @@ mod tests {
     #[test]
     fn quotes_shell_strings_safely() {
         assert_eq!(shell_single_quote("it's ok"), "'it'\\''s ok'");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires physical ADB device with /data/local/tmp/mh-sdk installed"]
+    async fn adb_live_dev_smoke_test() {
+        let serial = std::env::var("MH_ADB_SMOKE_SERIAL").ok();
+        let adb_path = std::env::var("ADB_PATH")
+            .unwrap_or_else(|_| "/Users/yunhe/Library/Android/sdk/platform-tools/adb".to_string());
+        let cfg = DeviceConfig {
+            transport: TransportMode::Adb,
+            serial,
+            adb_path,
+            use_root: true,
+            ..Default::default()
+        };
+        let backend = ShellDeviceBackend::new(cfg);
+        let empty_snap = UiSnapshot::empty_unavailable("smoke");
+
+        // Pre-clean
+        let _ = backend
+            .exec_text("pm uninstall com.minharness.smoke >/dev/null 2>&1 || true; rm -rf /data/local/tmp/mh-projects/mh_smoke", false)
+            .await;
+
+        let st = backend.dev_sdk_status().await.expect("dev_sdk_status");
+        println!("SDK Status: {}", serde_json::to_string_pretty(&st).unwrap());
+        assert_eq!(st["ready"], true, "SDK not ready: {}", st);
+
+        let init_out = backend
+            .execute_action(
+                &GuiAction::DevInitProject {
+                    project_id: "mh_smoke".into(),
+                    app_name: "MH Smoke".into(),
+                    package_name: "com.minharness.smoke".into(),
+                    min_sdk: Some(29),
+                    target_sdk: Some(35),
+                    template: None,
+                    target_packages: vec![],
+                    description: None,
+                },
+                &empty_snap,
+            )
+            .await
+            .expect("DevInitProject");
+        println!("{}", init_out);
+
+        let build_out = backend
+            .execute_action(
+                &GuiAction::DevBuildApk {
+                    project_id: "mh_smoke".into(),
+                    install: true,
+                    clean: true,
+                },
+                &empty_snap,
+            )
+            .await
+            .expect("DevBuildApk");
+        println!("{}", build_out);
+        assert!(build_out.contains("installed (Success)"), "unexpected install output: {}", build_out);
+
+        // Verify APK signature directly on Android 16 ART
+        let verify_cmd = build_art_java_cmd(
+            "/data/local/tmp/mh-sdk",
+            "/data/local/tmp/mh-sdk/dex/apksigner-art.jar",
+            "com.android.apksigner.ApkSignerTool",
+            "verify --verbose /data/local/tmp/mh-projects/mh_smoke/dist/mh_smoke.apk",
+        );
+        let verify_out = backend.exec_text_timeout(&verify_cmd, false, 30).await.expect("apksigner verify on device");
+        println!("On-device apksigner verify:\n{}", verify_out);
+        assert!(verify_out.contains("Verifies"));
+
+        let launch_out = backend
+            .execute_action(
+                &GuiAction::LaunchApp {
+                    query: "com.minharness.smoke".into(),
+                },
+                &empty_snap,
+            )
+            .await
+            .expect("LaunchApp");
+        println!("{}", launch_out);
+        sleep(Duration::from_millis(1200)).await;
+
+        let logcat_out = backend
+            .execute_action(
+                &GuiAction::DevReadLogcat {
+                    package_name: Some("com.minharness.smoke".into()),
+                    tag: None,
+                    errors_only: true,
+                    lines: Some(60),
+                },
+                &empty_snap,
+            )
+            .await
+            .expect("DevReadLogcat");
+        println!("Logcat errors check:\n{}", logcat_out);
+        assert!(!logcat_out.contains("FATAL EXCEPTION"));
+
+        // Cleanup temporary smoke app & project
+        let _ = backend
+            .exec_text("am force-stop com.minharness.smoke >/dev/null 2>&1 || true; pm uninstall com.minharness.smoke >/dev/null 2>&1 || true; rm -rf /data/local/tmp/mh-projects/mh_smoke", false)
+            .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires physical ADB device with MinHarness APK + root"]
+    async fn adb_live_vdisplay_smoke_test() {
+        let serial = std::env::var("MH_ADB_SMOKE_SERIAL").ok();
+        let adb_path = std::env::var("ADB_PATH")
+            .unwrap_or_else(|_| "/Users/yunhe/Library/Android/sdk/platform-tools/adb".to_string());
+        let cfg = DeviceConfig {
+            transport: TransportMode::Adb,
+            serial,
+            adb_path,
+            use_root: true,
+            ..Default::default()
+        };
+        let backend = ShellDeviceBackend::new(cfg);
+
+        let created = backend
+            .virtual_display_control("create", Some(1080), Some(2400), Some(420))
+            .await
+            .expect("vdisplay create");
+        println!("vdisplay created: {}", serde_json::to_string_pretty(&created).unwrap());
+        let disp_id = created["display_id"].as_u64().unwrap_or(0) as u32;
+        assert!(disp_id > 0, "expected display_id > 0, got {}", created);
+        assert_eq!(created["active"], true);
+
+        let empty_snap = UiSnapshot::empty_unavailable("vdisplay");
+        let launch_out = backend
+            .execute_action(
+                &GuiAction::LaunchApp {
+                    query: "com.android.settings".into(),
+                },
+                &empty_snap,
+            )
+            .await
+            .expect("launch settings on virtual display");
+        println!("launch_out: {}", launch_out);
+        sleep(Duration::from_millis(1600)).await;
+
+        let snap = backend.observe(true).await.expect("observe virtual display");
+        println!(
+            "vdisplay snap: display_id={} pkg={} nodes={} ss_bytes={}",
+            snap.display_id,
+            snap.foreground_package,
+            snap.nodes.len(),
+            snap.screenshot_png.as_ref().map(|b| b.len()).unwrap_or(0)
+        );
+        assert_eq!(snap.display_id, disp_id);
+        assert!(!snap.nodes.is_empty(), "expected UI nodes on virtual display");
+        let ss = snap
+            .screenshot_png
+            .as_ref()
+            .expect("expected virtual display screenshot");
+        assert!(ss.len() > 2 && ss[0] == 0xFF && ss[1] == 0xD8, "expected JPEG screenshot");
+
+        let scroll_out = backend
+            .execute_action(
+                &GuiAction::ScrollElement {
+                    element_id: None,
+                    direction: "down".into(),
+                    amount: Some(0.5),
+                },
+                &snap,
+            )
+            .await
+            .expect("scroll on virtual display");
+        println!("vdisplay scroll_out: {}", scroll_out);
+
+        let destroyed = backend
+            .virtual_display_control("destroy", None, None, None)
+            .await
+            .expect("vdisplay destroy");
+        assert_eq!(destroyed["active"], false);
+        assert_eq!(backend.active_display_id().await, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires physical ADB device with /data/local/tmp/mh-sdk (xposed-api-82.jar)"]
+    async fn adb_live_lsposed_smoke_test() {
+        let serial = std::env::var("MH_ADB_SMOKE_SERIAL").ok();
+        let adb_path = std::env::var("ADB_PATH")
+            .unwrap_or_else(|_| "/Users/yunhe/Library/Android/sdk/platform-tools/adb".to_string());
+        let cfg = DeviceConfig {
+            transport: TransportMode::Adb,
+            serial,
+            adb_path,
+            use_root: true,
+            ..Default::default()
+        };
+        let backend = ShellDeviceBackend::new(cfg);
+        let empty_snap = UiSnapshot::empty_unavailable("lsposed");
+
+        let _ = backend
+            .exec_text("rm -rf /data/local/tmp/mh-projects/mh_lsp_smoke", false)
+            .await;
+
+        let st = backend.dev_sdk_status().await.expect("dev_sdk_status");
+        assert_eq!(st["ready"], true, "SDK not ready: {}", st);
+        assert_eq!(st["xposed_ready"], true, "xposed-api-82.jar missing: {}", st);
+
+        let init_out = backend
+            .execute_action(
+                &GuiAction::DevInitProject {
+                    project_id: "mh_lsp_smoke".into(),
+                    app_name: "MH LSP Smoke".into(),
+                    package_name: "com.minharness.lsp.smoke".into(),
+                    min_sdk: Some(29),
+                    target_sdk: Some(35),
+                    template: Some("lsposed".into()),
+                    target_packages: vec!["com.android.settings".into()],
+                    description: Some("Smoke test LSPosed module".into()),
+                },
+                &empty_snap,
+            )
+            .await
+            .expect("DevInitProject lsposed");
+        println!("{}", init_out);
+
+        let build_out = backend
+            .execute_action(
+                &GuiAction::DevBuildApk {
+                    project_id: "mh_lsp_smoke".into(),
+                    install: false,
+                    clean: true,
+                },
+                &empty_snap,
+            )
+            .await
+            .expect("DevBuildApk lsposed");
+        println!("{}", build_out);
+        assert!(build_out.contains("lsposed_module: true"));
+
+        let zip_list = backend
+            .exec_text("unzip -l /data/local/tmp/mh-projects/mh_lsp_smoke/dist/mh_lsp_smoke.apk", false)
+            .await
+            .expect("unzip -l");
+        assert!(zip_list.contains("assets/xposed_init"), "missing assets/xposed_init:\n{}", zip_list);
+
+        let verify_cmd = build_art_java_cmd(
+            "/data/local/tmp/mh-sdk",
+            "/data/local/tmp/mh-sdk/dex/apksigner-art.jar",
+            "com.android.apksigner.ApkSignerTool",
+            "verify --verbose /data/local/tmp/mh-projects/mh_lsp_smoke/dist/mh_lsp_smoke.apk",
+        );
+        let verify_out = backend.exec_text_timeout(&verify_cmd, false, 30).await.expect("apksigner verify");
+        assert!(verify_out.contains("Verifies"), "verify failed: {}", verify_out);
+
+        // Confirm HookEntry.java was compiled and Xposed API stubs were compileOnly (not bundled into classes.dex)
+        let hook_grep = backend
+            .exec_text("unzip -p /data/local/tmp/mh-projects/mh_lsp_smoke/dist/mh_lsp_smoke.apk classes.dex | strings | grep -c 'HookEntry\\.java' || true", false)
+            .await
+            .expect("check HookEntry compiled into classes.dex");
+        assert!(
+            hook_grep.trim().parse::<u32>().unwrap_or(0) >= 1,
+            "HookEntry.java should be present in classes.dex, got '{}'",
+            hook_grep.trim()
+        );
+        let dex_grep = backend
+            .exec_text("unzip -p /data/local/tmp/mh-projects/mh_lsp_smoke/dist/mh_lsp_smoke.apk classes.dex | strings | grep -cE 'XposedHelpers\\.java|XposedBridge\\.java' || true", false)
+            .await
+            .expect("check compileOnly");
+        assert_eq!(dex_grep.trim(), "0", "Xposed API stubs should not be bundled in classes.dex");
+
+        let inspect_out = backend
+            .execute_action(
+                &GuiAction::DevInspectApp {
+                    package_name: Some("com.android.settings".into()),
+                    mode: Some("all".into()),
+                },
+                &empty_snap,
+            )
+            .await
+            .expect("DevInspectApp");
+        println!("DevInspectApp:\n{}", inspect_out);
+        assert!(inspect_out.contains("com.android.settings"));
+
+        let _ = backend
+            .exec_text("rm -rf /data/local/tmp/mh-projects/mh_lsp_smoke", false)
+            .await;
     }
 }

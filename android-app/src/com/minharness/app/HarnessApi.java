@@ -54,6 +54,54 @@ public final class HarnessApi {
         return getJson("/api/device", 8000);
     }
 
+    public static JSONObject getDevStatus() throws Exception {
+        return getJson("/api/dev/status", 6000);
+    }
+
+    public static JSONObject getVirtualDisplay() throws Exception {
+        return getJson("/api/vdisplay", 4000);
+    }
+
+    public static JSONObject controlVirtualDisplay(String operation, Integer width, Integer height, Integer dpi) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("operation", operation);
+        if (width != null) body.put("width", width);
+        if (height != null) body.put("height", height);
+        if (dpi != null) body.put("dpi", dpi);
+        return postJson("/api/vdisplay", body, 8000);
+    }
+
+    public static Bitmap fetchVirtualDisplayScreenshot() {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(DaemonManager.BASE_URL + "/api/vdisplay/screenshot").openConnection();
+            attachAuth(conn);
+            conn.setConnectTimeout(3000);
+            conn.setReadTimeout(6000);
+            if (conn.getResponseCode() != 200) return null;
+            byte[] bytes = readAllBytes(conn.getInputStream());
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    public static JSONObject runForensics(String focus, String packageName, int sampleSecs) throws Exception {
+        StringBuilder path = new StringBuilder("/api/forensics?focus=");
+        path.append(URLEncoder.encode(focus != null ? focus : "all", "UTF-8"));
+        path.append("&sample_secs=").append(Math.max(1, Math.min(8, sampleSecs)));
+        if (packageName != null && !packageName.trim().isEmpty()) {
+            path.append("&package_name=").append(URLEncoder.encode(packageName.trim(), "UTF-8"));
+        }
+        return getJson(path.toString(), 25000);
+    }
+
+    public static JSONObject getMcpInfo() throws Exception {
+        return getJson("/api/mcp/info", 4000);
+    }
+
     public static JSONObject getStatus() throws Exception {
         return getJson("/api/status", 3000);
     }
@@ -156,7 +204,7 @@ public final class HarnessApi {
     }
 
     public static JSONObject saveProvider(JSONObject payload) throws Exception {
-        return postJson("/api/providers", payload, 6000);
+        return postJson("/api/providers", payload, 12000);
     }
 
     public static JSONObject deleteProvider(String id) throws Exception {
@@ -177,12 +225,22 @@ public final class HarnessApi {
         if (rawJson != null && !rawJson.trim().isEmpty()) body.put("raw_json", rawJson.trim());
         if (authPath != null && !authPath.trim().isEmpty()) body.put("auth_path", authPath.trim());
         body.put("set_active", setActive);
-        return postJson("/api/providers/codex/import", body, 8000);
+        return postJson("/api/providers/codex/import", body, 14000);
     }
 
     public static JSONObject fetchProviderModels(String providerId) throws Exception {
+        return fetchProviderModels(providerId, null);
+    }
+
+    public static JSONObject fetchProviderModels(String providerId, JSONObject overridesOrNull) throws Exception {
         String enc = URLEncoder.encode(providerId, "UTF-8");
-        return postJson("/api/providers/" + enc + "/models", new JSONObject(), 20000);
+        JSONObject body = overridesOrNull != null ? overridesOrNull : new JSONObject();
+        return postJson("/api/providers/" + enc + "/models", body, 20000);
+    }
+
+    public static JSONObject resetProviderModels(String providerId) throws Exception {
+        String enc = URLEncoder.encode(providerId, "UTF-8");
+        return postJson("/api/providers/" + enc + "/reset-models", new JSONObject(), 5000);
     }
 
     // === Skill Workshop & Cultivation APIs ===
@@ -264,6 +322,35 @@ public final class HarnessApi {
         String skillId,
         String practiceSkillId
     ) throws Exception {
+        return startTask(task, providerId, model, mode, reasoningEffort, continueSessionId, skillId, practiceSkillId, null);
+    }
+
+    public static JSONObject startTask(
+        String task,
+        String providerId,
+        String model,
+        String mode,
+        String reasoningEffort,
+        String continueSessionId,
+        String skillId,
+        String practiceSkillId,
+        Integer maxSteps
+    ) throws Exception {
+        return startTask(task, providerId, model, mode, reasoningEffort, continueSessionId, skillId, practiceSkillId, maxSteps, null);
+    }
+
+    public static JSONObject startTask(
+        String task,
+        String providerId,
+        String model,
+        String mode,
+        String reasoningEffort,
+        String continueSessionId,
+        String skillId,
+        String practiceSkillId,
+        Integer maxSteps,
+        Boolean virtualDisplay
+    ) throws Exception {
         JSONObject body = new JSONObject();
         body.put("task", task);
         if (continueSessionId != null && !continueSessionId.trim().isEmpty()) {
@@ -280,6 +367,12 @@ public final class HarnessApi {
         }
         if (practiceSkillId != null && !practiceSkillId.trim().isEmpty()) {
             body.put("practice_skill_id", practiceSkillId.trim());
+        }
+        if (maxSteps != null) {
+            body.put("max_steps", maxSteps);
+        }
+        if (virtualDisplay != null && virtualDisplay) {
+            body.put("virtual_display", true);
         }
         return postJson("/api/tasks", body, 5000);
     }

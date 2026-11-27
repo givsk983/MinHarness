@@ -256,6 +256,44 @@ impl SkillStore {
             }
         }
         let _ = fs::write(&marker, b"v1\n").await;
+
+        let marker_v2 = self.root_dir.join(".seeded_v2");
+        if !marker_v2.exists() {
+            if self.get_skill("android-native-app-dev").await.is_err() {
+                let _ = self
+                    .save_skill(SaveSkillInput {
+                        id: Some("android-native-app-dev".to_string()),
+                        name: "纯原生 Android App 本地开发（方案 A）".to_string(),
+                        description: "无需电脑与 Gradle，直接使用手机端 aapt2 + ART (ecj/d8/apksigner) 创建、编写、编译、安装并真机自测纯原生 Java Android 应用".to_string(),
+                        instructions: r#"## 执行流程
+1. 先调用 `dev_sdk_status` 确认本地编译 SDK（`aapt2`、`ecj-art.jar`、`d8-art.jar`、`apksigner-art.jar`、`android.jar`、`debug.keystore`）已就绪；若缺失且用户未提供本地压缩包或 GitHub 仓库，先询问或提示安装路径后再调用 `dev_install_sdk`。
+2. 调用 `dev_init_project(project_id, app_name, package_name)` 生成零依赖标准工程骨架（包含 `AndroidManifest.xml`、`res/` 与 `MainActivity.java`）。
+3. 使用 `dev_read_file`、`dev_write_file`、`dev_edit_file` 编写代码，严禁使用 `shell` 拼接代码文本。
+4. 仅使用标准 `android.jar` Java 8 原生 API（如 `Activity`、`LinearLayout`、`ScrollView`、`GradientDrawable`、`Canvas`、`SQLiteOpenHelper`、`Notification` 等），不要引入未预置的 AndroidX / Jetpack Compose / Material 依赖。
+5. 调用 `dev_build_apk(project_id, install=false)` 编译验证；若编译报错，按行号修改后重试，编译通过后再调用 `dev_build_apk(project_id, install=true)` 安装到本机。
+6. 安装后调用 `launch_app` 启动新应用，并用 `dev_read_logcat` 排查是否闪退；若开启视觉识图，可调用 `inspect_screen_visual` 验收界面排版。
+
+## 避坑提示
+- 每次修改 Java 文件优先使用 `dev_edit_file` 做局部替换，保留完整包名和 `R` 引用。
+- 确保 `AndroidManifest.xml` 中主 `Activity` 带 `android:exported="true"`，兼容 Android 12–16。"#
+                            .to_string(),
+                        triggers: vec![
+                            "开发app".into(),
+                            "写一个app".into(),
+                            "编写应用".into(),
+                            "编译apk".into(),
+                            "android app".into(),
+                        ],
+                        tags: vec!["dev".into(), "android".into(), "native".into()],
+                        enabled: Some(true),
+                        change_note: Some("内置方案 A 原生开发 Skill".into()),
+                        source_session_id: None,
+                        bonus_xp: 10,
+                    })
+                    .await;
+            }
+            let _ = fs::write(&marker_v2, b"v2\n").await;
+        }
         Ok(())
     }
 

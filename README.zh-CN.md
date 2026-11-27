@@ -15,47 +15,39 @@
 
 ## 核心特性
 
-- **多 AI 协议接入与一键切换模型（`mh-model`）**：
-  - **OpenAI Codex（Responses API `/v1/responses`）**：原生支持 `gpt-5.3-codex`、`gpt-5.2-codex`、`gpt-5.1-codex`、`codex-mini-latest` 与 `gpt-5`，支持 SSE 流式输出与推理摘要。
-  - **Codex CLI / ChatGPT OAuth（`codex_oauth`）**：直接复用 `~/.codex/auth.json`（Mac/Linux/Termux 自动识别，或在 Web UI / Android App 中粘贴导入）请求 `chatgpt.com/backend-api/codex/responses`，自动解析 JWT `chatgpt_account_id` 并支持 OAuth `refresh_token` 自动续期。
-  - **Anthropic Claude（`/v1/messages`）**：原生工具调用、Extended Thinking 思考预算、Base64 视觉识图与 Prompt Cache 命中统计。
-  - **Google Gemini 原生协议（`generateContent` / `streamGenerateContent?alt=sse`）**：原生 `functionDeclarations` 与 Schema 清洗、思考预算控制及内联视觉截图。
-  - **DeepSeek / OpenAI Chat / OpenRouter / Ollama 及自定义中转**：完整兼容 OpenAI 协议，支持本地免 Key 的 Ollama / LM Studio，并支持在线拉取模型列表（`/api/providers/:id/models`）。
-  - 随时在 CLI、Web UI 或 Android App 内无缝切换供应商与模型（支持多轮对话中途切换）。
-- **可自培养 Skill 技能系统（`mh-core` Skill 工坊）**：
-  - 采用标准 `SKILL.md`（YAML Frontmatter + Markdown SOP）+ `meta.json` + 不可变版本历史（`history/vN.md`，支持一键回滚）。
-  - **4 种培养方式**：
-    1. **做一遍就学会（轨迹提炼）**：将任意一次已执行的手机操作轨迹一键提炼为可复用 Skill，或把新踩到的坑沉淀到已有 Skill 中。
-    2. **一句话孵蛋（AI 自动生成）**：用一句话描述流程，让当前 AI 自动生成结构化 v1 `SKILL.md`。
-    3. **边练边进化（练习与反馈迭代）**：以练习模式运行 Skill，自动记录避坑经验（`record_skill_lesson`），结合人工指导反馈从 `v1 -> v2 -> v3` 持续进化。
-    4. **手动编写与标准导入/导出**：支持完整编辑与标准 `SKILL.md` 迁移分享。
-  - **经验值与熟练度体系**：自动统计运行次数、成功率与经验值（`萌芽 Lv.1` → `成长 Lv.2` → `熟练 Lv.3` → `精通 Lv.4`），采用 Prefix-Cache 友好的渐进式展开，并通过 `mh-policy` 进行防 Prompt Injection 静态安全审计。
-- **清晰可读的 Shell 审批提醒与只读静态分析（`mh-policy` + 客户端 UI）**：
-  - `shell` 工具调用附带中文用途说明（`purpose`）；内置引号感知的静态分析器自动区分**纯只读探测（`低危 · 只读`）**、**可能写入/修改（`高危`）**与 **Root 权限操作（`高危` / `极高危`）**。
-  - Android 主界面、悬浮窗与 Web UI 均展示分色风险徽章、中文操作意图说明与折叠式命令预览框（点击可弹窗查看完整命令），杜绝超长命令撑爆界面或遮挡“批准并继续 / 取消”按钮。
-- **一体化原生 Android 客户端（`MinHarness.apk`）**：
-  - 单 APK 内置裁剪后的 ARM64 Rust 守护引擎（`libminharness.so`），覆盖安装升级后自动检测并无缝重启新版引擎。
-  - 对话式界面（浅色/深色主题、Markdown 渲染、多轮续聊、实时流式思考预览）、顶部多供应商模型切换器、底部 Skill 快捷选择器、自动穿透防误触的悬浮控制胶囊，以及内联人工确认（HITL）卡片。
-- **常驻 DEX 高速桥接（`DeviceBridge`）与增强版 Root / KernelSU 极客工具链**：
-  - 常驻 `UiAutomation`、压缩 JPEG 截屏与 `IClipboard`（自动恢复原剪贴板），在任意 ROM 受限时自动透明回退到 Shell 通道。
-  - 免批只读 `probe_system` 直读内核电量计真实寿命、CPU 频表、WALT 调度参数、`cpu_boost`、`msm_performance`、Adreno KGSL 功耗档位、I/O 调度器、温控策略与 KernelSU 环境；支持纯 Rust 打包标准 Magisk/KSU 模块 ZIP 以及带 SHA-256 校验的 GitHub Release 下载。
+- **后台 `VirtualDisplay` 无感执行（`DeviceBridge` + Agent）**：
+  - 通过隔离的后台 `VirtualDisplay`（`DisplayManager` + `ImageReader` RGBA 帧捕获 + 多屏 `UiAutomation` + `input -d <id>` + `am start --display <id>`）静默运行 GUI 自动化任务，完全不亮屏、不打扰物理主屏（`display 0`）正常使用。
+  - 支持 CLI（`--virtual-display`）、Web UI（「后台虚拟屏执行」开关）、Android 客户端设置中心（带实时虚拟屏截图预览）与 MCP 工具按需开启，任务结束后自动销毁并切回主屏 `0`。
+- **端上原生 Android App 与 `LSPosed` 模块工厂（零 Gradle）**：
+  - 直接在手机端 Android ART 上完成 `aapt2` + `ecj` + `d8` + `apksigner` 全链路编译、打包、Zipalign 与 v3 签名安装，配套预打包端上工具链 `minharness-dev-sdk-arm64.tar.gz`。
+  - 内置自包含仅编译期（`compileOnly`）`lib/xposed-api-82.jar`，提供 `template="lsposed"` 一键脚手架（自动生成 `assets/xposed_init`、`HookEntry.java`、`res/values/arrays.xml` `xposedscope` 与 Manifest 元数据），并配有只读 `dev_inspect_app` 采集目标 App 元数据、Top Activity 视图层级及 Zygisk LSPosed 模块日志。
+- **标准 MCP Server（`POST /mcp` & `stdio`）与 Root 功耗/温控/帧率取证**：
+  - 提供符合 JSON-RPC 2.0 规范的 MCP 服务端（`protocolVersion: "2024-11-05"`），同时支持 Bearer 鉴权 HTTP Streamable（`POST /mcp`）与 `minharness mcp`（`stdio`）通道，开放 10 个受 `mh-policy` 策略审计保护的设备控制工具与 4 个只读资源，方便外部 AI 客户端直接接入真机。
+  - 只读 `forensics`（`minharness forensics`）实时采样电池电压/电流/瓦数、CPU/GPU 频点、内核 `/sys/class/wakeup/*` 与 `batterystats` 唤醒源/闹钟、`gfxinfo`/刷新率档位以及 `thermalservice` CPU Policy 温控降频状态。
+- **多 AI 协议接入与一键模型切换（`mh-model`）**：
+  - 原生支持 **OpenAI Codex**（`/v1/responses` 与 Codex CLI / ChatGPT OAuth `~/.codex/auth.json` 自动续期）、**Anthropic Claude**（`/v1/messages`、Extended Thinking 与 Prompt Cache）、**Google Gemini**（`generateContent` / SSE 思考深度与视觉）、以及 **DeepSeek / OpenAI Chat / OpenRouter / 本地 Ollama 及自定义中转**，支持在线拉取模型列表及对话中途无缝切模型。
+- **可自培养 Skill 技能系统（`mh-core` Skill 工坊）与智能 HITL 审批（`mh-policy`）**：
+  - 标准 `SKILL.md` + `meta.json` + 不可变版本历史（支持回滚），支持从真实执行轨迹提炼、AI 一句话生成、练习模式迭代进化及手动导入导出，内置 `Lv.1`–`Lv.4` 熟练度成长与防 Prompt Injection 审计。
+  - 引号感知只读 Shell 静态分析器精确区分「低危 · 只读」与「高危 / 极高危」变更命令，Android 主界面、悬浮窗与 Web UI 统一提供分色风险徽章及折叠命令预览。
+- **一体化原生 Android 客户端（`MinHarness.apk`）与 Android 16 实况胶囊**：
+  - 单 APK 内置裁剪 ARM64 Rust 守护引擎（`libminharness.so`），升级覆盖安装自动无缝重启；支持浅色/深色对话界面、Android 16（API 36）通知栏实况进度胶囊（`LiveUpdateNotifier`）、可穿透悬浮球以及完整 Web 控制台。
 
 ## 项目架构
 
-- **`crates/mh-android`**：双通道 Android 后端（`adb` / `local`）、常驻 `DeviceBridge` RPC 客户端、`quick-xml` 横竖屏感知 UI 树裁剪器、动态中文应用名解析、Root/KSU 极客工具及 `AsyncFd` 物理急停监听。
-- **`crates/mh-policy`**：三级安全模式（`observe_only` / `safe_gui` / `full_auto`）、四级风险评估（`low` / `medium` / `high` / `critical`）、引号感知只读 Shell 分析器、反绕过 Shell/脚本与 Skill 内容审计、敏感 URI/控件/包名拦截与人工审批门控。
-- **`crates/mh-model`**：多协议 AI 引擎（纯 `rustls`，零 OpenSSL 依赖），支持 `openai_chat`、`openai_responses`、`codex_oauth`、`anthropic` 与 `gemini`，内置 SSE 流式、视觉识图、指数退避重试、Codex OAuth 自动刷新与远程模型列表发现。
-- **`crates/mh-core`**：多轮 Agent Loop、`SkillStore` 与 `SkillCultivator`、上下文压缩、防震荡卡死升级、`ApprovalBroker` 以及原子化 JSONL `TrajectoryStore`。
-- **`crates/mh-daemon`**：单二进制 CLI + 带 Bearer Token 鉴权的 Axum HTTP/SSE/WebSocket 守护服务与内置 Web UI（含 AI 接入管理与 Skill 工坊）。
-- **`android-app/`**：纯 Android SDK 原生编译（零 Gradle/Maven 膨胀）客户端 + `FeatureSheets`（多 AI 接入与 Skill 工坊）+ `DeviceBridge` + `FloatingControlService`。
+- **`crates/mh-android`**：双通道 Android 后端（`adb` / `local`）、常驻 `DeviceBridge` RPC 客户端（含 VirtualDisplay 与多屏 UiAutomation）、`quick-xml` UI 树裁剪器、端上无 Gradle 编译器（`dev_builder.rs`）、Root/KSU 与功耗取证探针及 `AsyncFd` 物理急停。
+- **`crates/mh-policy`**：三级安全模式（`observe_only` / `safe_gui` / `full_auto`）、四级风险评估（`low` / `medium` / `high` / `critical`）、引号感知只读 Shell 分析器、反绕过与 Skill 内容审计、敏感界面拦截与人工审批门控。
+- **`crates/mh-model`**：多协议 AI 引擎（纯 `rustls`，零 OpenSSL 依赖），支持 `openai_chat`、`openai_responses`、`codex_oauth`、`anthropic` 与 `gemini`，内置 SSE 流式、视觉识图、指数退避重试与远程模型发现。
+- **`crates/mh-core`**：多轮 Agent Loop（支持自动路由并回收 VirtualDisplay）、`SkillStore` 与 `SkillCultivator`、上下文压缩、防卡死升级、`ApprovalBroker` 与原子 JSONL `TrajectoryStore`。
+- **`crates/mh-daemon`**：单二进制 CLI + 带 Bearer 鉴权的 Axum HTTP/SSE/WebSocket 守护服务、标准 JSON-RPC 2.0 MCP Server（HTTP `/mcp` 与 `stdio`）及内置 Web UI。
+- **`android-app/`**：纯 Android SDK 原生编译（零 Gradle/Maven 膨胀）客户端 + `DeviceBridge` + `FeatureSheets` + `FloatingControlService` + Android 16 `LiveUpdateNotifier`。
 
 ## 快速开始
 
 ### 方式一：直接安装 Android APK（Root 手机推荐）
 
 1. 在 [Releases](https://github.com/givsk983/MinHarness/releases) 下载 `MinHarness.apk` 安装到已 Root 的 Android 手机，并在 KernelSU / Magisk / APatch 中授予超级用户（Root）权限。
-2. 点击顶部模型胶囊或 **左侧菜单 → 设置 → AI 接入管理**，配置 DeepSeek / OpenAI Codex / Codex OAuth（`auth.json`）/ Claude / Gemini / Ollama，一键切换模型。
-3. 在侧边栏或输入栏打开 **🌱 Skill 工坊** 培养专属技能，或在任意任务完成后点击 **🌱 提炼为可复用 Skill**。
+2. （可选，用于手机端编译 APK 与 LSPosed 模块）下载 [Releases](https://github.com/givsk983/MinHarness/releases) 中的 `minharness-dev-sdk-arm64.tar.gz`，解压到 `/data/local/tmp/mh-sdk/` 或通过 **设置 → MCP 与 LSPosed SDK** 导入。
+3. 在 **菜单 → 设置 → AI 接入管理** 配置模型后即可发起对话，也可随时在设置中心开启 **后台虚拟屏** 或查看 **功耗/帧率取证**。
 
 ### 方式二：在 Mac / Linux 通过 ADB 运行
 
@@ -66,27 +58,29 @@ export OPENAI_API_KEY="sk-..."
 export ANTHROPIC_API_KEY="sk-ant-..."
 export GEMINI_API_KEY="AIza..."
 
-# 1. 管理 AI 供应商并切换模型
+# 1. 在不打扰主屏的后台 VirtualDisplay 中静默运行 GUI 任务
+cargo run -- --transport adb run --virtual-display "打开设置并检查存储空间占用"
+
+# 2. 实时采集手机功耗瓦数、内核唤醒锁、帧率与温控降频分析
+cargo run -- --transport adb forensics --focus all --sample-secs 3
+
+# 3. 将真机暴露为标准 MCP Server（支持 stdio 或带鉴权 HTTP POST /mcp）
+cargo run -- --transport adb mcp
+cargo run -- --transport adb serve --bind 127.0.0.1:18080
+
+# 4. 管理 AI 供应商并培养 Skill
 cargo run -- providers list
-cargo run -- providers import-codex              # 自动导入 ~/.codex/auth.json
-cargo run -- providers use codex --model gpt-5.3-codex
-cargo run -- --provider anthropic --model claude-sonnet-4-5 run "检查电池真实寿命"
-
-# 2. 管理与培养 Skill
-cargo run -- skills list
-cargo run -- skills cultivate --goal "每天帮我打开微信检查未读消息并整理待办"
-cargo run -- skills cultivate --from-session <session_id> --feedback "遇到开屏广告先点跳过"
-cargo run -- run "整理微信未读消息" --skill wechat-unread-digest
-
-# 3. 启动带鉴权的 Web 控制台（内置 AI 接入管理与 Skill 工坊）
-cargo run -- serve --bind 127.0.0.1:18080
+cargo run -- skills cultivate --goal "每天检查未读消息并整理待办事项"
 ```
 
-### 从源码构建 Android ARM64 二进制与 APK
+### 从源码构建 Android APK 与端上编译 SDK
 
 ```bash
 ./scripts/build-apk.sh --rebuild-rust
 # 输出路径: dist/MinHarness.apk
+
+./scripts/build-dev-sdk.sh
+# 输出路径: dist/minharness-dev-sdk-arm64.tar.gz（内置 lib/xposed-api-82.jar）
 ```
 
 ## 物理硬件急停

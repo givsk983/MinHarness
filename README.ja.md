@@ -15,47 +15,39 @@ Root 化された Android（Android 11–16 / KernelSU）向けの軽量 Rust �
 
 ## 主な特徴
 
+- **バックグラウンド・ヘッドレス `VirtualDisplay` 実行（`DeviceBridge` + Agent）**:
+  - 隔離されたバックグラウンド `VirtualDisplay`（`DisplayManager` + `ImageReader` RGBA フレーム取得 + マルチディスプレイ `UiAutomation` + `input -d <id>` + `am start --display <id>`）上で GUI 自動化を不可視実行し、物理メイン画面（`display 0`）を一切妨げません。
+  - CLI（`--virtual-display`）、Web UI、Android アプリ設定ハブ（リアルタイム仮想画面プレビュー付き）、または MCP ツールから切り替えでき、完了後は自動的に破棄してディスプレイ `0` に復帰します。
+- **端末内ネイティブ Android アプリ & `LSPosed` モジュールファクトリ（Gradle 不要）**:
+  - Android ART 上で `aapt2` + `ecj` + `d8` + `apksigner` によるコンパイル・DEX 化・Zipalign・v3 署名・インストールを端末単体で完結できます（ツールチェーン `minharness-dev-sdk-arm64.tar.gz` 同梱）。
+  - 自己完結した `compileOnly` 版 `lib/xposed-api-82.jar`、`template="lsposed"` ひな形（`assets/xposed_init`、`HookEntry.java`、`res/values/arrays.xml` `xposedscope`、Manifest メタデータ）、およびパッケージ情報・Top Activity ビュー階層・Zygisk LSPosed ログを取得する読み取り専用 `dev_inspect_app` を搭載しています。
+- **標準 MCP サーバー（`POST /mcp` & `stdio`）& Root 電力・サーマル・FPS フォレンジック**:
+  - JSON-RPC 2.0 準拠の MCP サーバー（`protocolVersion: "2024-11-05"`）を Bearer 認証付き HTTP Streamable（`POST /mcp`）および `minharness mcp`（`stdio`）で提供し、`mh-policy` で保護された 10 種類のツールと 4 種類の読み取り専用リソースを外部 AI クライアントに公開します。
+  - 読み取り専用の `forensics`（`minharness forensics`）により、バッテリー電圧/電流/消費電力（W）、CPU/GPU 周波数、カーネル `/sys/class/wakeup/*` および `batterystats` のウェイクアップ要因/アラーム、`gfxinfo`/リフレッシュレート、`thermalservice` の CPU サーマルスロットリングを解析します。
 - **マルチ AI プロトコル対応 & ワンタップモデル切替（`mh-model`）**:
-  - **OpenAI Codex（Responses API `/v1/responses`）**: `gpt-5.3-codex`、`gpt-5.2-codex`、`gpt-5.1-codex`、`codex-mini-latest`、`gpt-5` をネイティブサポート（SSE ストリーミング・推論サマリー対応）。
-  - **Codex CLI / ChatGPT OAuth（`codex_oauth`）**: `~/.codex/auth.json`（Mac/Linux/Termux で自動検出、または Web UI / Android アプリから貼り付けインポート）を使って `chatgpt.com/backend-api/codex/responses` に直接接続し、JWT の `chatgpt_account_id` 自動抽出および OAuth `refresh_token` の自動更新に対応。
-  - **Anthropic Claude（`/v1/messages`）**: ネイティブ Tool Use、Extended Thinking バジェット、Base64 ビジョン、プロンプトキャッシュ計測に対応。
-  - **Google Gemini ネイティブ（`generateContent` / `streamGenerateContent?alt=sse`）**: ネイティブ `functionDeclarations` とスキーマ正規化、Thinking バジェット、インライン画面スクリーンショットに対応。
-  - **DeepSeek / OpenAI Chat / OpenRouter / Ollama・カスタムリレー**: OpenAI 互換プロトコルに完全対応。ローカルのキー不要 Ollama / LM Studio やオンラインモデル一覧取得（`/api/providers/:id/models`）もサポート。
-  - CLI・Web UI・Android アプリのいずれからでも、会話の途中を含めいつでもシームレスにプロバイダーとモデルを切り替え可能です。
-- **自己育成型 Skill システム（`mh-core` Skill ワークショップ）**:
-  - 標準的な `SKILL.md`（YAML Frontmatter + Markdown SOP）+ `meta.json` + 不変バージョン履歴（`history/vN.md`、ロールバック対応）で構成。
-  - **4 つの Skill 育成方法**:
-    1. **実行履歴からの蒸留**: 実際に完了したスマホ操作の軌跡をワンタップで再利用可能な Skill に変換、または既存 Skill に新たな注意点・ノウハウを追記。
-    2. **一言 AI ブートストラップ**: やりたい作業を一言で伝えるだけで、現在の AI モデルが構造化された v1 `SKILL.md` を自動生成。
-    3. **練習モード & フィードバック進化**: 練習モードで実行しながら現場の知見（`record_skill_lesson`）を蓄積し、ユーザーからの改善指示を取り込んで `v1 -> v2 -> v3` へ進化。
-    4. **手動編集 & `SKILL.md` インポート/エクスポート**: フル編集と標準フォーマットでの持ち運びに対応。
-  - **XP・熟練度システム**: 実行回数・成功率・経験値（`Lv.1` → `Lv.2` → `Lv.3` → `Lv.4`）を自動追跡。Prefix-Cache フレンドリーな段階的開示と `mh-policy` によるプロンプトインジェクション静的監査を備えています。
-- **分かりやすい HITL シェル承認 & 読み取り専用静的解析（`mh-policy` + UI）**:
-  - `shell` ツール呼び出し時に平易な操作目的（`purpose`）を付与。クォートを認識する静的解析器により、純粋な読み取り専用調査（`Low`）・変更の可能性があるコマンド（`High`）・Root 権限コマンド（`High` / `Critical`）を的確に分類します。
-  - Android アプリ・フローティングオーバーレイ・Web UI のすべてで、色分けされたリスクバッジ、人間向けの要約説明、折りたたみ式コマンドプレビュー（タップで全文確認）を表示し、承認/キャンセルボタンが画面外に押し出されないように設計されています。
-- **オールインワン ネイティブ Android APK（`MinHarness.apk`）**:
-  - 軽量化された ARM64 Rust デーモン（`libminharness.so`）を単一 APK に同梱。APK の上書きアップデート時は旧デーモンを自動検出してシームレスに再起動します。
-  - 会話型チャット UI（ライト/ダークテーマ、Markdown 描画、マルチターン継続、リアルタイム思考プレビュー）、上部モデル切替ピル、下部 Skill クイック選択、操作時に自動透過するフローティングカプセル、インライン HITL 承認カードを搭載。
-- **常駐 DEX 高速ブリッジ（`DeviceBridge`）& 拡張 Root / KernelSU パワーユーザーツール**:
-  - 常駐 `UiAutomation`・圧縮 JPEG キャプチャ・`IClipboard`（元のクリップボード自動復元）を提供し、制限された ROM では Shell チャネルへ透過的にフォールバック。
-  - 承認不要の読み取り専用 `probe_system` でバッテリー燃料計の実寿命、CPU 周波数テーブル、WALT スケジューラ、`cpu_boost`、`msm_performance`、Adreno KGSL 電力レベル、I/O スケジューラ、サーマルポリシー、KernelSU 環境を一括取得。純 Rust 製の KSU モジュール ZIP パッケージ生成や SHA-256 検証付き GitHub Release ダウンロードにも対応します。
+  - **OpenAI Codex**（`/v1/responses` および `~/.codex/auth.json` を用いる `codex_oauth` 自動更新）、**Anthropic Claude**（`/v1/messages`、Extended Thinking、プロンプトキャッシュ）、**Google Gemini**（`generateContent` / SSE 思考バジェット・ビジョン）、**DeepSeek / OpenAI Chat / OpenRouter / Ollama・カスタムリレー**に対応し、会話途中でもモデルを切り替えられます。
+- **自己育成型 Skill システム（`mh-core` Skill ワークショップ）& スマート HITL 承認（`mh-policy`）**:
+  - 標準的な `SKILL.md` + `meta.json` + 不変バージョン履歴（ロールバック対応）により、実行履歴からの蒸留、一言 AI 生成、練習モードのフィードバック進化（`Lv.1`–`Lv.4`）、プロンプトインジェクション静的監査を実現します。
+  - クォート対応の静的シェル解析器により読み取り専用（`Low`）と変更/Root コマンド（`High`/`Critical`）を識別し、Android アプリ・Web UI・自動透過フローティングカプセル上で折りたたみ可能なコマンドプレビューを表示します。
+- **オールインワン ネイティブ Android APK（`MinHarness.apk`）+ Android 16 Live Updates**:
+  - 軽量化された ARM64 Rust デーモン（`libminharness.so`）を内蔵しアップグレード時に自動再起動。ライト/ダークチャット UI、Android 16（`API 36`）ステータスバー Live Updates チップ（`LiveUpdateNotifier`）、フローティングオーバーレイ、Web コンソールを備えています。
 
 ## アーキテクチャ
 
-- **`crates/mh-android`**: デュアルトランスポート Android バックエンド（`adb` / `local`）、常駐 `DeviceBridge` RPC クライアント、`quick-xml` 画面回転対応 UI ツリープルーナー、動的アプリ名解決、Root/KSU ツール、`AsyncFd` ハードウェアキルスイッチ。
-- **`crates/mh-policy`**: 3 段階安全モード（`observe_only` / `safe_gui` / `full_auto`）、4 段階リスク分類（`low` / `medium` / `high` / `critical`）、クォート対応読み取り専用シェル解析、バイパス防止シェル/スクリプト・Skill 監査、機密 URI/要素/パッケージ保護、HITL ゲート。
-- **`crates/mh-model`**: マルチプロトコル AI エンジン（純 `rustls`、OpenSSL 不要）。`openai_chat`、`openai_responses`、`codex_oauth`、`anthropic`、`gemini` に対応し、SSE ストリーミング、ビジョン、指数バックオフ再試行、Codex OAuth 更新、リモートモデル一覧取得を実装。
-- **`crates/mh-core`**: マルチターン Agent Loop、`SkillStore` & `SkillCultivator`、コンテキスト圧縮、ループ/停滞検知、`ApprovalBroker`、アトミック JSONL `TrajectoryStore`。
-- **`crates/mh-daemon`**: 単一バイナリ CLI + Bearer Token 認証付き Axum HTTP/SSE/WebSocket デーモン & 組み込み Web UI（AI プロバイダー管理・Skill ワークショップ搭載）。
-- **`android-app/`**: 純 Android SDK ビルド（Gradle/Maven 不要）のネイティブアプリ + `FeatureSheets`（マルチ AI & Skill ワークショップ）+ `DeviceBridge` + `FloatingControlService`。
+- **`crates/mh-android`**: デュアルトランスポート Android バックエンド（`adb` / `local`）、常駐 `DeviceBridge` RPC クライアント（VirtualDisplay・マルチディスプレイ UiAutomation 含む）、`quick-xml` UI ツリープルーナー、端末内ビルダー（`dev_builder.rs`）、Root/KSU・フォレンジックプローブ、`AsyncFd` ハードウェアキルスイッチ。
+- **`crates/mh-policy`**: 3 段階安全モード（`observe_only` / `safe_gui` / `full_auto`）、4 段階リスク分類（`low` / `medium` / `high` / `critical`）、クォート対応読み取り専用シェル解析、バイパス防止・Skill 監査、機密 UI 保護、HITL ゲート。
+- **`crates/mh-model`**: マルチプロトコル AI エンジン（純 `rustls`、OpenSSL 不要）— `openai_chat`、`openai_responses`、`codex_oauth`、`anthropic`、`gemini` 対応、SSE ストリーミング、ビジョン、指数バックオフ再試行、リモートモデル一覧取得。
+- **`crates/mh-core`**: マルチターン Agent Loop（VirtualDisplay 自動ルーティングと後片付け含む）、`SkillStore` & `SkillCultivator`、コンテキスト圧縮、ループ検知、`ApprovalBroker`、アトミック JSONL `TrajectoryStore`。
+- **`crates/mh-daemon`**: 単一バイナリ CLI + Bearer 認証付き Axum HTTP/SSE/WebSocket デーモン、標準 JSON-RPC 2.0 MCP サーバー（HTTP `/mcp` & `stdio`）、組み込み Web UI。
+- **`android-app/`**: 純 Android SDK ビルド（Gradle/Maven 不要）ネイティブアプリ + `DeviceBridge` + `FeatureSheets` + `FloatingControlService` + Android 16 `LiveUpdateNotifier`。
 
 ## クイックスタート
 
 ### 方法 1: Android APK を直接インストール（Root 端末推奨）
 
 1. [Releases](https://github.com/givsk983/MinHarness/releases) から `MinHarness.apk` をダウンロードして Root 化された Android 端末にインストールし、KernelSU / Magisk / APatch でスーパーユーザー（Root）権限を付与します。
-2. 上部のモデルピル、または **メニュー → 設定 → AI プロバイダー管理** から DeepSeek / OpenAI Codex / Codex OAuth（`auth.json`）/ Claude / Gemini / Ollama を設定し、ワンタップでモデルを切り替えます。
-3. ドロワーまたは入力バーから **Skill ワークショップ** を開いて Skill を育成するか、タスク完了後に **再利用可能な Skill に蒸留** をタップします。
+2. （任意・端末内 APK / LSPosed モジュールビルド用）[Releases](https://github.com/givsk983/MinHarness/releases) から `minharness-dev-sdk-arm64.tar.gz` を取得して `/data/local/tmp/mh-sdk/` に展開するか、**設定 → MCP & LSPosed SDK** からインポートします。
+3. **メニュー → 設定 → AI プロバイダー管理** でモデルを設定後、**バックグラウンド仮想ディスプレイ** や **電力・FPS フォレンジック** をいつでも利用できます。
 
 ### 方法 2: Mac / Linux から ADB 経由で実行
 
@@ -66,27 +58,29 @@ export OPENAI_API_KEY="sk-..."
 export ANTHROPIC_API_KEY="sk-ant-..."
 export GEMINI_API_KEY="AIza..."
 
-# 1. AI プロバイダー管理とモデル切替
+# 1. メイン画面を邪魔せずバックグラウンド VirtualDisplay 上で GUI タスクを実行
+cargo run -- --transport adb run --virtual-display "設定を開いてストレージ使用量を確認して"
+
+# 2. リアルタイム消費電力・カーネルウェイクアップ要因・FPS・サーマルスロットリングを解析
+cargo run -- --transport adb forensics --focus all --sample-secs 3
+
+# 3. Root 端末を標準 MCP サーバーとして公開（stdio または HTTP POST /mcp）
+cargo run -- --transport adb mcp
+cargo run -- --transport adb serve --bind 127.0.0.1:18080
+
+# 4. AI プロバイダー管理と Skill 育成
 cargo run -- providers list
-cargo run -- providers import-codex              # ~/.codex/auth.json を自動インポート
-cargo run -- providers use codex --model gpt-5.3-codex
-cargo run -- --provider anthropic --model claude-sonnet-4-5 run "バッテリーの実寿命を確認"
-
-# 2. Skill の管理・育成
-cargo run -- skills list
 cargo run -- skills cultivate --goal "毎朝未読メッセージを確認してタスクをまとめる"
-cargo run -- skills cultivate --from-session <session_id> --feedback "起動広告は先にスキップする"
-cargo run -- run "未読メッセージを整理して" --skill wechat-unread-digest
-
-# 3. 認証付き Web UI を起動（AI プロバイダー管理 & Skill ワークショップ内蔵）
-cargo run -- serve --bind 127.0.0.1:18080
 ```
 
-### ソースから Android ARM64 バイナリ & APK をビルド
+### ソースから Android APK と端末内ビルド SDK をビルド
 
 ```bash
 ./scripts/build-apk.sh --rebuild-rust
 # 出力: dist/MinHarness.apk
+
+./scripts/build-dev-sdk.sh
+# 出力: dist/minharness-dev-sdk-arm64.tar.gz（lib/xposed-api-82.jar 同梱）
 ```
 
 ## ハードウェアキルスイッチ

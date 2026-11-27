@@ -211,7 +211,9 @@ impl OpenAiResponsesProvider {
                 _ => self.cfg.max_tokens.max(2048),
             };
             body["max_output_tokens"] = json!(max_out);
-            if reasoning_eff.is_none() {
+            if reasoning_eff.is_none()
+                && !crate::types::is_openai_reasoning_family(&self.cfg.model)
+            {
                 body["temperature"] = json!(self.cfg.temperature);
             }
         }

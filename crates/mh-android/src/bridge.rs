@@ -22,6 +22,17 @@ pub struct BridgeDisplayInfo {
     pub screen_locked: bool,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VirtualDisplayInfo {
+    pub active: bool,
+    pub display_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+    pub flags: u32,
+    pub tier: u8,
+}
+
 struct BridgeProcess {
     child: Child,
     stdin: ChildStdin,
@@ -206,8 +217,47 @@ impl DeviceBridgeClient {
         }
     }
 
+    pub async fn create_virtual_display(
+        &self,
+        width: Option<u32>,
+        height: Option<u32>,
+        dpi: Option<u32>,
+    ) -> Result<VirtualDisplayInfo> {
+        let mut req = json!({ "op": "vdisplay_create" });
+        if let Some(w) = width {
+            req["width"] = json!(w);
+        }
+        if let Some(h) = height {
+            req["height"] = json!(h);
+        }
+        if let Some(d) = dpi {
+            req["dpi"] = json!(d);
+        }
+        let v = self.call(req, 6000).await?;
+        parse_vdisplay_info(&v)
+    }
+
+    pub async fn virtual_display_info(&self) -> Result<VirtualDisplayInfo> {
+        let v = self.call(json!({ "op": "vdisplay_info" }), 2500).await?;
+        parse_vdisplay_info(&v)
+    }
+
+    pub async fn destroy_virtual_display(&self) -> Result<()> {
+        let _ = self.call(json!({ "op": "vdisplay_destroy" }), 2500).await?;
+        Ok(())
+    }
+
     pub async fn dump_ui(&self) -> Result<(String, Option<String>, Option<BridgeDisplayInfo>)> {
-        let v = self.call(json!({ "op": "dump_ui" }), 4000).await?;
+        self.dump_ui_on_display(0).await
+    }
+
+    pub async fn dump_ui_on_display(
+        &self,
+        display_id: u32,
+    ) -> Result<(String, Option<String>, Option<BridgeDisplayInfo>)> {
+        let v = self
+            .call(json!({ "op": "dump_ui", "display_id": display_id }), 4500)
+            .await?;
         let xml = v
             .get("xml")
             .and_then(|s| s.as_str())
@@ -223,9 +273,21 @@ impl DeviceBridgeClient {
     }
 
     pub async fn screenshot(&self, jpeg_quality: u8) -> Result<(Vec<u8>, String)> {
+        self.screenshot_on_display(jpeg_quality, 0).await
+    }
+
+    pub async fn screenshot_on_display(
+        &self,
+        jpeg_quality: u8,
+        display_id: u32,
+    ) -> Result<(Vec<u8>, String)> {
         let v = self
             .call(
-                json!({ "op": "screenshot", "quality": jpeg_quality }),
+                json!({
+                    "op": "screenshot",
+                    "quality": jpeg_quality,
+                    "display_id": display_id
+                }),
                 4500,
             )
             .await?;
@@ -289,6 +351,18 @@ impl DeviceBridgeClient {
         let v = self.call(json!({ "op": "display_info" }), 2000).await?;
         parse_display_info(&v).ok_or_else(|| anyhow!("incomplete display_info"))
     }
+}
+
+fn parse_vdisplay_info(v: &Value) -> Result<VirtualDisplayInfo> {
+    Ok(VirtualDisplayInfo {
+        active: v.get("active").and_then(|x| x.as_bool()).unwrap_or(false),
+        display_id: v.get("display_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+        width: v.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+        height: v.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+        dpi: v.get("dpi").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+        flags: v.get("flags").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+        tier: v.get("tier").and_then(|x| x.as_u64()).unwrap_or(0) as u8,
+    })
 }
 
 fn parse_display_info(v: &Value) -> Option<BridgeDisplayInfo> {

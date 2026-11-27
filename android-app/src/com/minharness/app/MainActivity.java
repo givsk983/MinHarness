@@ -83,6 +83,7 @@ public class MainActivity extends Activity {
 
     // Active turn state
     private AssistantTurnView activeTurn;
+    private AssistantTurnView lastPausedTurn = null;
     private boolean activeTurnHasEvents = false;
     private volatile boolean initialBootDone = false;
     private volatile boolean taskLaunchInFlight = false;
@@ -542,7 +543,13 @@ public class MainActivity extends Activity {
         skLp.leftMargin = Theme.dp(this, 6);
         chipRow.addView(skillChip, skLp);
 
-        overlayChip = Theme.pillChip(this, "悬浮控", Theme.SURFACE_2, 0, Theme.MUTED);
+        overlayChip = Theme.pillChip(
+            this,
+            FloatingControlService.isIslandStyle(this) ? "灵动岛" : "悬浮控",
+            Theme.SURFACE_2,
+            0,
+            Theme.MUTED
+        );
         overlayChip.setOnClickListener(v -> toggleOverlay());
         LinearLayout.LayoutParams ocLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -756,6 +763,7 @@ public class MainActivity extends Activity {
         }
         activeSessionId = null;
         activeTurn = null;
+        lastPausedTurn = null;
         activeTurnHasEvents = false;
         pendingLaunchTask = null;
         appliedEventKeys.clear();
@@ -919,6 +927,7 @@ public class MainActivity extends Activity {
                     }
                     activeSessionId = sessionId;
                     activeTurn = null;
+                    lastPausedTurn = null;
                     activeTurnHasEvents = false;
                     appliedEventKeys.clear();
                     chatContainer.removeAllViews();
@@ -978,6 +987,7 @@ public class MainActivity extends Activity {
                     if (activeTurn == null) return;
                     activeSessionId = finalSid;
                     activeTurn = null;
+                    lastPausedTurn = null;
                     activeTurnHasEvents = false;
                     pendingLaunchTask = null;
                     appliedEventKeys.clear();
@@ -1103,10 +1113,14 @@ public class MainActivity extends Activity {
     // === Actions ===
 
     private void sendTask(String task) {
-        sendTaskWithPractice(task, null);
+        sendTaskWithPractice(task, null, null);
     }
 
     private void sendTaskWithPractice(String task, String practiceSkillId) {
+        sendTaskWithPractice(task, practiceSkillId, null);
+    }
+
+    private void sendTaskWithPractice(String task, String practiceSkillId, Integer overrideMaxSteps) {
         if (!daemonAlive) {
             toast("本机引擎未就绪，请打开左侧菜单点「重启」");
             return;
@@ -1115,20 +1129,31 @@ public class MainActivity extends Activity {
             toast("已有任务运行中");
             return;
         }
+        if (lastPausedTurn != null) {
+            lastPausedTurn.hideContinueCard();
+            lastPausedTurn = null;
+        }
         showChatLayer();
         appendUserBubble(task);
         activeTurn = appendAssistantTurn();
         activeTurnHasEvents = false;
         pendingLaunchTask = task;
         taskLaunchInFlight = true;
-        activeTurn.setRunningStatus("正在连接 " + UiSheets.shortProviderLabel(currentProviderName) + " 并感知屏幕…");
+        final boolean useVDisplay = isVirtualDisplayMode();
+        activeTurn.setRunningStatus(
+            useVDisplay
+                ? ("正在后台虚拟屏连接 " + UiSheets.shortProviderLabel(currentProviderName) + "…")
+                : ("正在连接 " + UiSheets.shortProviderLabel(currentProviderName) + " 并感知屏幕…")
+        );
         setTaskRunning(true);
         scrollToBottom();
 
         HarnessEventHub.ensureHealthy();
 
-        // Auto-open floating orb if overlay permission is already granted so user can watch/stop in other apps
-        if (!FloatingControlService.isRunning && Settings.canDrawOverlays(this)) {
+        // Auto-open floating control or Android 16 Live Updates service so user can watch/stop in other apps
+        if (!FloatingControlService.isRunning
+            && (Settings.canDrawOverlays(this)
+                || (LiveUpdateNotifier.isSupported() && FloatingControlService.isLiveUpdatesEnabled(this)))) {
             startOverlayService();
         }
 
@@ -1145,7 +1170,9 @@ public class MainActivity extends Activity {
                     currentThinking,
                     continueSid,
                     chosenSkillId,
-                    practiceSkillId
+                    practiceSkillId,
+                    overrideMaxSteps,
+                    useVDisplay
                 );
                 taskLaunchInFlight = false;
                 if (!r.optBoolean("ok", false)) {
@@ -1179,6 +1206,24 @@ public class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    private void continuePausedSession(String sessionId, Integer overrideMaxSteps) {
+        if (!daemonAlive) {
+            toast("本机引擎未就绪，请打开左侧菜单点「重启」");
+            return;
+        }
+        if (taskRunning) {
+            toast("已有任务运行中");
+            return;
+        }
+        if (sessionId != null && !sessionId.isEmpty() && !"null".equals(sessionId)) {
+            activeSessionId = sessionId;
+        }
+        String prompt = (overrideMaxSteps != null && overrideMaxSteps == 0)
+            ? "继续执行（不限步数），请接着当前进度完成未完成的任务"
+            : "继续执行，请接着当前进度完成未完成的任务";
+        sendTaskWithPractice(prompt, null, overrideMaxSteps);
     }
 
     private void stopCurrentTask() {
@@ -1286,6 +1331,49 @@ public class MainActivity extends Activity {
                     }
 
                     @Override
+                    public void onRefreshModels(String providerId, UiSheets.ModelsRefreshResult result) {
+                        io.execute(() -> {
+                            try {
+                                JSONObject res = HarnessApi.fetchProviderModels(providerId);
+                                if (res.optBoolean("ok", false) && res.optJSONArray("models") != null) {
+                                    JSONArray models = res.getJSONArray("models");
+                                    try {
+                                        JSONObject provResp = HarnessApi.listProviders();
+                                        if (provResp.optJSONArray("providers") != null) {
+                                            cachedProviders = provResp.getJSONArray("providers");
+                                            for (int i = 0; i < cachedProviders.length(); i++) {
+                                                JSONObject p = cachedProviders.optJSONObject(i);
+                                                if (p != null && providerId.equals(p.optString("id")) && p.optJSONArray("models") != null) {
+                                                    models = p.getJSONArray("models");
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    } catch (Exception ignored) {
+                                    }
+                                    final JSONArray finalModels = models;
+                                    runOnUiThread(() -> {
+                                        result.onSuccess(finalModels);
+                                        toast("已同步 " + finalModels.length() + " 个最新模型");
+                                    });
+                                } else {
+                                    String err = res.optString("error", "拉取失败");
+                                    runOnUiThread(() -> {
+                                        result.onError(err);
+                                        toast("刷新失败: " + err);
+                                    });
+                                }
+                            } catch (Exception e) {
+                                String err = e.getMessage() != null ? e.getMessage() : "网络或接口异常";
+                                runOnUiThread(() -> {
+                                    result.onError(err);
+                                    toast("刷新失败: " + err);
+                                });
+                            }
+                        });
+                    }
+
+                    @Override
                     public void onOpenProviderManager() {
                         openProviderManager();
                     }
@@ -1332,7 +1420,9 @@ public class MainActivity extends Activity {
                                 JSONObject res = HarnessApi.importCodexAuth(null, null, true);
                                 if (res.optBoolean("ok", false)) {
                                     syncDaemonState();
-                                    runOnUiThread(() -> toast("已导入本机 Codex OAuth 并切换！"));
+                                    int fetched = res.optInt("auto_fetched_models", 0);
+                                    String extra = fetched > 0 ? ("（已自动同步 " + fetched + " 个最新可用模型）") : "";
+                                    runOnUiThread(() -> toast("已导入本机 Codex OAuth 并切换！" + extra));
                                 } else {
                                     runOnUiThread(() -> toast("导入失败: " + res.optString("error")));
                                 }
@@ -1349,7 +1439,9 @@ public class MainActivity extends Activity {
                                 JSONObject res = HarnessApi.importCodexAuth(rawJson, null, true);
                                 if (res.optBoolean("ok", false)) {
                                     syncDaemonState();
-                                    runOnUiThread(() -> toast("Codex 凭证导入成功并已切换！"));
+                                    int fetched = res.optInt("auto_fetched_models", 0);
+                                    String extra = fetched > 0 ? ("（已自动同步 " + fetched + " 个最新可用模型）") : "";
+                                    runOnUiThread(() -> toast("Codex 凭证导入成功并已切换！" + extra));
                                 } else {
                                     runOnUiThread(() -> toast("导入失败: " + res.optString("error")));
                                 }
@@ -1372,7 +1464,9 @@ public class MainActivity extends Activity {
                         JSONObject res = HarnessApi.saveProvider(payload);
                         if (res.optBoolean("ok", false)) {
                             syncDaemonState();
-                            runOnUiThread(() -> toast(setActive ? "已保存并切换 AI 接入" : "AI 接入已保存"));
+                            int fetched = res.optInt("auto_fetched_models", 0);
+                            String extra = fetched > 0 ? ("（已自动同步 " + fetched + " 个最新可用模型）") : "";
+                            runOnUiThread(() -> toast((setActive ? "已保存并切换 AI 接入" : "AI 接入已保存") + extra));
                         } else {
                             runOnUiThread(() -> toast("保存失败: " + res.optString("error")));
                         }
@@ -1383,11 +1477,11 @@ public class MainActivity extends Activity {
             }
 
             @Override
-            public void onFetchModels(String providerId, EditText modelsEt) {
+            public void onFetchModels(String providerId, JSONObject formOverrides, EditText modelsEt) {
                 toast("正在在线拉取模型列表…");
                 io.execute(() -> {
                     try {
-                        JSONObject res = HarnessApi.fetchProviderModels(providerId);
+                        JSONObject res = HarnessApi.fetchProviderModels(providerId, formOverrides);
                         if (res.optBoolean("ok", false) && res.optJSONArray("models") != null) {
                             JSONArray arr = res.getJSONArray("models");
                             StringBuilder sb = new StringBuilder();
@@ -1395,6 +1489,7 @@ public class MainActivity extends Activity {
                                 if (i > 0) sb.append(", ");
                                 sb.append(arr.optString(i));
                             }
+                            syncDaemonState();
                             runOnUiThread(() -> {
                                 modelsEt.setText(sb.toString());
                                 toast("成功拉取 " + arr.length() + " 个模型");
@@ -1404,6 +1499,34 @@ public class MainActivity extends Activity {
                         }
                     } catch (Exception e) {
                         runOnUiThread(() -> toast("拉取失败: " + e.getMessage()));
+                    }
+                });
+            }
+
+            @Override
+            public void onResetModels(String providerId, EditText defModelEt, EditText modelsEt) {
+                io.execute(() -> {
+                    try {
+                        JSONObject res = HarnessApi.resetProviderModels(providerId);
+                        if (res.optBoolean("ok", false) && res.optJSONArray("models") != null) {
+                            JSONArray arr = res.getJSONArray("models");
+                            String defModel = res.optString("default_model", "");
+                            StringBuilder sb = new StringBuilder();
+                            for (int i = 0; i < arr.length(); i++) {
+                                if (i > 0) sb.append(", ");
+                                sb.append(arr.optString(i));
+                            }
+                            syncDaemonState();
+                            runOnUiThread(() -> {
+                                if (!defModel.isEmpty()) defModelEt.setText(defModel);
+                                modelsEt.setText(sb.toString());
+                                toast("已恢复内置最新模型预设（共 " + arr.length() + " 个）");
+                            });
+                        } else {
+                            runOnUiThread(() -> toast("恢复预设失败: " + res.optString("error")));
+                        }
+                    } catch (Exception e) {
+                        runOnUiThread(() -> toast("恢复预设失败: " + e.getMessage()));
                     }
                 });
             }
@@ -1655,13 +1778,20 @@ public class MainActivity extends Activity {
                 st.modeLabel = formatModeDisplay(cfg.optString("mode", currentMode));
                 String keyPrev = cfg.optString("api_key_preview", "");
                 st.apiKeySummary = keyPrev.isEmpty() ? "未配置凭证" : "已配置 " + keyPrev;
+                int curMaxSteps = cfg.has("max_steps") ? cfg.optInt("max_steps", 40) : 40;
+                st.maxStepsLabel = curMaxSteps <= 0 ? "无限制" : (curMaxSteps + " 步");
                 st.skillsCount = cachedSkills.length();
                 st.skillsEnabled = cfg.optBoolean("enable_skills", true);
                 st.daemonAlive = daemonAlive;
                 st.overlayRunning = FloatingControlService.isRunning;
+                st.overlayStyle = FloatingControlService.getOverlayStyle(this);
+                st.liveUpdatesEnabled = FloatingControlService.isLiveUpdatesEnabled(this);
+                st.liveUpdatesSupported = LiveUpdateNotifier.isSupported();
+                st.liveUpdatesGranted = LiveUpdateNotifier.canPostPromoted(this);
                 st.geekToolsEnabled = cfg.optBoolean("include_shell_tool", true);
                 st.visionEnabled = cfg.optBoolean("enable_vision", false);
                 st.volumeKillswitchEnabled = cfg.optBoolean("enable_volume_killswitch", true);
+                st.virtualDisplayMode = isVirtualDisplayMode();
 
                 UiSheets.showSettingsHub(this, st, new UiSheets.SettingsHubCallback() {
                     @Override
@@ -1733,6 +1863,27 @@ public class MainActivity extends Activity {
                     }
 
                     @Override
+                    public void onToggleVirtualDisplayMode(boolean enabled) {
+                        setVirtualDisplayMode(enabled);
+                        toast(enabled ? "已开启后台虚拟屏无感执行" : "已切回常规前台执行");
+                    }
+
+                    @Override
+                    public void onOpenVirtualDisplayManager() {
+                        openVirtualDisplaySheet();
+                    }
+
+                    @Override
+                    public void onOpenForensics() {
+                        openForensicsSheet();
+                    }
+
+                    @Override
+                    public void onOpenMcpAndSdk() {
+                        openMcpAndSdkSheet();
+                    }
+
+                    @Override
                     public void onThemeSelected(String themeMode) {
                         switchThemeMode(themeMode);
                     }
@@ -1740,6 +1891,42 @@ public class MainActivity extends Activity {
                     @Override
                     public void onToggleOverlay() {
                         toggleOverlay();
+                    }
+
+                    @Override
+                    public void onOverlayStyleSelected(String style) {
+                        FloatingControlService.setOverlayStyle(MainActivity.this, style);
+                        syncOverlayIndicators();
+                        boolean isIsland = FloatingControlService.STYLE_ISLAND.equals(style);
+                        if (FloatingControlService.isRunning) {
+                            Intent i = new Intent(MainActivity.this, FloatingControlService.class);
+                            i.setAction(FloatingControlService.ACTION_REFRESH_CONFIG);
+                            startService(i);
+                            toast(isIsland ? "已切换为顶部灵动岛" : "已切换为悬浮胶囊");
+                        } else {
+                            toast(isIsland ? "已设为顶部灵动岛，开启悬浮控制后生效" : "已设为悬浮胶囊，开启悬浮控制后生效");
+                        }
+                    }
+
+                    @Override
+                    public void onToggleLiveUpdates(boolean enabled) {
+                        FloatingControlService.setLiveUpdatesEnabled(MainActivity.this, enabled);
+                        if (FloatingControlService.isRunning) {
+                            Intent i = new Intent(MainActivity.this, FloatingControlService.class);
+                            i.setAction(FloatingControlService.ACTION_REFRESH_CONFIG);
+                            startService(i);
+                        }
+                        if (enabled && LiveUpdateNotifier.isSupported() && !LiveUpdateNotifier.canPostPromoted(MainActivity.this)) {
+                            toast("已开启，请在系统设置中允许「实时更新」通知");
+                            LiveUpdateNotifier.openPromotionSettings(MainActivity.this);
+                        } else {
+                            toast(enabled ? "已开启 Android 16 系统实况胶囊" : "已关闭系统实况胶囊");
+                        }
+                    }
+
+                    @Override
+                    public void onOpenLiveUpdatesPermission() {
+                        LiveUpdateNotifier.openPromotionSettings(MainActivity.this);
                     }
 
                     @Override
@@ -1775,7 +1962,7 @@ public class MainActivity extends Activity {
                 long verCode = Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
                 info.appVersion = pi.versionName + " (" + verCode + ")";
             } catch (Exception e) {
-                info.appVersion = "0.2.0";
+                info.appVersion = "0.3.0";
             }
 
             String manufacturer = Build.MANUFACTURER != null ? Build.MANUFACTURER : "";
@@ -1842,7 +2029,14 @@ public class MainActivity extends Activity {
                         );
                         if (res.optBoolean("ok", false)) {
                             syncDaemonState();
-                            runOnUiThread(() -> toast("配置已保存"));
+                            runOnUiThread(() -> {
+                                if (FloatingControlService.isRunning) {
+                                    Intent i = new Intent(MainActivity.this, FloatingControlService.class);
+                                    i.setAction(FloatingControlService.ACTION_REFRESH_CONFIG);
+                                    startService(i);
+                                }
+                                toast("配置已保存");
+                            });
                         } else {
                             runOnUiThread(() -> toast("保存失败: " + res.optString("error")));
                         }
@@ -1861,10 +2055,101 @@ public class MainActivity extends Activity {
         });
     }
 
+    private boolean isVirtualDisplayMode() {
+        return getSharedPreferences("minharness_ui", MODE_PRIVATE)
+            .getBoolean("virtual_display_mode", false);
+    }
+
+    private void setVirtualDisplayMode(boolean enabled) {
+        getSharedPreferences("minharness_ui", MODE_PRIVATE)
+            .edit()
+            .putBoolean("virtual_display_mode", enabled)
+            .apply();
+    }
+
+    private void openVirtualDisplaySheet() {
+        io.execute(() -> {
+            try {
+                JSONObject st = HarnessApi.getVirtualDisplay();
+                Bitmap preview = st.optBoolean("active", false)
+                    ? HarnessApi.fetchVirtualDisplayScreenshot()
+                    : null;
+                runOnUiThread(() -> UiSheets.showVirtualDisplaySheet(this, st, preview, op -> {
+                    if ("refresh".equals(op)) {
+                        openVirtualDisplaySheet();
+                        return;
+                    }
+                    io.execute(() -> {
+                        try {
+                            JSONObject res = HarnessApi.controlVirtualDisplay(op, null, null, null);
+                            runOnUiThread(() -> {
+                                toast("虚拟屏操作 " + op + " 完成");
+                                if (res.optBoolean("ok", false)) {
+                                    openVirtualDisplaySheet();
+                                }
+                            });
+                        } catch (Exception e) {
+                            runOnUiThread(() -> toast("虚拟屏操作失败: " + e.getMessage()));
+                        }
+                    });
+                }));
+            } catch (Exception e) {
+                runOnUiThread(() -> toast("查询虚拟屏失败: " + e.getMessage()));
+            }
+        });
+    }
+
+    private void openForensicsSheet() {
+        toast("正在采样 3 秒功耗、唤醒与帧率数据…");
+        io.execute(() -> {
+            try {
+                JSONObject res = HarnessApi.runForensics("all", null, 3);
+                String text = res.optBoolean("ok", false)
+                    ? res.optString("report", "(empty)")
+                    : ("诊断失败: " + res.optString("error", "unknown"));
+                runOnUiThread(() -> UiSheets.showTextSheet(this, "功耗 · 唤醒 · 帧率法医诊断", text));
+            } catch (Exception e) {
+                runOnUiThread(() -> UiSheets.showTextSheet(this, "诊断失败", e.getMessage()));
+            }
+        });
+    }
+
+    private void openMcpAndSdkSheet() {
+        io.execute(() -> {
+            StringBuilder sb = new StringBuilder();
+            try {
+                JSONObject dev = HarnessApi.getDevStatus();
+                sb.append("=== 本机原生编译链 & LSPosed SDK ===\n");
+                sb.append("sdk_dir: ").append(dev.optString("sdk_dir", "/data/local/tmp/mh-sdk")).append("\n");
+                sb.append("核心工具链 (aapt2/ecj/d8/apksigner): ").append(dev.optBoolean("ready", false) ? "已就绪" : "缺失").append("\n");
+                sb.append("Xposed API 82 (compileOnly LSPosed): ").append(dev.optBoolean("xposed_ready", false) ? "已就绪" : "缺失").append("\n");
+                JSONArray projs = dev.optJSONArray("projects");
+                sb.append("已有工程数: ").append(projs != null ? projs.length() : 0).append("\n\n");
+            } catch (Exception e) {
+                sb.append("SDK 状态查询失败: ").append(e.getMessage()).append("\n\n");
+            }
+            try {
+                JSONObject mcp = HarnessApi.getMcpInfo();
+                sb.append("=== 标准 MCP Server 接入指南 ===\n");
+                sb.append("协议版本: ").append(mcp.optString("protocol_version", "2024-11-05")).append("\n");
+                sb.append("HTTP Endpoint: ").append(mcp.optString("endpoint")).append("\n");
+                sb.append("ADB 端口转发: ").append(mcp.optString("adb_forward_cmd")).append("\n");
+                sb.append("工具数: ").append(mcp.optInt("tools_count", 10)).append("\n\n");
+                sb.append("可直接粘贴到 Cursor / Claude Code / Antigravity 的配置:\n");
+                JSONObject cfg = mcp.optJSONObject("client_config");
+                sb.append(cfg != null ? cfg.toString(2) : "{}").append("\n");
+            } catch (Exception e) {
+                sb.append("MCP 信息查询失败: ").append(e.getMessage()).append("\n");
+            }
+            final String out = sb.toString();
+            runOnUiThread(() -> UiSheets.showTextSheet(this, "MCP Server & LSPosed SDK", out));
+        });
+    }
+
     private void toggleOverlay() {
         if (FloatingControlService.isRunning) {
             stopService(new Intent(this, FloatingControlService.class));
-            toast("已关闭悬浮控");
+            toast(FloatingControlService.isIslandStyle(this) ? "已关闭灵动岛" : "已关闭悬浮控");
             overlayChip.postDelayed(this::syncOverlayIndicators, 220);
             return;
         }
@@ -1892,8 +2177,13 @@ public class MainActivity extends Activity {
 
     private void syncOverlayIndicators() {
         boolean on = FloatingControlService.isRunning;
+        boolean island = FloatingControlService.isIslandStyle(this);
         if (overlayChip != null) {
-            overlayChip.setText(on ? "悬浮控 · 开" : "悬浮控");
+            if (island) {
+                overlayChip.setText(on ? "灵动岛 · 开" : "灵动岛");
+            } else {
+                overlayChip.setText(on ? "悬浮控 · 开" : "悬浮控");
+            }
             overlayChip.setTextColor(on ? Theme.GREEN : Theme.MUTED);
             overlayChip.setBackground(Theme.rounded(this, on ? Theme.GREEN_BG : Theme.SURFACE_2, 0, 99));
         }
@@ -1998,6 +2288,7 @@ public class MainActivity extends Activity {
         recycleTrackedBitmaps();
         appliedEventKeys.clear();
         activeTurn = null;
+        lastPausedTurn = null;
         activeTurnHasEvents = false;
         pendingLaunchTask = null;
         showChatLayer();
@@ -2040,6 +2331,10 @@ public class MainActivity extends Activity {
         }
 
         if ("session_started".equals(type) || "turn_started".equals(type)) {
+            if (lastPausedTurn != null) {
+                lastPausedTurn.hideContinueCard();
+                lastPausedTurn = null;
+            }
             showChatLayer();
             if (isReplay || activeTurn == null) {
                 appendUserBubble(ev.optString("task"));
@@ -2155,7 +2450,8 @@ public class MainActivity extends Activity {
                 || "download_github_release".equals(actKind)
                 || "read_notifications".equals(actKind)
                 || "clipboard".equals(actKind)
-                || "shell".equals(actKind);
+                || "shell".equals(actKind)
+                || actKind.startsWith("dev_");
             if (!ok) {
                 activeTurn.addStepRow("动作异常 #" + ev.optInt("step"), ev.optLong("duration_ms") + "ms", out);
             } else if (isSystemAct && !out.isEmpty()) {
@@ -2217,8 +2513,12 @@ public class MainActivity extends Activity {
                 long cHit = ev.optLong("total_cache_hit_tokens");
                 if ("completed".equals(st)) {
                     activeTurn.finishSuccess(summary, steps, pTok, cHit, sessionId);
+                } else if ("max_steps_reached".equals(st)) {
+                    String notice = formatMaxStepsNotice(summary, steps);
+                    activeTurn.finishMaxStepsReached(notice, steps, pTok, cHit, sessionId);
+                    lastPausedTurn = activeTurn;
                 } else {
-                    activeTurn.finishError("[" + st + "] " + summary);
+                    activeTurn.finishError(formatStatusErrorNotice(st, summary));
                 }
             }
             activeTurn = null;
@@ -2289,6 +2589,10 @@ public class MainActivity extends Activity {
         final EditText approvalNote;
         final TextView streamPreview;
         final TextView answerView;
+        final LinearLayout continueCard;
+        final TextView continueText;
+        final TextView continueBtn;
+        final TextView continueUnlimitedBtn;
         final TextView cultivateBtn;
 
         boolean stepsExpanded = false;
@@ -2537,6 +2841,70 @@ public class MainActivity extends Activity {
             ansLp.topMargin = Theme.dp(MainActivity.this, 10);
             root.addView(answerView, ansLp);
 
+            // Inline Max-Steps Pause Card with Continue buttons
+            continueCard = new LinearLayout(MainActivity.this);
+            continueCard.setOrientation(LinearLayout.VERTICAL);
+            continueCard.setBackground(Theme.rounded(MainActivity.this, Theme.AMBER_BG, Theme.AMBER, 16));
+            continueCard.setPadding(sp, sp, sp, sp);
+            continueCard.setVisibility(View.GONE);
+
+            TextView contTitle = new TextView(MainActivity.this);
+            contTitle.setText("⏸ 已达到步数上限，任务已暂停");
+            contTitle.setTextColor(Theme.AMBER);
+            contTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            contTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            continueCard.addView(contTitle);
+
+            continueText = new TextView(MainActivity.this);
+            continueText.setTextColor(Theme.TEXT);
+            continueText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            continueText.setLineSpacing(0f, 1.35f);
+            LinearLayout.LayoutParams ctLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            ctLp.topMargin = Theme.dp(MainActivity.this, 6);
+            continueCard.addView(continueText, ctLp);
+
+            LinearLayout contBtns = new LinearLayout(MainActivity.this);
+            contBtns.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams cbsLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            cbsLp.topMargin = Theme.dp(MainActivity.this, 10);
+
+            continueBtn = Theme.pillChip(MainActivity.this, "▶ 继续执行", Theme.PRIMARY_BTN, 0, Theme.PRIMARY_BTN_TEXT);
+            continueBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            continueBtn.setGravity(Gravity.CENTER);
+            continueBtn.setPadding(Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 9), Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 9));
+
+            continueUnlimitedBtn = Theme.pillChip(MainActivity.this, "∞ 无限制继续", Theme.SURFACE, Theme.AMBER, Theme.AMBER);
+            continueUnlimitedBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            continueUnlimitedBtn.setGravity(Gravity.CENTER);
+            continueUnlimitedBtn.setPadding(Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 9), Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 9));
+
+            contBtns.addView(continueBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            LinearLayout.LayoutParams cuLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            cuLp.leftMargin = Theme.dp(MainActivity.this, 8);
+            contBtns.addView(continueUnlimitedBtn, cuLp);
+            continueCard.addView(contBtns, cbsLp);
+
+            TextView contHint = new TextView(MainActivity.this);
+            contHint.setText("也可直接在下方输入补充要求，或在「设置 → 高级参数」中开启无限制步数");
+            contHint.setTextColor(Theme.MUTED);
+            contHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            contHint.setLineSpacing(0f, 1.25f);
+            LinearLayout.LayoutParams chLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            chLp.topMargin = Theme.dp(MainActivity.this, 7);
+            continueCard.addView(contHint, chLp);
+
+            LinearLayout.LayoutParams ccLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            ccLp.topMargin = Theme.dp(MainActivity.this, 10);
+            root.addView(continueCard, ccLp);
+
             // Subtle one-tap "Distill into Skill" action pill shown after task completion
             cultivateBtn = Theme.pillChip(MainActivity.this, "🌱 提炼为可复用 Skill", Theme.SURFACE, Theme.HAIRLINE, Theme.BRAND);
             cultivateBtn.setVisibility(View.GONE);
@@ -2716,6 +3084,7 @@ public class MainActivity extends Activity {
 
         void finishSuccess(String summary, int steps, long totalPrompt, long totalCacheHit, String sid) {
             clearStreamingPreview();
+            continueCard.setVisibility(View.GONE);
             long p = totalPrompt > 0 ? totalPrompt : promptTokens;
             long c = totalCacheHit > 0 ? totalCacheHit : cacheHitTokens;
             String cacheStr = p > 0 ? (" · 缓存命中 " + Math.round((c * 100.0) / p) + "%") : "";
@@ -2730,14 +3099,74 @@ public class MainActivity extends Activity {
             }
         }
 
+        void finishMaxStepsReached(String notice, int steps, long totalPrompt, long totalCacheHit, String sid) {
+            clearStreamingPreview();
+            long p = totalPrompt > 0 ? totalPrompt : promptTokens;
+            long c = totalCacheHit > 0 ? totalCacheHit : cacheHitTokens;
+            String cacheStr = p > 0 ? (" · 缓存命中 " + Math.round((c * 100.0) / p) + "%") : "";
+            liveDot.setBackground(Theme.circle(Theme.AMBER));
+            accordionTitle.setText("已执行 " + steps + " 步 · 达到步数上限（点击查看步骤）" + cacheStr);
+            answerView.setVisibility(View.GONE);
+            continueText.setText(notice);
+            continueBtn.setOnClickListener(v -> continuePausedSession(sid, null));
+            continueUnlimitedBtn.setOnClickListener(v -> continuePausedSession(sid, 0));
+            continueCard.setVisibility(View.VISIBLE);
+            if (sid != null && !sid.isEmpty() && !"null".equals(sid)) {
+                cultivateBtn.setVisibility(View.VISIBLE);
+                cultivateBtn.setOnClickListener(v -> openSkillCultivate(sid));
+            }
+        }
+
+        void hideContinueCard() {
+            continueCard.setVisibility(View.GONE);
+        }
+
         void finishError(String msg) {
             clearStreamingPreview();
+            continueCard.setVisibility(View.GONE);
             liveDot.setBackground(Theme.circle(Theme.RED));
             accordionTitle.setText("任务未完成（点击查看步骤）");
             answerView.setText(msg);
             answerView.setTextColor(Theme.RED);
             answerView.setVisibility(View.VISIBLE);
         }
+    }
+
+    static String formatMaxStepsNotice(String rawSummary, int totalSteps) {
+        if (rawSummary == null || rawSummary.trim().isEmpty()
+            || rawSummary.trim().startsWith("reached max_steps")) {
+            return "已达到单次任务步数上限（已执行 " + totalSteps + " 步），任务已暂停。点击下方「继续执行」可接着当前进度继续运行，或选择「无限制继续」。";
+        }
+        return rawSummary.trim();
+    }
+
+    static String formatStatusErrorNotice(String status, String rawSummary) {
+        String s = rawSummary == null ? "" : rawSummary.trim();
+        if ("cancelled".equals(status)) {
+            if (s.isEmpty() || "cancelled by user or hardware kill switch".equals(s)) {
+                return "[已取消] 任务已被用户或硬件急停中断";
+            }
+            if (s.startsWith("cancelled")) {
+                return "[已取消] 任务已取消";
+            }
+            return "[已取消] " + s;
+        }
+        if ("failed".equals(status)) {
+            if (s.startsWith("model call error:")) {
+                return "[执行失败] 模型调用失败：" + s.substring("model call error:".length()).trim();
+            }
+            if (s.startsWith("initial screen observation failed:")) {
+                return "[执行失败] 初始屏幕观察失败：" + s.substring("initial screen observation failed:".length()).trim();
+            }
+            if (s.startsWith("stopped: exceeded max_prompt_tokens budget")) {
+                return "[已停止] 超出单次任务 Prompt Token 预算";
+            }
+            return s.isEmpty() ? "[执行失败] 任务未能完成" : ("[执行失败] " + s);
+        }
+        if ("max_steps_reached".equals(status)) {
+            return formatMaxStepsNotice(s, 0);
+        }
+        return s.isEmpty() ? "任务未完成" : ("[" + status + "] " + s);
     }
 
     // === Friendly Chinese Action Formatting ===
@@ -2766,6 +3195,14 @@ public class MainActivity extends Activity {
         if ("download_github_release".equals(kind)) {
             return "GitHub: " + actionObj.optString("repo", "")
                 + (actionObj.has("asset_pattern") ? " (" + actionObj.optString("asset_pattern", "") + ")" : "");
+        }
+        if ("dev_install_sdk".equals(kind)) {
+            String loc = actionObj.optString("local_archive", "").trim();
+            if (!loc.isEmpty()) return "SDK Archive: " + loc;
+            return "GitHub SDK: " + actionObj.optString("repo", "");
+        }
+        if ("dev_build_apk".equals(kind)) {
+            return "Build & Install APK: " + actionObj.optString("project_id", "");
         }
         if ("open_uri".equals(kind)) {
             return "URI: " + actionObj.optString("uri", "");
@@ -2842,6 +3279,33 @@ public class MainActivity extends Activity {
                     return "保存/进化 Skill「" + a.optString("name", a.optString("id")) + "」";
                 case "record_skill_lesson":
                     return "记录 Skill 避坑经验";
+                case "dev_sdk_status":
+                    return "检查本地 Android 编译工具链";
+                case "dev_install_sdk":
+                    return "安装本地原生编译 SDK";
+                case "dev_init_project":
+                    return "lsposed".equalsIgnoreCase(a.optString("template", ""))
+                        ? "创建 LSPosed 模块「" + a.optString("project_id") + "」"
+                        : "创建原生工程「" + a.optString("project_id") + "」";
+                case "dev_list_files":
+                    return "列出工程文件";
+                case "dev_read_file":
+                    return "读取代码 " + a.optString("path");
+                case "dev_write_file":
+                    return "写入代码 " + a.optString("path");
+                case "dev_edit_file":
+                    return "修改代码 " + a.optString("path");
+                case "dev_build_apk":
+                    return (a.optBoolean("install", false) ? "编译并安装 APK「" : "编译 APK「")
+                        + a.optString("project_id") + "」";
+                case "dev_read_logcat":
+                    return "读取 Logcat 日志";
+                case "dev_inspect_app":
+                    return "探测目标应用与 LSPosed 日志";
+                case "virtual_display":
+                    return "虚拟屏控制 (" + a.optString("operation") + ")";
+                case "probe_forensics":
+                    return "功耗/唤醒/帧率采样 (" + a.optString("focus", "all") + ")";
                 case "ask_user": return "请求人工接管";
                 case "done": return "整理结果并完成";
                 case "fail": return "中止任务";

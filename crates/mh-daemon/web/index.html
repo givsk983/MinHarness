@@ -155,6 +155,9 @@
     <span class="pill" id="run-pill">空闲</span>
     <button class="secondary" onclick="openProvidersModal()">🤖 AI 接入</button>
     <button class="purple" onclick="openSkillsModal()">🌱 Skill 工坊 <span id="skill-count-badge"></span></button>
+    <button class="secondary" onclick="openVDisplayModal()">🖥️ 虚拟屏</button>
+    <button class="secondary" onclick="openForensicsModal()">⚡ 功耗帧率</button>
+    <button class="secondary" onclick="openMcpModal()">🔌 MCP</button>
     <button class="secondary" onclick="observeNow()">👁️ 观察屏幕</button>
     <button class="secondary" onclick="openSettings()">⚙️ 配置</button>
   </div>
@@ -189,6 +192,7 @@
         <select id="provider-select" onchange="onProviderQuickSwitch()" style="min-width:165px;"></select>
         <input id="model-input" list="model-presets" style="flex:1.2;min-width:160px;" value="deepseek-flash" placeholder="模型 ID（可直接切换或输入）" onchange="onModelQuickChange()" />
         <datalist id="model-presets"></datalist>
+        <button class="secondary sm" id="btn-quick-refresh-models" title="在线刷新当前接口的可用模型列表" onclick="quickRefreshActiveProviderModels()">🔄</button>
         <select id="effort-select" style="max-width:150px;">
           <option value="off">思考：关闭</option>
           <option value="low">思考：浅度 (low)</option>
@@ -204,11 +208,12 @@
 
       <!-- Optional Active Skill Quick Selector + Action Buttons -->
       <div class="row" style="justify-content:space-between;">
-        <div style="display:flex;gap:8px;align-items:center;flex:1;min-width:200px;">
-          <select id="skill-select" style="max-width:260px;">
+        <div style="display:flex;gap:8px;align-items:center;flex:1;min-width:200px;flex-wrap:wrap;">
+          <select id="skill-select" style="max-width:240px;">
             <option value="">🌱 自动匹配 Skill（默认）</option>
           </select>
           <button class="secondary sm" onclick="openSkillsModal('cultivate')">+ 培养 Skill</button>
+          <label class="chk" style="margin:0;font-size:12px;" title="在不可见虚拟副屏中运行任务，不抢占手机当前前台屏幕"><input type="checkbox" id="chk-vdisplay" /> 🖥️ 后台虚拟屏执行</label>
         </div>
         <div style="display:flex;gap:8px;">
           <button id="btn-start" onclick="startTask()">▶ 启动任务</button>
@@ -302,12 +307,13 @@
         </div>
         <div class="field"><label>API Base URL</label><input id="p-url" /></div>
         <div class="field"><label>API Key / Access Token（留空保持不变）</label><input id="p-key" type="password" placeholder="sk-... 或留空保持现有凭证" /></div>
-        <div class="field"><label>默认模型 ID</label><input id="p-default-model" placeholder="gpt-5.3-codex / deepseek-flash / claude-sonnet-4-5" /></div>
+        <div class="field"><label>默认模型 ID</label><input id="p-default-model" placeholder="gpt-6.1-sol / claude-sonnet-5-5 / gemini-4-hydrogen / deepseek-flash" /></div>
         <div class="field">
           <label>可选模型列表（逗号分隔，可点击右侧在线拉取）</label>
           <div style="display:flex;gap:6px;">
             <input id="p-models" placeholder="model-1, model-2, ..." />
             <button class="secondary sm" style="white-space:nowrap;" onclick="fetchModelsForCurrentForm()">🔄 拉取模型</button>
+            <button class="secondary sm" id="p-reset-models-btn" style="white-space:nowrap;" onclick="resetModelsForCurrentForm()">↺ 恢复预设</button>
           </div>
         </div>
         <div class="field" id="p-oauth-fields" style="display:none;">
@@ -415,7 +421,11 @@
   <div class="modal">
     <h3 style="margin-top:0;">⚙️ MinHarness 系统配置</h3>
     <div class="field"><label>GitHub 下载镜像前缀（可选，如 https://gh-proxy.com）</label><input id="cfg-gh-proxy" placeholder="留空直连 GitHub" /></div>
-    <div class="field"><label>单次任务最大步数</label><input id="cfg-steps" type="number" min="1" max="100" /></div>
+    <div class="field">
+      <label>单次任务最大步数（填 0 或留空 = 无限制，不设上限）</label>
+      <input id="cfg-steps" type="number" min="0" placeholder="0 = 无限制" />
+      <label class="chk" style="margin-top:6px;"><input type="checkbox" id="cfg-steps-unlimited" onchange="onUnlimitedStepsToggle()" /> 不限制单次任务步数（无上限）</label>
+    </div>
     <label class="chk"><input type="checkbox" id="cfg-skills" /> 启用 Skill 技能库与自主培养工具</label>
     <label class="chk"><input type="checkbox" id="cfg-shell" /> 启用 Root / KernelSU 极客工具链</label>
     <label class="chk"><input type="checkbox" id="cfg-vision" /> 启用按需多模态视觉兜底（需多模态模型）</label>
@@ -424,6 +434,84 @@
     <div class="row" style="justify-content:flex-end;margin-top:14px;">
       <button class="secondary" onclick="closeSettings()">取消</button>
       <button onclick="saveSettings()">保存配置</button>
+    </div>
+  </div>
+</div>
+
+<!-- VirtualDisplay Modal -->
+<div class="modal-backdrop" id="vdisplay-modal">
+  <div class="modal wide">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h3 style="margin:0;">🖥️ 后台虚拟副屏（Headless VirtualDisplay）</h3>
+      <button class="secondary sm" onclick="closeVDisplayModal()">关闭</button>
+    </div>
+    <div class="muted" id="vd-status-line" style="margin-bottom:10px;">正在查询虚拟屏状态...</div>
+    <div class="row" style="margin-bottom:12px;">
+      <button class="success sm" onclick="controlVDisplay('create')">创建并切换到虚拟屏</button>
+      <button class="secondary sm" onclick="controlVDisplay('use_virtual')">使用虚拟屏</button>
+      <button class="secondary sm" onclick="controlVDisplay('use_main')">切回主屏 (Display 0)</button>
+      <button class="danger sm" onclick="controlVDisplay('destroy')">销毁虚拟屏</button>
+      <button class="secondary sm" onclick="refreshVDisplayState()">🔄 刷新与截屏预览</button>
+    </div>
+    <div id="vd-preview-wrap" style="text-align:center;">
+      <div class="muted">若虚拟屏中已有应用渲染画面，点击「刷新与截屏预览」可实时查看副屏画面。</div>
+      <img id="vd-preview-img" class="thumb" style="display:none;max-width:260px;margin:10px auto 0;" />
+    </div>
+  </div>
+</div>
+
+<!-- Power & FPS Forensics Modal -->
+<div class="modal-backdrop" id="forensics-modal">
+  <div class="modal wide">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h3 style="margin:0;">⚡ Root 功耗 / 唤醒 / 帧率法医诊断</h3>
+      <button class="secondary sm" onclick="closeForensicsModal()">关闭</button>
+    </div>
+    <div class="row" style="margin-bottom:10px;">
+      <select id="fr-focus" style="max-width:170px;">
+        <option value="all">全量诊断 (all)</option>
+        <option value="power">实时功耗 & 电量 (power)</option>
+        <option value="wakelocks">唤醒源 & 耗电锁 (wakelocks)</option>
+        <option value="fps">帧率 & 丢帧 (fps)</option>
+        <option value="thermal">温控与降频 (thermal)</option>
+      </select>
+      <input id="fr-pkg" style="flex:1;min-width:160px;" placeholder="可选目标包名（留空自动探测前台应用）" />
+      <select id="fr-secs" style="max-width:120px;">
+        <option value="2">采样 2 秒</option>
+        <option value="3" selected>采样 3 秒</option>
+        <option value="5">采样 5 秒</option>
+      </select>
+      <button id="btn-run-forensics" onclick="runForensics()">▶ 立即采样诊断</button>
+    </div>
+    <pre id="forensics-output" style="max-height:55vh;">点击「立即采样诊断」直读电池实时瓦数、内核唤醒源、gfxinfo 帧率与温控降频状态。</pre>
+  </div>
+</div>
+
+<!-- MCP Server & LSPosed SDK Modal -->
+<div class="modal-backdrop" id="mcp-modal">
+  <div class="modal wide">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h3 style="margin:0;">🔌 标准 MCP Server & 本机 LSPosed 编译链</h3>
+      <button class="secondary sm" onclick="closeMcpModal()">关闭</button>
+    </div>
+    <div class="card" style="padding:10px;margin-bottom:10px;">
+      <div style="font-weight:700;font-size:13px;margin-bottom:4px;">📱 本机编译工具链 & Xposed API 82 状态</div>
+      <div id="mcp-sdk-status" class="muted">查询中...</div>
+    </div>
+    <div class="field">
+      <label>MCP HTTP Endpoint（需携带 Bearer Token）</label>
+      <input id="mcp-endpoint" readonly />
+    </div>
+    <div class="field">
+      <label>电脑端 ADB 端口转发（USB 连接时执行）</label>
+      <input id="mcp-adb-cmd" readonly />
+    </div>
+    <div class="field">
+      <label>可直接粘贴到 Cursor / Claude Code / Antigravity 的配置 JSON</label>
+      <textarea id="mcp-config-json" readonly style="min-height:130px;font-family:var(--mono);font-size:12px;"></textarea>
+    </div>
+    <div class="row" style="justify-content:flex-end;">
+      <button class="success sm" onclick="copyMcpConfig()">📋 复制 MCP 配置</button>
     </div>
   </div>
 </div>
@@ -564,6 +652,32 @@ async function onModelQuickChange() {
   });
 }
 
+async function quickRefreshActiveProviderModels() {
+  const pid = document.getElementById('provider-select').value;
+  const btn = document.getElementById('btn-quick-refresh-models');
+  if (!pid || !btn) return;
+  btn.disabled = true;
+  const oldText = btn.textContent;
+  btn.textContent = '…';
+  try {
+    const r = await apiFetch('/api/providers/' + encodeURIComponent(pid) + '/models', { method: 'POST' }).then(x => x.json());
+    if (!r.ok) {
+      alert('刷新模型失败: ' + (r.error || '未知错误'));
+      return;
+    }
+    const curVal = document.getElementById('model-input').value.trim();
+    await loadProviders();
+    if (curVal) document.getElementById('model-input').value = curVal;
+    btn.textContent = '✓';
+    setTimeout(() => { btn.textContent = oldText; }, 1200);
+  } catch (e) {
+    alert('刷新模型失败: ' + (e?.message || e));
+  } finally {
+    btn.disabled = false;
+    if (btn.textContent === '…') btn.textContent = oldText;
+  }
+}
+
 async function fetchStatus() {
   try {
     const s = await apiFetch('/api/status').then(x => x.json());
@@ -604,7 +718,7 @@ function hideStreamBox() {
   document.getElementById('stream-text').textContent = '';
 }
 
-async function startTask(overrideTask, practiceSkillId) {
+async function startTask(overrideTask, practiceSkillId, overrideMaxSteps) {
   const task = (overrideTask ?? document.getElementById('task-input').value).trim();
   if (!task) return alert('请先输入任务描述');
   viewingReplayId = null;
@@ -622,10 +736,12 @@ async function startTask(overrideTask, practiceSkillId) {
     mode: document.getElementById('mode-select').value,
     model: document.getElementById('model-input').value.trim(),
     reasoning_effort: document.getElementById('effort-select').value,
-    skill_ids: chosenSkill ? [chosenSkill] : []
+    skill_ids: chosenSkill ? [chosenSkill] : [],
+    virtual_display: !!document.getElementById('chk-vdisplay')?.checked
   };
   if (practiceSkillId) payload.practice_skill_id = practiceSkillId;
   if (continueSessionId) payload.session_id = continueSessionId;
+  if (overrideMaxSteps !== undefined && overrideMaxSteps !== null) payload.max_steps = overrideMaxSteps;
   const r = await apiFetch('/api/tasks', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -634,6 +750,17 @@ async function startTask(overrideTask, practiceSkillId) {
   if (!r.ok) { alert('启动失败: ' + r.error); return; }
   if (!overrideTask) document.getElementById('task-input').value = '';
   setRunning(true);
+}
+
+function continueFromMaxSteps(sid, overrideMaxSteps) {
+  if (document.getElementById('btn-start').disabled) {
+    return alert('已有任务正在运行，请先停止');
+  }
+  if (sid) setContinueSession(sid);
+  const prompt = overrideMaxSteps === 0
+    ? '继续执行（不限步数），请接着当前进度完成未完成的任务'
+    : '继续执行，请接着当前进度完成未完成的任务';
+  startTask(prompt, null, overrideMaxSteps);
 }
 
 async function stopTask() {
@@ -776,13 +903,31 @@ function renderEvent(ev, sessionId, isReplay) {
     div.innerHTML = `<div class="event-head"><span class="badge warn">STUCK #${ev.step}</span></div><div>检测到界面停滞/循环（count=${ev.identical_count}），已自动注入策略切换提示</div>`;
   } else if (t === 'session_finished') {
     if (!isReplay) { setRunning(false); loadSessions(); loadSkills(); }
+    const statusMap = {
+      completed: '已完成',
+      max_steps_reached: '已达步数上限',
+      cancelled: '已取消',
+      failed: '执行失败'
+    };
+    const isMaxSteps = ev.status === 'max_steps_reached';
+    const badgeCls = ev.status === 'completed' ? 'ok' : (isMaxSteps || ev.status === 'cancelled' ? 'warn' : 'fail');
+    const statusLabel = statusMap[ev.status] || ev.status;
+    let summaryText = ev.summary || '';
+    if (isMaxSteps && (!summaryText || summaryText.startsWith('reached max_steps'))) {
+      summaryText = `已达到单次任务步数上限（已执行 ${ev.total_steps || 0} 步），任务已暂停。点击下方按钮可接着当前进度继续运行。`;
+    }
+    const continueBtns = isMaxSteps
+      ? `<button class="success sm" onclick="continueFromMaxSteps('${esc(sessionId)}', null)">▶ 继续执行</button>
+         <button class="secondary sm" onclick="continueFromMaxSteps('${esc(sessionId)}', 0)">∞ 无限制继续</button>`
+      : '';
     div.innerHTML = `
       <div class="event-head">
-        <span class="badge ${ev.status === 'completed' ? 'ok' : 'warn'}">FINISHED · ${esc(ev.status)}</span>
+        <span class="badge ${badgeCls}">任务结束 · ${esc(statusLabel)}</span>
         <span class="muted">steps=${ev.total_steps}</span>
       </div>
-      <div style="white-space:pre-wrap;"><b>${esc(ev.summary)}</b></div>
+      <div style="white-space:pre-wrap;"><b>${esc(summaryText)}</b></div>
       <div class="row" style="margin-top:8px;">
+        ${continueBtns}
         <button class="purple sm" onclick="openCultivateFromSession('${esc(sessionId)}')">🌱 从本次轨迹提炼培养 Skill</button>
       </div>`;
   } else {
@@ -849,8 +994,8 @@ function newCustomProviderForm() {
     name: '自定义 AI 接入',
     kind: 'openai_chat',
     base_url: 'https://api.openai.com/v1',
-    default_model: 'gpt-4.1',
-    models: ['gpt-4.1'],
+    default_model: 'gpt-6.1-sol',
+    models: ['gpt-6.1-sol'],
     vision_supported: true,
     api_key_optional: false
   });
@@ -882,8 +1027,12 @@ async function saveProviderForm(setActive) {
     body: JSON.stringify(body)
   }).then(x => x.json());
   if (!r.ok) return alert('保存失败: ' + r.error);
+  if (r.provider) fillProviderForm(r.provider);
   await loadProviders();
-  alert(setActive ? '已保存并切换为当前 AI 模型！' : '提供商配置已保存');
+  const syncedSuffix = (r.auto_fetched_models > 0)
+    ? `（已自动同步 ${r.auto_fetched_models} 个最新可用模型）`
+    : '';
+  alert((setActive ? '已保存并切换为当前 AI 模型！' : '提供商配置已保存') + syncedSuffix);
 }
 
 async function deleteCurrentProvider() {
@@ -896,12 +1045,35 @@ async function deleteCurrentProvider() {
 
 async function fetchModelsForCurrentForm() {
   const id = document.getElementById('p-id').value.trim();
-  if (!id) return alert('请先保存此接入配置');
-  const r = await apiFetch('/api/providers/' + encodeURIComponent(id) + '/models', { method: 'POST' }).then(x => x.json());
+  if (!id) return alert('请先填写提供商 ID');
+  const payload = {
+    base_url: document.getElementById('p-url').value.trim(),
+    kind: document.getElementById('p-kind').value,
+    auth_file: document.getElementById('p-auth-file').value.trim(),
+    account_id: document.getElementById('p-account-id').value.trim()
+  };
+  const key = document.getElementById('p-key').value.trim();
+  if (key) payload.api_key = key;
+  const r = await apiFetch('/api/providers/' + encodeURIComponent(id) + '/models', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  }).then(x => x.json());
   if (!r.ok) return alert('拉取模型失败: ' + r.error);
   document.getElementById('p-models').value = (r.models || []).join(', ');
   await loadProviders();
   alert(`成功拉取 ${(r.models || []).length} 个可用模型！`);
+}
+
+async function resetModelsForCurrentForm() {
+  const id = document.getElementById('p-id').value.trim();
+  if (!id) return alert('请先选择内置提供商');
+  const r = await apiFetch('/api/providers/' + encodeURIComponent(id) + '/reset-models', { method: 'POST' }).then(x => x.json());
+  if (!r.ok) return alert('恢复预设失败: ' + r.error);
+  if (r.default_model) document.getElementById('p-default-model').value = r.default_model;
+  document.getElementById('p-models').value = (r.models || []).join(', ');
+  await loadProviders();
+  alert(`已恢复「${id}」的最新内置模型预设（共 ${(r.models || []).length} 个）！`);
 }
 
 async function importLocalCodexAuth() {
@@ -912,7 +1084,10 @@ async function importLocalCodexAuth() {
   }).then(x => x.json());
   if (!r.ok) return alert('导入失败: ' + r.error);
   await loadProviders();
-  alert(`已成功导入本机 Codex OAuth 凭证并切换（account=${r.account_id || 'default'}）`);
+  const syncedSuffix = (r.auto_fetched_models > 0)
+    ? `（已自动同步 ${r.auto_fetched_models} 个最新可用模型）`
+    : '';
+  alert(`已成功导入本机 Codex OAuth 凭证并切换（account=${r.account_id || 'default'}）${syncedSuffix}`);
 }
 
 async function importPastedCodexAuth() {
@@ -926,7 +1101,10 @@ async function importPastedCodexAuth() {
   if (!r.ok) return alert('导入失败: ' + r.error);
   document.getElementById('codex-paste-json').value = '';
   await loadProviders();
-  alert(`Codex 凭证导入成功并已激活（account=${r.account_id || 'auto'}）！`);
+  const syncedSuffix = (r.auto_fetched_models > 0)
+    ? `（已自动同步 ${r.auto_fetched_models} 个最新可用模型）`
+    : '';
+  alert(`Codex 凭证导入成功并已激活（account=${r.account_id || 'auto'}）！${syncedSuffix}`);
 }
 
 // === Skill Workshop & Cultivation Logic ===
@@ -1289,12 +1467,39 @@ async function replaySession(id) {
 }
 
 // === General Settings ===
+function onUnlimitedStepsToggle() {
+  const chk = document.getElementById('cfg-steps-unlimited');
+  const inp = document.getElementById('cfg-steps');
+  if (!chk || !inp) return;
+  if (chk.checked) {
+    const cur = parseInt(inp.value, 10);
+    if (Number.isFinite(cur) && cur > 0) inp.dataset.prevVal = String(cur);
+    inp.value = '0';
+    inp.disabled = true;
+  } else {
+    inp.disabled = false;
+    inp.value = inp.dataset.prevVal || '40';
+  }
+}
+
 async function openSettings() {
   const r = await apiFetch('/api/config').then(x => x.json());
   if (r.ok && r.config) {
     const c = r.config;
     document.getElementById('cfg-gh-proxy').value = c.github_proxy || '';
-    document.getElementById('cfg-steps').value = c.max_steps || 25;
+    const ms = (typeof c.max_steps === 'number' && c.max_steps >= 0) ? c.max_steps : 40;
+    const stepsInp = document.getElementById('cfg-steps');
+    const unlimChk = document.getElementById('cfg-steps-unlimited');
+    if (ms === 0) {
+      if (unlimChk) unlimChk.checked = true;
+      stepsInp.value = '0';
+      stepsInp.disabled = true;
+    } else {
+      if (unlimChk) unlimChk.checked = false;
+      stepsInp.disabled = false;
+      stepsInp.value = String(ms);
+      stepsInp.dataset.prevVal = String(ms);
+    }
     document.getElementById('cfg-skills').checked = c.enable_skills !== false;
     document.getElementById('cfg-shell').checked = !!c.include_shell_tool;
     document.getElementById('cfg-vision').checked = !!c.enable_vision;
@@ -1305,9 +1510,20 @@ async function openSettings() {
 }
 function closeSettings() { document.getElementById('settings-modal').classList.remove('open'); }
 async function saveSettings() {
+  const unlimChk = document.getElementById('cfg-steps-unlimited');
+  const rawSteps = document.getElementById('cfg-steps').value.trim();
+  let parsedSteps = 0;
+  if (!unlimChk || !unlimChk.checked) {
+    if (rawSteps === '') {
+      parsedSteps = 0;
+    } else {
+      const n = parseInt(rawSteps, 10);
+      parsedSteps = (Number.isFinite(n) && n >= 0) ? n : 0;
+    }
+  }
   const body = {
     github_proxy: document.getElementById('cfg-gh-proxy').value.trim(),
-    max_steps: parseInt(document.getElementById('cfg-steps').value, 10) || 25,
+    max_steps: parsedSteps,
     enable_skills: document.getElementById('cfg-skills').checked,
     include_shell_tool: document.getElementById('cfg-shell').checked,
     enable_vision: document.getElementById('cfg-vision').checked,
@@ -1346,6 +1562,103 @@ function connectWs() {
       renderEvent(ev, ev.session_id, false);
     } catch {}
   };
+}
+
+// === VirtualDisplay, Forensics & MCP Modals ===
+function openVDisplayModal() {
+  document.getElementById('vdisplay-modal').classList.add('open');
+  refreshVDisplayState();
+}
+function closeVDisplayModal() {
+  document.getElementById('vdisplay-modal').classList.remove('open');
+}
+async function refreshVDisplayState() {
+  const el = document.getElementById('vd-status-line');
+  const img = document.getElementById('vd-preview-img');
+  try {
+    const r = await apiFetch('/api/vdisplay').then(x => x.json());
+    if (r.active) {
+      el.textContent = `已激活 VirtualDisplay #${r.display_id} (${r.width}×${r.height} @ ${r.dpi}dpi, tier=${r.tier}) · 当前动作路由：${r.routed_to_virtual ? '后台虚拟屏' : '主屏 Display 0'}`;
+      const tokQ = authToken ? `&token=${encodeURIComponent(authToken)}` : '';
+      img.src = `/api/vdisplay/screenshot?t=${Date.now()}${tokQ}`;
+      img.onload = () => { img.style.display = 'block'; };
+      img.onerror = () => { img.style.display = 'none'; };
+    } else {
+      el.textContent = `未创建虚拟屏 · 当前动作路由：主屏 Display ${r.active_display_id || 0}`;
+      img.style.display = 'none';
+    }
+  } catch (e) {
+    el.textContent = '查询虚拟屏失败: ' + (e?.message || e);
+  }
+}
+async function controlVDisplay(operation) {
+  const r = await apiFetch('/api/vdisplay', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ operation })
+  }).then(x => x.json());
+  if (!r.ok) return alert('虚拟屏操作失败: ' + r.error);
+  refreshVDisplayState();
+}
+
+function openForensicsModal() {
+  document.getElementById('forensics-modal').classList.add('open');
+}
+function closeForensicsModal() {
+  document.getElementById('forensics-modal').classList.remove('open');
+}
+async function runForensics() {
+  const btn = document.getElementById('btn-run-forensics');
+  const out = document.getElementById('forensics-output');
+  const focus = document.getElementById('fr-focus').value;
+  const pkg = document.getElementById('fr-pkg').value.trim();
+  const secs = document.getElementById('fr-secs').value;
+  btn.disabled = true;
+  btn.textContent = '采样中...';
+  out.textContent = '正在执行只读 Root 法医采样，请稍候...';
+  try {
+    const qs = new URLSearchParams({ focus, sample_secs: secs });
+    if (pkg) qs.set('package_name', pkg);
+    const r = await apiFetch('/api/forensics?' + qs.toString()).then(x => x.json());
+    out.textContent = r.ok ? (r.report || '') : ('诊断失败: ' + (r.error || 'unknown'));
+  } catch (e) {
+    out.textContent = '请求失败: ' + (e?.message || e);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '▶ 立即采样诊断';
+  }
+}
+
+async function openMcpModal() {
+  document.getElementById('mcp-modal').classList.add('open');
+  try {
+    const [mcp, dev] = await Promise.all([
+      apiFetch('/api/mcp/info').then(x => x.json()),
+      apiFetch('/api/dev/status').then(x => x.json()).catch(() => ({}))
+    ]);
+    if (mcp.ok) {
+      document.getElementById('mcp-endpoint').value = mcp.endpoint || '';
+      document.getElementById('mcp-adb-cmd').value = mcp.adb_forward_cmd || '';
+      document.getElementById('mcp-config-json').value = JSON.stringify(mcp.client_config || {}, null, 2);
+    }
+    const sdkEl = document.getElementById('mcp-sdk-status');
+    if (dev.ok) {
+      sdkEl.textContent = `核心编译链：${dev.ready ? '✅ 已就绪' : '⚠️ 未安装'} · Xposed API 82 (LSPosed)：${dev.xposed_ready ? '✅ 已就绪' : '⚠️ 缺失 xposed-api-82.jar'} · 工程数：${(dev.projects || []).length}`;
+    } else {
+      sdkEl.textContent = '无法获取本地 SDK 状态: ' + (dev.error || 'unknown');
+    }
+  } catch (e) {
+    document.getElementById('mcp-sdk-status').textContent = '加载失败: ' + (e?.message || e);
+  }
+}
+function closeMcpModal() {
+  document.getElementById('mcp-modal').classList.remove('open');
+}
+async function copyMcpConfig() {
+  const txt = document.getElementById('mcp-config-json').value;
+  if (!txt) return;
+  await navigator.clipboard?.writeText(txt);
+  alert('已复制 MCP 客户端 JSON 配置到剪贴板');
 }
 
 fetchDevice();

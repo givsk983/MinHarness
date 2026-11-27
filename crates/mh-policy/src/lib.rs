@@ -179,12 +179,33 @@ impl PolicyEngine {
             | GuiAction::InspectVisual { .. }
             | GuiAction::WakeScreen
             | GuiAction::ProbeSystem { .. }
+            | GuiAction::ProbeForensics { .. }
             | GuiAction::ListSkills { .. }
-            | GuiAction::LoadSkill { .. } => return PolicyDecision::Allow,
+            | GuiAction::LoadSkill { .. }
+            | GuiAction::DevSdkStatus
+            | GuiAction::DevListFiles { .. }
+            | GuiAction::DevReadFile { .. }
+            | GuiAction::DevReadLogcat { .. }
+            | GuiAction::DevInspectApp { .. } => return PolicyDecision::Allow,
             GuiAction::KsuModule { operation, .. } if operation.eq_ignore_ascii_case("list") => {
                 return PolicyDecision::Allow;
             }
+            GuiAction::VirtualDisplay { operation, .. }
+                if operation.eq_ignore_ascii_case("status") =>
+            {
+                return PolicyDecision::Allow;
+            }
             _ => {}
+        }
+
+        if let GuiAction::VirtualDisplay { .. } = action {
+            return match self.cfg.mode {
+                PolicyMode::ObserveOnly => PolicyDecision::Deny {
+                    reason: "creating or switching virtual displays is disabled in observe_only mode"
+                        .to_string(),
+                },
+                PolicyMode::SafeGui | PolicyMode::FullAuto => PolicyDecision::Allow,
+            };
         }
 
         // Skill cultivation / persistence guardrails (defends against prompt-injection poisoning)
@@ -333,6 +354,60 @@ impl PolicyEngine {
                             PolicyDecision::Allow
                         }
                     }
+                };
+            }
+            _ => {}
+        }
+
+        // Sandboxed on-device Android app development tools (jailed to projects_dir / sdk_dir)
+        match action {
+            GuiAction::DevInitProject { .. }
+            | GuiAction::DevWriteFile { .. }
+            | GuiAction::DevEditFile { .. } => {
+                return match self.cfg.mode {
+                    PolicyMode::ObserveOnly => PolicyDecision::Deny {
+                        reason: "project file creation/editing is disabled in observe_only mode"
+                            .to_string(),
+                    },
+                    PolicyMode::SafeGui | PolicyMode::FullAuto => PolicyDecision::Allow,
+                };
+            }
+            GuiAction::DevBuildApk {
+                project_id,
+                install,
+                ..
+            } => {
+                return match self.cfg.mode {
+                    PolicyMode::ObserveOnly => PolicyDecision::Deny {
+                        reason: "APK compilation/installation is disabled in observe_only mode"
+                            .to_string(),
+                    },
+                    PolicyMode::SafeGui if *install => PolicyDecision::RequireApproval {
+                        reason: format!("编译并安装原生应用「{}」到本机", project_id),
+                        risk: RiskLevel::Medium,
+                    },
+                    PolicyMode::SafeGui | PolicyMode::FullAuto => PolicyDecision::Allow,
+                };
+            }
+            GuiAction::DevInstallSdk {
+                repo,
+                local_archive,
+                ..
+            } => {
+                let src = local_archive
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(repo.as_deref().filter(|s| !s.trim().is_empty()))
+                    .unwrap_or("configured SDK source");
+                return match self.cfg.mode {
+                    PolicyMode::ObserveOnly => PolicyDecision::Deny {
+                        reason: "SDK installation is disabled in observe_only mode".to_string(),
+                    },
+                    PolicyMode::SafeGui => PolicyDecision::RequireApproval {
+                        reason: format!("下载并安装本地原生编译工具链（{}）", src),
+                        risk: RiskLevel::High,
+                    },
+                    PolicyMode::FullAuto => PolicyDecision::Allow,
                 };
             }
             _ => {}
@@ -1243,6 +1318,7 @@ mod tests {
             foreground_package: pkg.to_string(),
             foreground_activity: ".Main".to_string(),
             screen: ScreenSize::default(),
+            display_id: 0,
             rotation: 0,
             screen_on: true,
             screen_locked: false,
@@ -1562,5 +1638,126 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn enforces_dev_tool_policy_across_all_modes() {
+        let snap = sample_snapshot("com.minharness.app", "MinHarness", false);
+
+        let observe = PolicyEngine::new(PolicyConfig {
+            mode: PolicyMode::ObserveOnly,
+            ..Default::default()
+        });
+        let safe = PolicyEngine::new(PolicyConfig {
+            mode: PolicyMode::SafeGui,
+            ..Default::default()
+        });
+        let full = PolicyEngine::new(PolicyConfig {
+            mode: PolicyMode::FullAuto,
+            ..Default::default()
+        });
+
+        let read_act = GuiAction::DevReadFile {
+            project_id: "demo".into(),
+            path: "src/MainActivity.java".into(),
+            start_line: None,
+            end_line: None,
+        };
+        let write_act = GuiAction::DevWriteFile {
+            project_id: "demo".into(),
+            path: "src/MainActivity.java".into(),
+            content: "// code".into(),
+        };
+        let build_only = GuiAction::DevBuildApk {
+            project_id: "demo".into(),
+            install: false,
+            clean: false,
+        };
+        let build_install = GuiAction::DevBuildApk {
+            project_id: "demo".into(),
+            install: true,
+            clean: false,
+        };
+        let install_sdk = GuiAction::DevInstallSdk {
+            repo: Some("owner/sdk".into()),
+            asset_pattern: None,
+            local_archive: None,
+        };
+
+        // ObserveOnly allows read-only dev probes/reads and denies mutating dev actions
+        assert_eq!(observe.evaluate(&GuiAction::DevSdkStatus, &snap), PolicyDecision::Allow);
+        assert_eq!(observe.evaluate(&read_act, &snap), PolicyDecision::Allow);
+        assert!(matches!(observe.evaluate(&write_act, &snap), PolicyDecision::Deny { .. }));
+        assert!(matches!(observe.evaluate(&build_only, &snap), PolicyDecision::Deny { .. }));
+        assert!(matches!(observe.evaluate(&build_install, &snap), PolicyDecision::Deny { .. }));
+        assert!(matches!(observe.evaluate(&install_sdk, &snap), PolicyDecision::Deny { .. }));
+
+        // SafeGui allows sandboxed project edits/builds, requires approval for APK install & SDK install
+        assert_eq!(safe.evaluate(&write_act, &snap), PolicyDecision::Allow);
+        assert_eq!(safe.evaluate(&build_only, &snap), PolicyDecision::Allow);
+        assert!(matches!(
+            safe.evaluate(&build_install, &snap),
+            PolicyDecision::RequireApproval {
+                risk: RiskLevel::Medium,
+                ..
+            }
+        ));
+        assert!(matches!(
+            safe.evaluate(&install_sdk, &snap),
+            PolicyDecision::RequireApproval {
+                risk: RiskLevel::High,
+                ..
+            }
+        ));
+
+        // FullAuto allows all dev actions
+        assert_eq!(full.evaluate(&write_act, &snap), PolicyDecision::Allow);
+        assert_eq!(full.evaluate(&build_only, &snap), PolicyDecision::Allow);
+        assert_eq!(full.evaluate(&build_install, &snap), PolicyDecision::Allow);
+        assert_eq!(full.evaluate(&install_sdk, &snap), PolicyDecision::Allow);
+    }
+
+    #[test]
+    fn allows_virtual_display_forensics_and_inspect_with_observe_guard() {
+        let snap = sample_snapshot("com.minharness.app", "MinHarness", false);
+        let observe = PolicyEngine::new(PolicyConfig {
+            mode: PolicyMode::ObserveOnly,
+            ..Default::default()
+        });
+        let safe = PolicyEngine::new(PolicyConfig {
+            mode: PolicyMode::SafeGui,
+            ..Default::default()
+        });
+
+        let forensics = GuiAction::ProbeForensics {
+            focus: "all".into(),
+            package_name: None,
+            sample_secs: Some(3),
+        };
+        let inspect = GuiAction::DevInspectApp {
+            package_name: Some("com.android.settings".into()),
+            mode: Some("all".into()),
+        };
+        let vd_status = GuiAction::VirtualDisplay {
+            operation: "status".into(),
+            width: None,
+            height: None,
+            dpi: None,
+        };
+        let vd_create = GuiAction::VirtualDisplay {
+            operation: "create".into(),
+            width: Some(1080),
+            height: Some(2400),
+            dpi: Some(420),
+        };
+
+        assert_eq!(observe.evaluate(&forensics, &snap), PolicyDecision::Allow);
+        assert_eq!(observe.evaluate(&inspect, &snap), PolicyDecision::Allow);
+        assert_eq!(observe.evaluate(&vd_status, &snap), PolicyDecision::Allow);
+        assert!(matches!(
+            observe.evaluate(&vd_create, &snap),
+            PolicyDecision::Deny { .. }
+        ));
+        assert_eq!(safe.evaluate(&vd_create, &snap), PolicyDecision::Allow);
     }
 }

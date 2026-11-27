@@ -179,11 +179,67 @@ impl GeminiProvider {
         });
 
         let model_lower = self.cfg.model.to_ascii_lowercase();
-        let supports_thinking = model_lower.contains("2.5")
-            || model_lower.contains("gemini-3")
-            || model_lower.contains("thinking");
-        if supports_thinking {
-            let level = ThinkingLevel::parse(&self.cfg.reasoning_effort);
+        let base_model = model_lower.rsplit('/').next().unwrap_or(&model_lower);
+        let level = ThinkingLevel::parse(&self.cfg.reasoning_effort);
+        if base_model.contains("gemini-4") {
+            match level {
+                ThinkingLevel::Off => {
+                    gen_cfg["thinkingConfig"] = json!({
+                        "thinkingLevel": "minimal",
+                        "includeThoughts": false
+                    });
+                }
+                ThinkingLevel::Low => {
+                    gen_cfg["thinkingConfig"] = json!({
+                        "thinkingLevel": "low",
+                        "includeThoughts": true
+                    });
+                    gen_cfg["maxOutputTokens"] = json!(self.cfg.max_tokens.max(8192));
+                }
+                ThinkingLevel::High => {
+                    gen_cfg["thinkingConfig"] = json!({
+                        "thinkingLevel": "high",
+                        "includeThoughts": true
+                    });
+                    gen_cfg["maxOutputTokens"] = json!(self.cfg.max_tokens.max(12288));
+                }
+                ThinkingLevel::Max => {
+                    gen_cfg["thinkingConfig"] = json!({
+                        "thinkingLevel": "xhigh",
+                        "includeThoughts": true
+                    });
+                    gen_cfg["maxOutputTokens"] = json!(self.cfg.max_tokens.max(16384));
+                }
+            }
+        } else if base_model.contains("gemini-3") {
+            match level {
+                ThinkingLevel::Off => {
+                    let lvl = if base_model.contains("pro") {
+                        "low"
+                    } else {
+                        "minimal"
+                    };
+                    gen_cfg["thinkingConfig"] = json!({
+                        "thinkingLevel": lvl,
+                        "includeThoughts": false
+                    });
+                }
+                ThinkingLevel::Low => {
+                    gen_cfg["thinkingConfig"] = json!({
+                        "thinkingLevel": "low",
+                        "includeThoughts": true
+                    });
+                    gen_cfg["maxOutputTokens"] = json!(self.cfg.max_tokens.max(8192));
+                }
+                ThinkingLevel::High | ThinkingLevel::Max => {
+                    gen_cfg["thinkingConfig"] = json!({
+                        "thinkingLevel": "high",
+                        "includeThoughts": true
+                    });
+                    gen_cfg["maxOutputTokens"] = json!(self.cfg.max_tokens.max(12288));
+                }
+            }
+        } else if base_model.contains("2.5") || base_model.contains("thinking") {
             let budget = match level {
                 ThinkingLevel::Off => 0,
                 ThinkingLevel::Low => 1024,
@@ -196,7 +252,7 @@ impl GeminiProvider {
                     "thinkingBudget": budget
                 });
                 gen_cfg["maxOutputTokens"] = json!(self.cfg.max_tokens.max(budget + 4096));
-            } else if !model_lower.contains("2.5-pro") {
+            } else if !base_model.contains("2.5-pro") {
                 gen_cfg["thinkingConfig"] = json!({
                     "thinkingBudget": 0
                 });

@@ -74,7 +74,10 @@ pub(crate) struct ChatCompletionRequest<'a> {
     reasoning_effort: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
-    max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,64 +130,58 @@ impl OpenAiCompatProvider {
         let is_legacy_reasoner = model_lower.contains("reasoner");
         let level = ThinkingLevel::parse(&self.cfg.reasoning_effort);
 
-        let (thinking, reasoning_effort, temperature, effective_max_tokens) = match self.dialect {
+        let (thinking, reasoning_effort, temperature, max_tokens, max_completion_tokens) = match self.dialect {
             ProviderDialect::DeepSeek => match level {
                 ThinkingLevel::Off if !is_legacy_reasoner => (
                     Some(ThinkingParam { kind: "disabled" }),
                     None,
                     Some(self.cfg.temperature),
-                    self.cfg.max_tokens.max(1024),
+                    Some(self.cfg.max_tokens.max(1024)),
+                    None,
                 ),
                 ThinkingLevel::Low => (
                     Some(ThinkingParam { kind: "enabled" }),
                     Some("low"),
                     None,
-                    self.cfg.max_tokens.max(4096),
+                    Some(self.cfg.max_tokens.max(4096)),
+                    None,
                 ),
                 ThinkingLevel::Max => (
                     Some(ThinkingParam { kind: "enabled" }),
                     Some("max"),
                     None,
-                    self.cfg.max_tokens.max(16384),
+                    Some(self.cfg.max_tokens.max(16384)),
+                    None,
                 ),
                 _ => (
                     Some(ThinkingParam { kind: "enabled" }),
                     Some("high"),
                     None,
-                    self.cfg.max_tokens.max(8192),
+                    Some(self.cfg.max_tokens.max(8192)),
+                    None,
                 ),
             },
             ProviderDialect::OpenAi => {
-                let is_reasoning_family = model_lower.starts_with("o1")
-                    || model_lower.starts_with("o3")
-                    || model_lower.starts_with("o4")
-                    || model_lower.starts_with("gpt-5")
-                    || model_lower.contains("codex")
-                    || model_lower.contains("reasoner")
-                    || model_lower.contains("thinking");
+                let is_reasoning_family = crate::types::is_openai_reasoning_family(&self.cfg.model);
                 let eff = match level {
                     ThinkingLevel::Off => None,
                     ThinkingLevel::Low => Some("low"),
                     ThinkingLevel::High => Some("high"),
                     ThinkingLevel::Max => Some("high"),
                 };
-                (
-                    None,
-                    if is_reasoning_family { eff } else { None },
-                    if is_reasoning_family && eff.is_some() {
-                        None
-                    } else {
-                        Some(self.cfg.temperature)
-                    },
-                    if is_reasoning_family && eff.is_some() {
-                        self.cfg.max_tokens.max(8192)
-                    } else {
-                        self.cfg.max_tokens
-                    },
-                )
+                if is_reasoning_family {
+                    let max_comp = match level {
+                        ThinkingLevel::Max => self.cfg.max_tokens.max(16384),
+                        ThinkingLevel::High => self.cfg.max_tokens.max(8192),
+                        ThinkingLevel::Low | ThinkingLevel::Off => self.cfg.max_tokens.max(4096),
+                    };
+                    (None, eff, None, None, Some(max_comp))
+                } else {
+                    (None, None, Some(self.cfg.temperature), Some(self.cfg.max_tokens), None)
+                }
             }
             ProviderDialect::Generic => {
-                (None, None, Some(self.cfg.temperature), self.cfg.max_tokens)
+                (None, None, Some(self.cfg.temperature), Some(self.cfg.max_tokens), None)
             }
         };
 
@@ -196,7 +193,8 @@ impl OpenAiCompatProvider {
             thinking,
             reasoning_effort,
             temperature,
-            max_tokens: effective_max_tokens,
+            max_tokens,
+            max_completion_tokens,
             stream,
             stream_options: if stream {
                 Some(StreamOptions {

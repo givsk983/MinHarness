@@ -1,8 +1,9 @@
 use crate::config::AppConfig;
 use axum::{
+    body::Bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path, Request, State,
+        Path, Query, Request, State,
     },
     http::{header, StatusCode},
     middleware::{self, Next},
@@ -21,8 +22,8 @@ use mh_core::{
     SkillMeta, SkillStore, TrajectoryStore,
 };
 use mh_model::{
-    build_provider, detect_local_codex_auth_path, fetch_provider_models, load_codex_auth_from_path,
-    parse_codex_auth_json, ProviderKind, ProviderProfile,
+    build_provider, default_provider_profiles, detect_local_codex_auth_path, fetch_provider_models,
+    load_codex_auth_from_path, parse_codex_auth_json, ProviderKind, ProviderProfile,
 };
 use mh_policy::{PolicyConfig, PolicyEngine, PolicyMode};
 use serde::{Deserialize, Serialize};
@@ -133,6 +134,15 @@ impl WebState {
 pub fn router(state: Arc<WebState>) -> Router {
     let protected = Router::new()
         .route("/api/device", get(device_handler))
+        .route("/api/dev/status", get(dev_status_handler))
+        .route(
+            "/api/vdisplay",
+            get(get_vdisplay_handler).post(control_vdisplay_handler),
+        )
+        .route("/api/vdisplay/screenshot", get(vdisplay_screenshot_handler))
+        .route("/api/forensics", get(forensics_handler))
+        .route("/api/mcp/info", get(mcp_info_handler))
+        .route("/mcp", post(crate::mcp::mcp_http_handler))
         .route("/api/observe", get(observe_handler))
         .route("/api/status", get(status_handler))
         .route("/api/config", get(get_config_handler).post(update_config_handler))
@@ -145,6 +155,10 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/providers/codex/import", post(import_codex_auth_handler))
         .route("/api/providers/:id", delete(delete_provider_handler))
         .route("/api/providers/:id/models", post(fetch_provider_models_handler))
+        .route(
+            "/api/providers/:id/reset-models",
+            post(reset_provider_models_handler),
+        )
         // Skill Workshop & Cultivation APIs
         .route("/api/skills", get(list_skills_handler).post(save_skill_handler))
         .route("/api/skills/cultivate", post(cultivate_skill_handler))
@@ -303,6 +317,124 @@ async fn device_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
     }
 }
 
+async fn dev_status_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
+    match st.device.dev_sdk_status().await {
+        Ok(val) => (StatusCode::OK, Json(val)),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "ready": false, "xposed_ready": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn get_vdisplay_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
+    match st.device.virtual_display_status().await {
+        Ok(val) => (StatusCode::OK, Json(val)),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct VDisplayControlReq {
+    operation: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    dpi: Option<u32>,
+}
+
+async fn control_vdisplay_handler(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<VDisplayControlReq>,
+) -> impl IntoResponse {
+    match st
+        .device
+        .virtual_display_control(&req.operation, req.width, req.height, req.dpi)
+        .await
+    {
+        Ok(val) => (StatusCode::OK, Json(val)),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn vdisplay_screenshot_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
+    match st.device.virtual_display_screenshot().await {
+        Ok((bytes, mime)) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ForensicsQuery {
+    focus: Option<String>,
+    package_name: Option<String>,
+    sample_secs: Option<u32>,
+}
+
+async fn forensics_handler(
+    State(st): State<Arc<WebState>>,
+    Query(q): Query<ForensicsQuery>,
+) -> impl IntoResponse {
+    let focus = q.focus.as_deref().unwrap_or("all");
+    let secs = q.sample_secs.unwrap_or(3).clamp(1, 8);
+    match st
+        .device
+        .run_forensics(focus, q.package_name.as_deref(), secs)
+        .await
+    {
+        Ok(report) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "focus": focus,
+                "sample_secs": secs,
+                "report": report
+            })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn mcp_info_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
+    let cfg = st.cfg.read().await;
+    let bind = cfg.server.bind.clone();
+    let endpoint = format!("http://{}/mcp", bind);
+    let tools_count = crate::mcp::mcp_tool_definitions().len();
+    let snippet = serde_json::json!({
+        "mcpServers": {
+            "minharness-android": {
+                "url": endpoint,
+                "headers": {
+                    "Authorization": format!("Bearer {}", st.auth_token)
+                }
+            }
+        }
+    });
+    Json(serde_json::json!({
+        "ok": true,
+        "protocol_version": "2024-11-05",
+        "endpoint": endpoint,
+        "bind": bind,
+        "auth_token": st.auth_token,
+        "tools_count": tools_count,
+        "adb_forward_cmd": "adb forward tcp:18080 tcp:18080",
+        "stdio_cmd": "minharness --transport adb mcp",
+        "client_config": snippet
+    }))
+}
+
 async fn observe_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
     match st.device.observe(true).await {
         Ok(snap) => {
@@ -362,6 +494,8 @@ struct StatusResp {
     enable_skills: bool,
     skills_count: usize,
     codex_auth_detected: bool,
+    active_display_id: u32,
+    mcp_endpoint: String,
     pending_approvals: Vec<mh_core::PendingApproval>,
 }
 
@@ -387,11 +521,13 @@ async fn status_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
 
     let pending = st.approvals.list_pending().await;
     let skills_count = st.skills.list_skills().await.map(|v| v.len()).unwrap_or(0);
+    let active_display_id = st.device.active_display_id().await;
     let cfg = st.cfg.read().await;
     let active_p = cfg.active_provider();
     let has_cred = active_p
         .map(|p| p.has_credentials())
         .unwrap_or_else(|| !cfg.model.api_key.trim().is_empty());
+    let mcp_endpoint = format!("http://{}/mcp", cfg.server.bind);
 
     Json(StatusResp {
         running,
@@ -420,6 +556,8 @@ async fn status_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
         enable_skills: cfg.agent.enable_skills,
         skills_count,
         codex_auth_detected: detect_local_codex_auth_path().is_some(),
+        active_display_id,
+        mcp_endpoint,
         pending_approvals: pending,
     })
 }
@@ -447,6 +585,9 @@ struct ConfigView {
     enable_volume_killswitch: bool,
     full_auto_protect_payments: bool,
     max_sessions: usize,
+    enable_dev_tools: bool,
+    dev_sdk_dir: String,
+    dev_projects_dir: String,
 }
 
 async fn get_config_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
@@ -483,6 +624,9 @@ async fn get_config_handler(State(st): State<Arc<WebState>>) -> impl IntoRespons
             enable_volume_killswitch: cfg.policy.enable_volume_killswitch,
             full_auto_protect_payments: cfg.policy.full_auto_protect_payments,
             max_sessions: cfg.agent.max_sessions,
+            enable_dev_tools: cfg.dev.enabled,
+            dev_sdk_dir: cfg.dev.sdk_dir.clone(),
+            dev_projects_dir: cfg.dev.projects_dir.clone(),
         }
     }))
 }
@@ -507,6 +651,9 @@ struct UpdateConfigReq {
     enable_volume_killswitch: Option<bool>,
     full_auto_protect_payments: Option<bool>,
     max_sessions: Option<usize>,
+    enable_dev_tools: Option<bool>,
+    dev_sdk_dir: Option<String>,
+    dev_projects_dir: Option<String>,
 }
 
 async fn update_config_handler(
@@ -555,7 +702,7 @@ async fn update_config_handler(
         cfg.policy.mode = mode;
     }
     if let Some(ms) = req.max_steps {
-        cfg.agent.max_steps = ms.clamp(1, 100);
+        cfg.agent.max_steps = ms;
     }
     if let Some(sd) = req.settle_delay_ms {
         cfg.agent.settle_delay_ms = sd.clamp(0, 5000);
@@ -594,6 +741,15 @@ async fn update_config_handler(
     }
     if let Some(max_s) = req.max_sessions {
         cfg.agent.max_sessions = max_s.min(500);
+    }
+    if let Some(ed) = req.enable_dev_tools {
+        cfg.dev.enabled = ed;
+    }
+    if let Some(sdk) = req.dev_sdk_dir.filter(|s| !s.trim().is_empty()) {
+        cfg.dev.sdk_dir = sdk.trim().to_string();
+    }
+    if let Some(proj) = req.dev_projects_dir.filter(|s| !s.trim().is_empty()) {
+        cfg.dev.projects_dir = proj.trim().to_string();
     }
 
     match st.persist_config(&cfg).await {
@@ -726,17 +882,38 @@ async fn upsert_provider_handler(
         );
     }
 
-    let mut models: Vec<String> = req
+    let raw_models: Vec<String> = req
         .models
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    let mut models = raw_models.clone();
     if !models.iter().any(|m| m == &default_model) {
         models.insert(0, default_model.clone());
     }
 
     let mut cfg = st.cfg.write().await;
+    let (is_new, prev_models_snapshot) =
+        if let Some(existing) = cfg.providers.iter().find(|p| p.id == clean_id) {
+            (false, existing.models.clone())
+        } else {
+            (true, Vec::new())
+        };
+    let creds_updated = req
+        .api_key
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        || (is_new && req.api_key_optional.unwrap_or(false));
+    let models_manually_customized = if raw_models.is_empty() {
+        false
+    } else if is_new {
+        !(raw_models.len() == 1 && raw_models[0] == default_model)
+    } else {
+        raw_models != prev_models_snapshot
+    };
+
     if let Some(existing) = cfg.providers.iter_mut().find(|p| p.id == clean_id) {
         existing.name = name;
         if let Some(k) = req.kind.as_deref() {
@@ -802,24 +979,49 @@ async fn upsert_provider_handler(
         let _ = cfg.select_provider(&clean_id, Some(&default_model));
     }
 
-    match st.persist_config(&cfg).await {
-        Ok(()) => {
-            let active_id = cfg.model.active_provider.clone();
-            let view = cfg
-                .providers
-                .iter()
-                .find(|p| p.id == clean_id)
-                .map(|p| to_provider_view(p, &active_id));
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({ "ok": true, "provider": view })),
-            )
-        }
-        Err(err) => (
+    if let Err(err) = st.persist_config(&cfg).await {
+        return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "ok": false, "error": err })),
-        ),
+        );
     }
+
+    let profile_snapshot = cfg.providers.iter().find(|p| p.id == clean_id).cloned();
+    drop(cfg);
+
+    let mut auto_fetched_models: usize = 0;
+    if creds_updated && !models_manually_customized {
+        if let Some(ref snap) = profile_snapshot {
+            if let Ok(Ok(fetched)) =
+                tokio::time::timeout(Duration::from_secs(6), fetch_provider_models(snap)).await
+            {
+                if !fetched.is_empty() {
+                    auto_fetched_models = fetched.len();
+                    let mut cfg = st.cfg.write().await;
+                    if let Some(p) = cfg.providers.iter_mut().find(|p| p.id == clean_id) {
+                        merge_fetched_models(p, &fetched);
+                    }
+                    let _ = st.persist_config(&cfg).await;
+                }
+            }
+        }
+    }
+
+    let cfg = st.cfg.read().await;
+    let active_id = cfg.model.active_provider.clone();
+    let view = cfg
+        .providers
+        .iter()
+        .find(|p| p.id == clean_id)
+        .map(|p| to_provider_view(p, &active_id));
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "provider": view,
+            "auto_fetched_models": auto_fetched_models,
+        })),
+    )
 }
 
 async fn delete_provider_handler(
@@ -967,50 +1169,182 @@ async fn import_codex_auth_handler(
         let _ = cfg.select_provider(&target_pid, None);
     }
 
-    match st.persist_config(&cfg).await {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "provider_id": target_pid,
-                "source": imported.source_label,
-                "account_id": imported.account_id,
-                "has_refresh_token": imported.refresh_token.is_some(),
-                "also_imported_api_key": imported.openai_api_key.is_some(),
-            })),
-        ),
-        Err(err) => (
+    if let Err(err) = st.persist_config(&cfg).await {
+        return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "ok": false, "error": err })),
-        ),
+        );
     }
+
+    let profile_snapshot = cfg.providers.iter().find(|p| p.id == target_pid).cloned();
+    drop(cfg);
+
+    let mut auto_fetched_models: usize = 0;
+    if let Some(ref snap) = profile_snapshot {
+        if let Ok(Ok(fetched)) =
+            tokio::time::timeout(Duration::from_secs(6), fetch_provider_models(snap)).await
+        {
+            if !fetched.is_empty() {
+                auto_fetched_models = fetched.len();
+                let mut cfg = st.cfg.write().await;
+                if let Some(p) = cfg.providers.iter_mut().find(|p| p.id == target_pid) {
+                    merge_fetched_models(p, &fetched);
+                }
+                let _ = st.persist_config(&cfg).await;
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "provider_id": target_pid,
+            "source": imported.source_label,
+            "account_id": imported.account_id,
+            "has_refresh_token": imported.refresh_token.is_some(),
+            "also_imported_api_key": imported.openai_api_key.is_some(),
+            "auto_fetched_models": auto_fetched_models,
+        })),
+    )
+}
+
+fn merge_fetched_models(p: &mut ProviderProfile, fetched: &[String]) {
+    let mut merged = fetched.to_vec();
+    if !p.default_model.trim().is_empty() && !merged.iter().any(|m| m == &p.default_model) {
+        merged.insert(0, p.default_model.clone());
+    }
+    p.models = merged;
+}
+
+#[derive(Deserialize, Default)]
+struct FetchModelsReq {
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    auth_file: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
 }
 
 async fn fetch_provider_models_handler(
     State(st): State<Arc<WebState>>,
     Path(id): Path<String>,
+    body: Bytes,
 ) -> impl IntoResponse {
-    let profile = {
+    let req: FetchModelsReq = if body.is_empty() {
+        FetchModelsReq::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+
+    let existing = {
         let cfg = st.cfg.read().await;
         cfg.providers.iter().find(|p| p.id == id).cloned()
     };
-    let Some(profile) = profile else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "ok": false, "error": "provider not found" })),
-        );
+
+    let mut has_unsaved_override = false;
+    let mut profile = match existing {
+        Some(p) => p,
+        None => {
+            let Some(base_url) = req
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "ok": false, "error": "provider not found" })),
+                );
+            };
+            has_unsaved_override = true;
+            ProviderProfile {
+                id: id.clone(),
+                name: id.clone(),
+                kind: req
+                    .kind
+                    .as_deref()
+                    .map(ProviderKind::parse)
+                    .unwrap_or(ProviderKind::OpenAiChat),
+                dialect: "auto".to_string(),
+                base_url: base_url.to_string(),
+                api_key: String::new(),
+                auth_file: String::new(),
+                refresh_token: String::new(),
+                account_id: String::new(),
+                api_key_optional: false,
+                default_model: String::new(),
+                models: Vec::new(),
+                vision_supported: false,
+                enabled: true,
+                extra_headers: HashMap::new(),
+            }
+        }
     };
+
+    if let Some(k) = req
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if k != profile.api_key {
+            profile.api_key = k.to_string();
+            has_unsaved_override = true;
+        }
+    }
+    if let Some(u) = req
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if u != profile.base_url {
+            profile.base_url = u.to_string();
+            has_unsaved_override = true;
+        }
+    }
+    if let Some(kd) = req.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = ProviderKind::parse(kd);
+        if parsed != profile.kind {
+            profile.kind = parsed;
+            has_unsaved_override = true;
+        }
+    }
+    if let Some(af) = req
+        .auth_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if af != profile.auth_file {
+            profile.auth_file = af.to_string();
+            has_unsaved_override = true;
+        }
+    }
+    if let Some(acct) = req
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if acct != profile.account_id {
+            profile.account_id = acct.to_string();
+            has_unsaved_override = true;
+        }
+    }
 
     match fetch_provider_models(&profile).await {
         Ok(models) => {
-            if !models.is_empty() {
+            if !models.is_empty() && !has_unsaved_override {
                 let mut cfg = st.cfg.write().await;
                 if let Some(p) = cfg.providers.iter_mut().find(|p| p.id == id) {
-                    let mut merged = models.clone();
-                    if !p.default_model.is_empty() && !merged.contains(&p.default_model) {
-                        merged.insert(0, p.default_model.clone());
-                    }
-                    p.models = merged;
+                    merge_fetched_models(p, &models);
                 }
                 let _ = st.persist_config(&cfg).await;
             }
@@ -1022,6 +1356,51 @@ async fn fetch_provider_models_handler(
         Err(err) => (
             StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn reset_provider_models_handler(
+    State(st): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let Some(preset) = default_provider_profiles()
+        .into_iter()
+        .find(|p| p.id.eq_ignore_ascii_case(id.trim()))
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "该提供商不是内置预设，无法重置默认模型列表"
+            })),
+        );
+    };
+
+    let mut cfg = st.cfg.write().await;
+    if let Some(p) = cfg.providers.iter_mut().find(|p| p.id == preset.id) {
+        p.models = preset.models.clone();
+        p.default_model = preset.default_model.clone();
+        p.vision_supported = preset.vision_supported;
+    } else {
+        cfg.providers.push(preset.clone());
+    }
+    if cfg.model.active_provider == preset.id {
+        cfg.model.model = preset.default_model.clone();
+    }
+
+    match st.persist_config(&cfg).await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "default_model": preset.default_model,
+                "models": preset.models,
+            })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err })),
         ),
     }
 }
@@ -1406,26 +1785,39 @@ struct StartTaskReq {
     #[serde(default)]
     skill_ids: Vec<String>,
     practice_skill_id: Option<String>,
+    #[serde(default)]
+    virtual_display: bool,
 }
 
-async fn start_task_handler(
-    State(st): State<Arc<WebState>>,
-    Json(req): Json<StartTaskReq>,
-) -> impl IntoResponse {
+pub(crate) struct StartTaskParams {
+    pub task: String,
+    pub session_id: Option<String>,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub mode: Option<PolicyMode>,
+    pub max_steps: Option<u32>,
+    pub enable_vision: Option<bool>,
+    pub skill_ids: Vec<String>,
+    pub practice_skill_id: Option<String>,
+    pub virtual_display: bool,
+}
+
+pub(crate) async fn spawn_agent_task(
+    st: &Arc<WebState>,
+    req: StartTaskParams,
+) -> std::result::Result<(Arc<RwLock<Option<String>>>, tokio::task::JoinHandle<()>), (StatusCode, String)> {
     let task_text = req.task.trim().to_string();
     if task_text.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": "task cannot be empty" })),
-        );
+        return Err((StatusCode::BAD_REQUEST, "task cannot be empty".to_string()));
     }
 
     let mut active = st.active_task.lock().await;
     if active.is_some() {
-        return (
+        return Err((
             StatusCode::CONFLICT,
-            Json(serde_json::json!({ "ok": false, "error": "a task is already running; stop it first" })),
-        );
+            "a task is already running; stop it first".to_string(),
+        ));
     }
 
     let cfg_snapshot = st.cfg.read().await.clone();
@@ -1434,15 +1826,8 @@ async fn start_task_handler(
         req.model.as_deref(),
         req.reasoning_effort.as_deref(),
     );
-    let model = match build_provider(model_cfg) {
-        Ok(m) => m,
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
-            );
-        }
-    };
+    let model = build_provider(model_cfg)
+        .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
 
     let mut policy_cfg: PolicyConfig = cfg_snapshot.to_policy_config();
     if let Some(mode) = req.mode {
@@ -1452,7 +1837,7 @@ async fn start_task_handler(
 
     let mut agent_cfg = cfg_snapshot.to_agent_config();
     if let Some(ms) = req.max_steps {
-        agent_cfg.max_steps = ms.clamp(1, 100);
+        agent_cfg.max_steps = ms;
     }
     if let Some(ev) = req.enable_vision {
         agent_cfg.enable_vision = ev;
@@ -1496,7 +1881,7 @@ async fn start_task_handler(
 
     *active = Some(ActiveTask {
         task: task_text.clone(),
-        session_id: tracked_sid,
+        session_id: tracked_sid.clone(),
         cancel: cancel.clone(),
     });
     drop(active);
@@ -1505,10 +1890,11 @@ async fn start_task_handler(
         continue_session_id: continue_sid.clone(),
         skill_ids: req.skill_ids,
         practice_skill_id: req.practice_skill_id.filter(|s| !s.trim().is_empty()),
+        virtual_display: req.virtual_display,
     };
 
     let st_clone = st.clone();
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let runner = AgentRunner::new(
             agent_cfg,
             st_clone.device.clone(),
@@ -1522,6 +1908,7 @@ async fn start_task_handler(
         info!(
             task = %task_text,
             continue_session = ?continue_sid,
+            virtual_display = run_opts.virtual_display,
             "starting agent task via api"
         );
         if let Err(err) = runner.run_with_options(&task_text, run_opts, cancel).await {
@@ -1531,7 +1918,34 @@ async fn start_task_handler(
         *st_clone.active_task.lock().await = None;
     });
 
-    (StatusCode::ACCEPTED, Json(serde_json::json!({ "ok": true })))
+    Ok((tracked_sid, handle))
+}
+
+async fn start_task_handler(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<StartTaskReq>,
+) -> impl IntoResponse {
+    match spawn_agent_task(
+        &st,
+        StartTaskParams {
+            task: req.task,
+            session_id: req.session_id,
+            provider_id: req.provider_id,
+            model: req.model,
+            reasoning_effort: req.reasoning_effort,
+            mode: req.mode,
+            max_steps: req.max_steps,
+            enable_vision: req.enable_vision,
+            skill_ids: req.skill_ids,
+            practice_skill_id: req.practice_skill_id,
+            virtual_display: req.virtual_display,
+        },
+    )
+    .await
+    {
+        Ok(_) => (StatusCode::ACCEPTED, Json(serde_json::json!({ "ok": true }))),
+        Err((code, msg)) => (code, Json(serde_json::json!({ "ok": false, "error": msg }))),
+    }
 }
 
 async fn stop_task_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
@@ -1735,6 +2149,7 @@ mod tests {
                 is_root_available: true,
                 transport: "mock".into(),
                 dex_bridge_active: false,
+                active_display_id: 0,
             })
         }
         async fn list_packages(&self) -> anyhow::Result<Vec<String>> {
@@ -1819,6 +2234,20 @@ mod tests {
             .unwrap();
         assert_eq!(r_prov.status(), StatusCode::OK);
 
+        // 3b. /api/dev/status with Bearer token -> 200 OK
+        let r_dev = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/dev/status")
+                    .header(header::AUTHORIZATION, "Bearer secret_test_token_123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dev.status(), StatusCode::OK);
+
         // 4. Switch active provider to codex -> 200 OK
         let r_switch = app
             .clone()
@@ -1869,6 +2298,172 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_csrf.status(), StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reconcile_upgrades_legacy_presets_while_preserving_custom_models() {
+        let mut providers = Vec::new();
+        for id in ["openai", "anthropic", "gemini"] {
+            let (def, list) = mh_model::legacy_default_provider_models(id).unwrap();
+            let mut profile = default_provider_profiles()
+                .into_iter()
+                .find(|p| p.id == id)
+                .unwrap();
+            profile.default_model = def.to_string();
+            profile.models = list.iter().map(|s| s.to_string()).collect();
+            if id == "gemini" {
+                profile.default_model = "my-custom-gemini".to_string();
+                profile.models = vec!["my-custom-gemini".to_string(), "gemini-2.5-pro".to_string()];
+            }
+            providers.push(profile);
+        }
+
+        let mut cfg = AppConfig {
+            providers,
+            ..Default::default()
+        };
+        cfg.model.active_provider = "openai".to_string();
+        cfg.model.model = "gpt-4.1".to_string();
+        cfg.reconcile_providers();
+
+        let openai_p = cfg.providers.iter().find(|p| p.id == "openai").unwrap();
+        assert_eq!(openai_p.default_model, "gpt-6.1-sol");
+        assert!(openai_p.models.iter().any(|m| m == "gpt-6.2-astra"));
+        assert_eq!(cfg.model.model, "gpt-6.1-sol");
+
+        let anthropic_p = cfg.providers.iter().find(|p| p.id == "anthropic").unwrap();
+        assert_eq!(anthropic_p.default_model, "claude-sonnet-5-5");
+
+        let gemini_p = cfg.providers.iter().find(|p| p.id == "gemini").unwrap();
+        assert_eq!(gemini_p.default_model, "my-custom-gemini");
+        assert_eq!(
+            gemini_p.models,
+            vec!["my-custom-gemini", "gemini-2.5-pro"]
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_models_and_empty_body_model_fetch_routes() {
+        let tmp = std::env::temp_dir().join(format!("mh_web_reset_{}", uuid::Uuid::new_v4()));
+        let mut cfg = AppConfig::default();
+        if let Some(p) = cfg.providers.iter_mut().find(|p| p.id == "openai") {
+            p.models = vec!["old-custom-gpt".to_string()];
+            p.default_model = "old-custom-gpt".to_string();
+        }
+        let state = WebState::new(
+            cfg,
+            tmp.join("minharness.toml"),
+            "secret_test_token_123".to_string(),
+            Arc::new(DummyDevice),
+            TrajectoryStore::new(&tmp),
+            SkillStore::new(tmp.join("skills")),
+        );
+        let app = router(state);
+
+        // 1. Reset built-in provider -> 200 OK with latest presets
+        let r_reset = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/providers/openai/reset-models")
+                    .header(header::AUTHORIZATION, "Bearer secret_test_token_123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_reset.status(), StatusCode::OK);
+        let reset_bytes = axum::body::to_bytes(r_reset.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let reset_json: serde_json::Value = serde_json::from_slice(&reset_bytes).unwrap();
+        assert_eq!(reset_json["ok"], true);
+        assert_eq!(reset_json["default_model"], "gpt-6.1-sol");
+
+        // 2. Reset unknown custom provider -> 400 BAD_REQUEST
+        let r_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/providers/custom-unknown/reset-models")
+                    .header(header::AUTHORIZATION, "Bearer secret_test_token_123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Empty-body POST to /api/providers/ollama/models must not fail with 400/415 JSON parse error
+        let r_empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/providers/ollama/models")
+                    .header(header::AUTHORIZATION, "Bearer secret_test_token_123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(r_empty.status(), StatusCode::BAD_REQUEST);
+        assert_ne!(r_empty.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn config_max_steps_supports_unlimited_and_unbounded_values() {
+        let tmp = std::env::temp_dir().join(format!("mh_web_steps_{}", uuid::Uuid::new_v4()));
+        let state = WebState::new(
+            AppConfig::default(),
+            tmp.join("minharness.toml"),
+            "secret_test_token_123".to_string(),
+            Arc::new(DummyDevice),
+            TrajectoryStore::new(&tmp),
+            SkillStore::new(tmp.join("skills")),
+        );
+        let app = router(state);
+
+        for target in [0u32, 500u32, 25u32] {
+            let post_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/config")
+                        .header(header::AUTHORIZATION, "Bearer secret_test_token_123")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(format!(r#"{{"max_steps":{}}}"#, target)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(post_resp.status(), StatusCode::OK);
+
+            let get_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/config")
+                        .header(header::AUTHORIZATION, "Bearer secret_test_token_123")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(get_resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(get_resp.into_body(), 1024 * 64)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["config"]["max_steps"].as_u64(), Some(target as u64));
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

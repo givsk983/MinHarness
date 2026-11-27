@@ -7,14 +7,16 @@ pub mod types;
 
 pub use anthropic::AnthropicProvider;
 pub use discovery::{
-    detect_local_codex_auth_path, extract_chatgpt_account_id_from_jwt, fetch_provider_models,
-    load_codex_auth_from_path, parse_codex_auth_json, CodexAuthImport,
+    detect_local_codex_auth_path, extract_chatgpt_account_id_from_jwt, extract_codex_model_ids,
+    fetch_provider_models, filter_and_rank_models, load_codex_auth_from_path,
+    parse_codex_auth_json, CodexAuthImport,
 };
 pub use gemini::GeminiProvider;
 pub use openai_chat::OpenAiCompatProvider;
 pub use openai_responses::OpenAiResponsesProvider;
 pub use types::{
-    default_provider_profiles, is_local_url, normalize_provider_dialect,
+    default_provider_profiles, is_legacy_default_model_list, is_local_url,
+    is_openai_reasoning_family, legacy_default_provider_models, normalize_provider_dialect,
     normalize_reasoning_effort, truncate_error, ChatMessage, ContentPart, DeltaSink, FunctionCall,
     FunctionDefinition, ImageUrlPart, MessageContent, ModelConfig, ModelProvider, ModelResponse,
     ProviderDialect, ProviderKind, ProviderProfile, RetryInfo, RetrySink, StreamDelta, TokenUsage,
@@ -309,6 +311,230 @@ mod tests {
         assert_eq!(
             req["generationConfig"]["thinkingConfig"]["includeThoughts"],
             true
+        );
+    }
+
+    #[test]
+    fn openai_chat_uses_max_completion_tokens_for_gpt6_and_reasoning_models() {
+        let msgs = vec![ChatMessage::user("hi")];
+        let p_gpt6 = OpenAiCompatProvider::new(ModelConfig {
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-6.1-sol".into(),
+            reasoning_effort: "high".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let v_high = serde_json::to_value(p_gpt6.build_request(&msgs, &[], false)).unwrap();
+        assert!(v_high.get("max_tokens").is_none());
+        assert!(v_high["max_completion_tokens"].as_u64().unwrap() >= 8192);
+        assert!(v_high.get("temperature").is_none());
+        assert_eq!(v_high["reasoning_effort"], "high");
+
+        let p_gpt6_off = OpenAiCompatProvider::new(ModelConfig {
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-6.1-sol".into(),
+            reasoning_effort: "off".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let v_off = serde_json::to_value(p_gpt6_off.build_request(&msgs, &[], false)).unwrap();
+        assert!(v_off.get("max_tokens").is_none());
+        assert!(v_off["max_completion_tokens"].as_u64().unwrap() >= 4096);
+        assert!(v_off.get("temperature").is_none());
+        assert!(v_off.get("reasoning_effort").is_none());
+
+        let p_o3 = OpenAiCompatProvider::new(ModelConfig {
+            base_url: "https://api.openai.com/v1".into(),
+            model: "o3-mini".into(),
+            reasoning_effort: "low".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let v_o3 = serde_json::to_value(p_o3.build_request(&msgs, &[], false)).unwrap();
+        assert!(v_o3.get("max_tokens").is_none());
+        assert!(v_o3["max_completion_tokens"].as_u64().unwrap() >= 4096);
+        assert!(v_o3.get("temperature").is_none());
+        assert_eq!(v_o3["reasoning_effort"], "low");
+    }
+
+    #[test]
+    fn gemini_uses_thinking_level_for_v3_and_v4_and_budget_for_v25() {
+        let msgs = vec![ChatMessage::user("hi")];
+
+        let p4_max = GeminiProvider::new(ModelConfig {
+            model: "gemini-4-hydrogen".into(),
+            provider_kind: ProviderKind::Gemini,
+            reasoning_effort: "max".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let v4_max = p4_max.build_request_json(&msgs, &[]);
+        assert_eq!(
+            v4_max["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "xhigh"
+        );
+        assert_eq!(
+            v4_max["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            true
+        );
+        assert!(v4_max["generationConfig"]["thinkingConfig"]
+            .get("thinkingBudget")
+            .is_none());
+
+        let p4_off = GeminiProvider::new(ModelConfig {
+            model: "gemini-4-hydrogen".into(),
+            provider_kind: ProviderKind::Gemini,
+            reasoning_effort: "off".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let v4_off = p4_off.build_request_json(&msgs, &[]);
+        assert_eq!(
+            v4_off["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "minimal"
+        );
+        assert!(v4_off["generationConfig"]["thinkingConfig"]
+            .get("thinkingBudget")
+            .is_none());
+
+        let p3_off = GeminiProvider::new(ModelConfig {
+            model: "gemini-3.1-pro-preview".into(),
+            provider_kind: ProviderKind::Gemini,
+            reasoning_effort: "off".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let v3_off = p3_off.build_request_json(&msgs, &[]);
+        assert_eq!(
+            v3_off["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "low"
+        );
+
+        let p3_max = GeminiProvider::new(ModelConfig {
+            model: "gemini-3.1-pro-preview".into(),
+            provider_kind: ProviderKind::Gemini,
+            reasoning_effort: "max".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let v3_max = p3_max.build_request_json(&msgs, &[]);
+        assert_eq!(
+            v3_max["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "high"
+        );
+
+        let p25 = GeminiProvider::new(ModelConfig {
+            model: "gemini-2.5-flash".into(),
+            provider_kind: ProviderKind::Gemini,
+            reasoning_effort: "low".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let v25 = p25.build_request_json(&msgs, &[]);
+        assert_eq!(
+            v25["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            1024
+        );
+    }
+
+    #[test]
+    fn anthropic_uses_adaptive_thinking_for_claude_5x_and_legacy_for_45() {
+        let msgs = vec![ChatMessage::user("hi")];
+
+        let p5_max = AnthropicProvider::new(ModelConfig {
+            model: "claude-sonnet-5-5".into(),
+            provider_kind: ProviderKind::Anthropic,
+            reasoning_effort: "max".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let v5_max = p5_max.build_request_json(&msgs, &[], false);
+        assert_eq!(v5_max["thinking"]["type"], "adaptive");
+        assert!(v5_max["thinking"].get("budget_tokens").is_none());
+        assert_eq!(v5_max["output_config"]["effort"], "max");
+        assert!(v5_max.get("temperature").is_none());
+
+        let p5_off = AnthropicProvider::new(ModelConfig {
+            model: "claude-sonnet-5-5".into(),
+            provider_kind: ProviderKind::Anthropic,
+            reasoning_effort: "off".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let v5_off = p5_off.build_request_json(&msgs, &[], false);
+        assert!(v5_off.get("thinking").is_none());
+        assert_eq!(v5_off["output_config"]["effort"], "low");
+        assert!(v5_off.get("temperature").is_none());
+
+        let p45 = AnthropicProvider::new(ModelConfig {
+            model: "claude-sonnet-4-5".into(),
+            provider_kind: ProviderKind::Anthropic,
+            reasoning_effort: "high".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let v45 = p45.build_request_json(&msgs, &[], false);
+        assert_eq!(v45["thinking"]["type"], "enabled");
+        assert_eq!(v45["thinking"]["budget_tokens"], 6144);
+    }
+
+    #[test]
+    fn filters_non_chat_models_ranks_latest_first_and_parses_codex_slugs() {
+        let openai_models = filter_and_rank_models(
+            ProviderKind::OpenAiChat,
+            vec![
+                "text-embedding-3-large".into(),
+                "whisper-1".into(),
+                "tts-1".into(),
+                "dall-e-3".into(),
+                "gpt-image-2.6".into(),
+                "gpt-4o".into(),
+                "gpt-6.2-astra".into(),
+            ],
+        );
+        assert_eq!(openai_models, vec!["gpt-6.2-astra", "gpt-4o"]);
+
+        let claude_models = filter_and_rank_models(
+            ProviderKind::Anthropic,
+            vec![
+                "claude-3-7-sonnet-latest".into(),
+                "claude-sonnet-5-5".into(),
+            ],
+        );
+        assert_eq!(
+            claude_models,
+            vec!["claude-sonnet-5-5", "claude-3-7-sonnet-latest"]
+        );
+
+        let gemini_models = filter_and_rank_models(
+            ProviderKind::Gemini,
+            vec![
+                "imagen-3".into(),
+                "veo-2".into(),
+                "gemini-2.5-flash".into(),
+                "gemini-4-hydrogen".into(),
+            ],
+        );
+        assert_eq!(
+            gemini_models,
+            vec!["gemini-4-hydrogen", "gemini-2.5-flash"]
+        );
+
+        let custom_models = filter_and_rank_models(
+            ProviderKind::OpenAiChat,
+            vec!["my-custom-embed-or-tts-alias-tts-1".into()],
+        );
+        assert_eq!(custom_models, vec!["my-custom-embed-or-tts-alias-tts-1"]);
+
+        let codex_json = json!({
+            "models": [
+                { "slug": "gpt-6.2-sol" },
+                { "slug": "gpt-6.2-astra" }
+            ]
+        });
+        assert_eq!(
+            extract_codex_model_ids(&codex_json),
+            vec!["gpt-6.2-sol", "gpt-6.2-astra"]
         );
     }
 }

@@ -130,6 +130,8 @@ pub struct UiSnapshot {
     pub foreground_activity: String,
     pub screen: ScreenSize,
     #[serde(default)]
+    pub display_id: u32,
+    #[serde(default)]
     pub rotation: u8,
     #[serde(default = "default_true")]
     pub screen_on: bool,
@@ -152,6 +154,7 @@ impl UiSnapshot {
             foreground_package: "unavailable".to_string(),
             foreground_activity: reason.to_string(),
             screen: ScreenSize::default(),
+            display_id: 0,
             rotation: 0,
             screen_on: false,
             screen_locked: true,
@@ -203,8 +206,14 @@ impl UiSnapshot {
             })
             .take(8)
             .collect();
+        let disp_tag = if self.display_id > 0 {
+            format!(" [VirtualDisplay #{}]", self.display_id)
+        } else {
+            String::new()
+        };
         format!(
-            "[CompactScreen] App: {}/{} | {} nodes | Key text: {}",
+            "[CompactScreen]{} App: {}/{} | {} nodes | Key text: {}",
+            disp_tag,
             self.foreground_package,
             self.foreground_activity,
             self.nodes.len(),
@@ -225,6 +234,11 @@ impl UiSnapshot {
         } else {
             "portrait"
         };
+        let disp_note = if self.display_id > 0 {
+            format!(" | VirtualDisplay #{}", self.display_id)
+        } else {
+            String::new()
+        };
         let lock_note = if !self.screen_on {
             " | SCREEN_OFF"
         } else if self.screen_locked {
@@ -234,10 +248,11 @@ impl UiSnapshot {
         };
         let _ = writeln!(
             out,
-            "[Screen] {}x{} ({}) | App: {}/{} | IME: {}{} | Hash: {}",
+            "[Screen] {}x{} ({}){} | App: {}/{} | IME: {}{} | Hash: {}",
             self.screen.width,
             self.screen.height,
             orient,
+            disp_note,
             self.foreground_package,
             self.foreground_activity,
             ime,
@@ -318,6 +333,8 @@ pub struct DeviceInfo {
     pub transport: String,
     #[serde(default)]
     pub dex_bridge_active: bool,
+    #[serde(default)]
+    pub active_display_id: u32,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -509,9 +526,104 @@ pub enum GuiAction {
         #[serde(default)]
         kind: String,
     },
+    DevSdkStatus,
+    DevInstallSdk {
+        #[serde(default)]
+        repo: Option<String>,
+        #[serde(default)]
+        asset_pattern: Option<String>,
+        #[serde(default)]
+        local_archive: Option<String>,
+    },
+    DevInitProject {
+        project_id: String,
+        app_name: String,
+        package_name: String,
+        #[serde(default)]
+        min_sdk: Option<u32>,
+        #[serde(default)]
+        target_sdk: Option<u32>,
+        #[serde(default)]
+        template: Option<String>,
+        #[serde(default)]
+        target_packages: Vec<String>,
+        #[serde(default)]
+        description: Option<String>,
+    },
+    DevListFiles {
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        include_build: bool,
+    },
+    DevReadFile {
+        project_id: String,
+        path: String,
+        #[serde(default)]
+        start_line: Option<usize>,
+        #[serde(default)]
+        end_line: Option<usize>,
+    },
+    DevWriteFile {
+        project_id: String,
+        path: String,
+        content: String,
+    },
+    DevEditFile {
+        project_id: String,
+        path: String,
+        old_text: String,
+        new_text: String,
+        #[serde(default)]
+        replace_all: bool,
+    },
+    DevBuildApk {
+        project_id: String,
+        #[serde(default)]
+        install: bool,
+        #[serde(default)]
+        clean: bool,
+    },
+    DevReadLogcat {
+        #[serde(default)]
+        package_name: Option<String>,
+        #[serde(default)]
+        tag: Option<String>,
+        #[serde(default)]
+        errors_only: bool,
+        #[serde(default)]
+        lines: Option<u32>,
+    },
+    DevInspectApp {
+        #[serde(default)]
+        package_name: Option<String>,
+        #[serde(default)]
+        mode: Option<String>,
+    },
+    VirtualDisplay {
+        operation: String,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+        #[serde(default)]
+        dpi: Option<u32>,
+    },
+    ProbeForensics {
+        #[serde(default = "default_forensics_focus")]
+        focus: String,
+        #[serde(default)]
+        package_name: Option<String>,
+        #[serde(default)]
+        sample_secs: Option<u32>,
+    },
 }
 
 fn default_probe_scope() -> String {
+    "all".to_string()
+}
+
+fn default_forensics_focus() -> String {
     "all".to_string()
 }
 
@@ -523,6 +635,7 @@ impl GuiAction {
             self,
             GuiAction::Shell { .. }
                 | GuiAction::ProbeSystem { .. }
+                | GuiAction::ProbeForensics { .. }
                 | GuiAction::CreateKsuModule { .. }
                 | GuiAction::KsuModule { .. }
                 | GuiAction::DownloadGithubRelease { .. }
@@ -532,6 +645,17 @@ impl GuiAction {
                 | GuiAction::LoadSkill { .. }
                 | GuiAction::SaveSkill { .. }
                 | GuiAction::RecordSkillLesson { .. }
+                | GuiAction::DevSdkStatus
+                | GuiAction::DevInstallSdk { .. }
+                | GuiAction::DevInitProject { .. }
+                | GuiAction::DevListFiles { .. }
+                | GuiAction::DevReadFile { .. }
+                | GuiAction::DevWriteFile { .. }
+                | GuiAction::DevEditFile { .. }
+                | GuiAction::DevBuildApk { .. }
+                | GuiAction::DevReadLogcat { .. }
+                | GuiAction::DevInspectApp { .. }
+                | GuiAction::VirtualDisplay { .. }
         )
     }
 
@@ -618,6 +742,40 @@ impl GuiAction {
             GuiAction::RecordSkillLesson { skill_id, .. } => {
                 format!("skills:lesson:{}", skill_id)
             }
+            GuiAction::DevSdkStatus => "dev:sdk_status".to_string(),
+            GuiAction::DevInstallSdk {
+                repo,
+                local_archive,
+                ..
+            } => format!("dev:install_sdk:{:?}:{:?}", repo, local_archive),
+            GuiAction::DevInitProject { project_id, .. } => format!("dev:init:{}", project_id),
+            GuiAction::DevListFiles { project_id, .. } => format!("dev:list:{:?}", project_id),
+            GuiAction::DevReadFile {
+                project_id, path, ..
+            } => format!("dev:read:{}:{}", project_id, path),
+            GuiAction::DevWriteFile {
+                project_id, path, ..
+            } => format!("dev:write:{}:{}", project_id, path),
+            GuiAction::DevEditFile {
+                project_id, path, ..
+            } => format!("dev:edit:{}:{}", project_id, path),
+            GuiAction::DevBuildApk {
+                project_id,
+                install,
+                ..
+            } => format!("dev:build:{}:{}", project_id, install),
+            GuiAction::DevReadLogcat { package_name, .. } => {
+                format!("dev:logcat:{:?}", package_name)
+            }
+            GuiAction::DevInspectApp {
+                package_name, mode, ..
+            } => format!("dev:inspect:{:?}:{:?}", package_name, mode),
+            GuiAction::VirtualDisplay { operation, .. } => format!("vdisplay:{}", operation),
+            GuiAction::ProbeForensics {
+                focus,
+                package_name,
+                ..
+            } => format!("forensics:{}:{:?}", focus, package_name),
             GuiAction::AskUser { .. } => "ask_user".to_string(),
             GuiAction::Done { .. } => "done".to_string(),
             GuiAction::Fail { .. } => "fail".to_string(),

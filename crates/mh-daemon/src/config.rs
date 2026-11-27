@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use mh_android::{DeviceConfig, TextInputMode, TransportMode};
+use mh_android::{DevConfig, DeviceConfig, TextInputMode, TransportMode};
 use mh_core::AgentConfig;
 use mh_model::{default_provider_profiles, ModelConfig, ProviderProfile};
 use mh_policy::{PolicyConfig, PolicyMode};
@@ -20,6 +20,8 @@ pub struct AppConfig {
     pub policy: PolicyConfigFile,
     #[serde(default)]
     pub server: ServerConfigFile,
+    #[serde(default)]
+    pub dev: DevConfigFile,
 }
 
 impl Default for AppConfig {
@@ -31,6 +33,7 @@ impl Default for AppConfig {
             agent: AgentConfigFile::default(),
             policy: PolicyConfigFile::default(),
             server: ServerConfigFile::default(),
+            dev: DevConfigFile::default(),
         };
         cfg.model.active_provider = "deepseek".to_string();
         cfg
@@ -175,6 +178,29 @@ impl Default for ServerConfigFile {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DevConfigFile {
+    pub enabled: bool,
+    pub sdk_dir: String,
+    pub projects_dir: String,
+    pub build_timeout_secs: u64,
+    pub sdk_github_repo: String,
+}
+
+impl Default for DevConfigFile {
+    fn default() -> Self {
+        let d = DevConfig::default();
+        Self {
+            enabled: true,
+            sdk_dir: d.sdk_dir,
+            projects_dir: d.projects_dir,
+            build_timeout_secs: d.build_timeout_secs,
+            sdk_github_repo: d.sdk_github_repo,
+        }
+    }
+}
+
 impl AppConfig {
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let mut cfg = if let Some(p) = path {
@@ -289,6 +315,16 @@ impl AppConfig {
                 cfg.server.auth_token = tok;
             }
         }
+        if let Ok(sdk) = std::env::var("MH_SDK_DIR") {
+            if !sdk.trim().is_empty() {
+                cfg.dev.sdk_dir = sdk.trim().to_string();
+            }
+        }
+        if let Ok(proj) = std::env::var("MH_PROJECTS_DIR") {
+            if !proj.trim().is_empty() {
+                cfg.dev.projects_dir = proj.trim().to_string();
+            }
+        }
 
         if cfg.device.adb_path.trim().is_empty() {
             cfg.device.adb_path = detect_adb_path();
@@ -298,15 +334,37 @@ impl AppConfig {
         Ok(cfg)
     }
 
-    /// Ensure built-in providers exist and migrate legacy single-model configs seamlessly.
+    /// Ensure built-in providers exist and migrate legacy single-model or v0.2.0 untouched presets seamlessly.
     pub fn reconcile_providers(&mut self) {
         let had_providers = !self.providers.is_empty();
         if !had_providers {
             self.providers = default_provider_profiles();
         } else {
-            // Keep user's custom list intact while ensuring core presets exist if none conflict
+            // Keep user's custom list intact while ensuring core presets exist and upgrading untouched v0.2.0 lists
             for preset in default_provider_profiles() {
-                if !self.providers.iter().any(|p| p.id == preset.id) {
+                if let Some(existing) = self.providers.iter_mut().find(|p| p.id == preset.id) {
+                    if mh_model::is_legacy_default_model_list(&existing.id, &existing.models) {
+                        existing.models = preset.models.clone();
+                        let legacy_def = mh_model::legacy_default_provider_models(&existing.id)
+                            .map(|(d, _)| d)
+                            .unwrap_or("");
+                        if existing.default_model.trim().is_empty()
+                            || existing.default_model == legacy_def
+                        {
+                            existing.default_model = preset.default_model.clone();
+                            if self.model.active_provider == existing.id
+                                && self.model.model == legacy_def
+                            {
+                                self.model.model = existing.default_model.clone();
+                            }
+                        } else if !existing.models.iter().any(|m| m == &existing.default_model) {
+                            existing.models.insert(0, existing.default_model.clone());
+                        }
+                        if existing.id == "deepseek" {
+                            existing.vision_supported = true;
+                        }
+                    }
+                } else {
                     self.providers.push(preset);
                 }
             }
@@ -490,6 +548,12 @@ impl AppConfig {
             } else {
                 Some(self.device.github_proxy.clone())
             },
+            dev: DevConfig {
+                sdk_dir: self.dev.sdk_dir.clone(),
+                projects_dir: self.dev.projects_dir.clone(),
+                build_timeout_secs: self.dev.build_timeout_secs,
+                sdk_github_repo: self.dev.sdk_github_repo.clone(),
+            },
         }
     }
 
@@ -506,6 +570,7 @@ impl AppConfig {
             max_prompt_tokens: self.agent.max_prompt_tokens,
             max_sessions: self.agent.max_sessions,
             enable_skills: self.agent.enable_skills,
+            enable_dev_tools: self.dev.enabled,
         }
     }
 

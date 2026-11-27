@@ -14,6 +14,30 @@ use tracing::debug;
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
+fn uses_adaptive_thinking(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    base.contains("fable")
+        || base.contains("-5-")
+        || base.contains("-5.")
+        || base.contains("-6-")
+        || base.contains("-6.")
+        || base.contains("-4-7")
+        || base.contains("-4.7")
+        || base.contains("-4-8")
+        || base.contains("-4.8")
+        || base.contains("-4-9")
+        || base.contains("-4.9")
+        || base.ends_with("claude-5")
+        || base.ends_with("-opus-5")
+        || base.ends_with("-sonnet-5")
+        || base.ends_with("-haiku-5")
+        || base.ends_with("claude-6")
+        || base.ends_with("-opus-6")
+        || base.ends_with("-sonnet-6")
+        || base.ends_with("-haiku-6")
+}
+
 /// Native Anthropic Messages API (`/v1/messages`) provider for Claude models (and compatible relays).
 pub struct AnthropicProvider {
     cfg: ModelConfig,
@@ -185,41 +209,72 @@ impl AnthropicProvider {
             .collect();
 
         let level = ThinkingLevel::parse(&self.cfg.reasoning_effort);
-        let thinking_budget = match level {
-            ThinkingLevel::Off => None,
-            ThinkingLevel::Low => Some(2048u32),
-            ThinkingLevel::High => Some(6144u32),
-            ThinkingLevel::Max => Some(12288u32),
-        };
-
-        let effective_max_tokens = match thinking_budget {
-            Some(budget) => self.cfg.max_tokens.max(budget + 4096),
-            None => self.cfg.max_tokens.max(1024),
-        };
-
-        let mut body = json!({
-            "model": self.cfg.model,
-            "max_tokens": effective_max_tokens,
-            "messages": anthropic_messages,
-            "stream": stream,
-        });
-
-        if !system_parts.is_empty() {
-            body["system"] = json!(system_parts.join("\n\n"));
-        }
-        if !anthropic_tools.is_empty() {
-            body["tools"] = Value::Array(anthropic_tools);
-        }
-        if let Some(budget) = thinking_budget {
-            body["thinking"] = json!({
-                "type": "enabled",
-                "budget_tokens": budget
+        if uses_adaptive_thinking(&self.cfg.model) {
+            let (effort, min_tokens, enable_adaptive) = match level {
+                ThinkingLevel::Off => ("low", 4096u32, false),
+                ThinkingLevel::Low => ("low", 4096u32, true),
+                ThinkingLevel::High => ("high", 8192u32, true),
+                ThinkingLevel::Max => ("max", 16384u32, true),
+            };
+            let effective_max_tokens = self.cfg.max_tokens.max(min_tokens);
+            let mut body = json!({
+                "model": self.cfg.model,
+                "max_tokens": effective_max_tokens,
+                "messages": anthropic_messages,
+                "stream": stream,
+                "output_config": {
+                    "effort": effort
+                }
             });
+            if !system_parts.is_empty() {
+                body["system"] = json!(system_parts.join("\n\n"));
+            }
+            if !anthropic_tools.is_empty() {
+                body["tools"] = Value::Array(anthropic_tools);
+            }
+            if enable_adaptive {
+                body["thinking"] = json!({
+                    "type": "adaptive"
+                });
+            }
+            body
         } else {
-            body["temperature"] = json!(self.cfg.temperature);
-        }
+            let thinking_budget = match level {
+                ThinkingLevel::Off => None,
+                ThinkingLevel::Low => Some(2048u32),
+                ThinkingLevel::High => Some(6144u32),
+                ThinkingLevel::Max => Some(12288u32),
+            };
 
-        body
+            let effective_max_tokens = match thinking_budget {
+                Some(budget) => self.cfg.max_tokens.max(budget + 4096),
+                None => self.cfg.max_tokens.max(1024),
+            };
+
+            let mut body = json!({
+                "model": self.cfg.model,
+                "max_tokens": effective_max_tokens,
+                "messages": anthropic_messages,
+                "stream": stream,
+            });
+
+            if !system_parts.is_empty() {
+                body["system"] = json!(system_parts.join("\n\n"));
+            }
+            if !anthropic_tools.is_empty() {
+                body["tools"] = Value::Array(anthropic_tools);
+            }
+            if let Some(budget) = thinking_budget {
+                body["thinking"] = json!({
+                    "type": "enabled",
+                    "budget_tokens": budget
+                });
+            } else {
+                body["temperature"] = json!(self.cfg.temperature);
+            }
+
+            body
+        }
     }
 
     async fn send_once(

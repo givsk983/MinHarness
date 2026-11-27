@@ -30,11 +30,11 @@ pub enum ProviderKind {
     /// OpenAI Chat Completions (`/v1/chat/completions`): DeepSeek, OpenAI, OpenRouter, Ollama, Qwen, Moonshot, etc.
     #[default]
     OpenAiChat,
-    /// OpenAI Responses API (`/v1/responses`): Codex (`gpt-5.3-codex`, `gpt-5-codex`, `codex-mini-latest`) & GPT-5 family.
+    /// OpenAI Responses API (`/v1/responses`): Codex (`gpt-6.1-sol`, `gpt-6.2-astra`, `gpt-5-codex`) & GPT-6/5 family.
     OpenAiResponses,
     /// Codex CLI / ChatGPT Subscription OAuth backend (`https://chatgpt.com/backend-api/codex/responses`).
     CodexOauth,
-    /// Anthropic Messages API (`/v1/messages`): Claude 4.5 / 4.1 / 3.7 / Haiku & compatible relays.
+    /// Anthropic Messages API (`/v1/messages`): Claude 5.5 / Fable 5.2 / 4.x & compatible relays.
     Anthropic,
     /// Google Gemini Native API (`/v1beta/models/<model>:generateContent`).
     Gemini,
@@ -213,10 +213,8 @@ pub fn default_provider_profiles() -> Vec<ProviderProfile> {
             models: vec![
                 "deepseek-flash".to_string(),
                 "deepseek-v4-pro".to_string(),
-                "deepseek-chat".to_string(),
-                "deepseek-reasoner".to_string(),
             ],
-            vision_supported: false,
+            vision_supported: true,
             enabled: true,
             extra_headers: HashMap::new(),
         },
@@ -231,15 +229,14 @@ pub fn default_provider_profiles() -> Vec<ProviderProfile> {
             refresh_token: String::new(),
             account_id: String::new(),
             api_key_optional: false,
-            default_model: "gpt-5.3-codex".to_string(),
+            default_model: "gpt-6.1-sol".to_string(),
             models: vec![
-                "gpt-5.3-codex".to_string(),
-                "gpt-5.2-codex".to_string(),
-                "gpt-5.1-codex".to_string(),
+                "gpt-6.1-sol".to_string(),
+                "gpt-6.2-astra".to_string(),
+                "gpt-6.1-terra".to_string(),
+                "gpt-6-luna".to_string(),
                 "gpt-5-codex".to_string(),
-                "codex-mini-latest".to_string(),
-                "gpt-5".to_string(),
-                "gpt-5-mini".to_string(),
+                "gpt-5.3-codex".to_string(),
             ],
             vision_supported: true,
             enabled: true,
@@ -256,13 +253,13 @@ pub fn default_provider_profiles() -> Vec<ProviderProfile> {
             refresh_token: String::new(),
             account_id: String::new(),
             api_key_optional: false,
-            default_model: "gpt-5.3-codex".to_string(),
+            default_model: "gpt-6.1-sol".to_string(),
             models: vec![
+                "gpt-6.1-sol".to_string(),
+                "gpt-6.2-astra".to_string(),
+                "gpt-6.1-terra".to_string(),
+                "gpt-6-luna".to_string(),
                 "gpt-5.3-codex".to_string(),
-                "gpt-5.2-codex".to_string(),
-                "gpt-5.1-codex".to_string(),
-                "gpt-5.1-codex-mini".to_string(),
-                "gpt-5-codex".to_string(),
             ],
             vision_supported: true,
             enabled: true,
@@ -279,13 +276,13 @@ pub fn default_provider_profiles() -> Vec<ProviderProfile> {
             refresh_token: String::new(),
             account_id: String::new(),
             api_key_optional: false,
-            default_model: "gpt-4.1".to_string(),
+            default_model: "gpt-6.1-sol".to_string(),
             models: vec![
+                "gpt-6.1-sol".to_string(),
+                "gpt-6.2-astra".to_string(),
+                "gpt-6.1-terra".to_string(),
+                "gpt-6-luna".to_string(),
                 "gpt-4.1".to_string(),
-                "gpt-4.1-mini".to_string(),
-                "gpt-4o".to_string(),
-                "o3-mini".to_string(),
-                "o4-mini".to_string(),
             ],
             vision_supported: true,
             enabled: true,
@@ -302,12 +299,13 @@ pub fn default_provider_profiles() -> Vec<ProviderProfile> {
             refresh_token: String::new(),
             account_id: String::new(),
             api_key_optional: false,
-            default_model: "claude-sonnet-4-5".to_string(),
+            default_model: "claude-sonnet-5-5".to_string(),
             models: vec![
+                "claude-sonnet-5-5".to_string(),
+                "claude-opus-5-5".to_string(),
+                "claude-fable-5-2".to_string(),
+                "claude-haiku-5-5".to_string(),
                 "claude-sonnet-4-5".to_string(),
-                "claude-opus-4-1".to_string(),
-                "claude-haiku-4-5".to_string(),
-                "claude-3-7-sonnet-latest".to_string(),
             ],
             vision_supported: true,
             enabled: true,
@@ -324,12 +322,13 @@ pub fn default_provider_profiles() -> Vec<ProviderProfile> {
             refresh_token: String::new(),
             account_id: String::new(),
             api_key_optional: false,
-            default_model: "gemini-2.5-flash".to_string(),
+            default_model: "gemini-4-hydrogen".to_string(),
             models: vec![
-                "gemini-2.5-flash".to_string(),
-                "gemini-2.5-pro".to_string(),
-                "gemini-3-flash-preview".to_string(),
-                "gemini-3-pro-preview".to_string(),
+                "gemini-4-hydrogen".to_string(),
+                "gemini-4-neon".to_string(),
+                "gemini-4-carbon".to_string(),
+                "gemini-4-argon".to_string(),
+                "gemini-3.8-flash".to_string(),
             ],
             vision_supported: true,
             enabled: true,
@@ -346,12 +345,12 @@ pub fn default_provider_profiles() -> Vec<ProviderProfile> {
             refresh_token: String::new(),
             account_id: String::new(),
             api_key_optional: false,
-            default_model: "openai/gpt-4.1".to_string(),
+            default_model: "anthropic/claude-sonnet-5.5".to_string(),
             models: vec![
-                "openai/gpt-4.1".to_string(),
-                "anthropic/claude-sonnet-4.5".to_string(),
-                "google/gemini-2.5-pro".to_string(),
-                "deepseek/deepseek-r1".to_string(),
+                "anthropic/claude-sonnet-5.5".to_string(),
+                "openai/gpt-6.1-sol".to_string(),
+                "google/gemini-4-hydrogen".to_string(),
+                "deepseek/deepseek-flash".to_string(),
             ],
             vision_supported: true,
             enabled: true,
@@ -368,10 +367,10 @@ pub fn default_provider_profiles() -> Vec<ProviderProfile> {
             refresh_token: String::new(),
             account_id: String::new(),
             api_key_optional: true,
-            default_model: "qwen2.5:7b".to_string(),
+            default_model: "qwen3:8b".to_string(),
             models: vec![
-                "qwen2.5:7b".to_string(),
                 "qwen3:8b".to_string(),
+                "qwen2.5:7b".to_string(),
                 "deepseek-r1:8b".to_string(),
                 "llama3.2-vision".to_string(),
             ],
@@ -380,6 +379,107 @@ pub fn default_provider_profiles() -> Vec<ProviderProfile> {
             extra_headers: HashMap::new(),
         },
     ]
+}
+
+/// Legacy v0.2.0 default `(default_model, models)` per built-in provider, used to smoothly upgrade
+/// untouched config files without overwriting user-customized model lists.
+pub fn legacy_default_provider_models(id: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match id {
+        "deepseek" => Some((
+            "deepseek-flash",
+            &[
+                "deepseek-flash",
+                "deepseek-v4-pro",
+                "deepseek-chat",
+                "deepseek-reasoner",
+            ],
+        )),
+        "codex" => Some((
+            "gpt-5.3-codex",
+            &[
+                "gpt-5.3-codex",
+                "gpt-5.2-codex",
+                "gpt-5.1-codex",
+                "gpt-5-codex",
+                "codex-mini-latest",
+                "gpt-5",
+                "gpt-5-mini",
+            ],
+        )),
+        "codex-oauth" => Some((
+            "gpt-5.3-codex",
+            &[
+                "gpt-5.3-codex",
+                "gpt-5.2-codex",
+                "gpt-5.1-codex",
+                "gpt-5.1-codex-mini",
+                "gpt-5-codex",
+            ],
+        )),
+        "openai" => Some((
+            "gpt-4.1",
+            &["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "o3-mini", "o4-mini"],
+        )),
+        "anthropic" => Some((
+            "claude-sonnet-4-5",
+            &[
+                "claude-sonnet-4-5",
+                "claude-opus-4-1",
+                "claude-haiku-4-5",
+                "claude-3-7-sonnet-latest",
+            ],
+        )),
+        "gemini" => Some((
+            "gemini-2.5-flash",
+            &[
+                "gemini-2.5-flash",
+                "gemini-2.5-pro",
+                "gemini-3-flash-preview",
+                "gemini-3-pro-preview",
+            ],
+        )),
+        "openrouter" => Some((
+            "openai/gpt-4.1",
+            &[
+                "openai/gpt-4.1",
+                "anthropic/claude-sonnet-4.5",
+                "google/gemini-2.5-pro",
+                "deepseek/deepseek-r1",
+            ],
+        )),
+        "ollama" => Some((
+            "qwen2.5:7b",
+            &["qwen2.5:7b", "qwen3:8b", "deepseek-r1:8b", "llama3.2-vision"],
+        )),
+        _ => None,
+    }
+}
+
+/// Returns true if `models` is empty or matches the exact untouched v0.2.0 preset list for `id`.
+pub fn is_legacy_default_model_list(id: &str, models: &[String]) -> bool {
+    if models.is_empty() {
+        return true;
+    }
+    let Some((_, legacy)) = legacy_default_provider_models(id) else {
+        return false;
+    };
+    models.len() == legacy.len() && models.iter().all(|m| legacy.contains(&m.as_str()))
+}
+
+/// Returns true for OpenAI reasoning / GPT-5+ model families that use `max_completion_tokens`,
+/// `reasoning_effort`, and reject custom `temperature` when reasoning is active.
+pub fn is_openai_reasoning_family(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    base.starts_with("o1")
+        || base.starts_with("o3")
+        || base.starts_with("o4")
+        || base.starts_with("gpt-5")
+        || base.starts_with("gpt-6")
+        || base.starts_with("gpt-7")
+        || base.contains("codex")
+        || base.contains("reasoner")
+        || base.contains("thinking")
 }
 
 pub fn is_local_url(url: &str) -> bool {
@@ -434,7 +534,7 @@ impl Default for ModelConfig {
             api_key_optional: false,
             extra_headers: HashMap::new(),
             temperature: 0.1,
-            max_tokens: 4096,
+            max_tokens: 16384,
             timeout_secs: 120,
         }
     }

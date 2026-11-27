@@ -1,4 +1,5 @@
 mod config;
+mod mcp;
 mod web;
 
 use anyhow::{Context, Result};
@@ -67,6 +68,7 @@ enum Commands {
     /// Run a single GUI automation task interactively in the terminal
     Run {
         task: String,
+        /// Maximum steps per run (0 = unlimited)
         #[arg(long)]
         max_steps: Option<u32>,
         /// Continue an existing trajectory session in multi-turn mode
@@ -75,6 +77,23 @@ enum Commands {
         /// Preload one or more cultivated skills by ID
         #[arg(long)]
         skill: Vec<String>,
+        /// Run headlessly inside a background VirtualDisplay without touching main screen
+        #[arg(long)]
+        virtual_display: bool,
+    },
+    /// Run as a standard JSON-RPC 2.0 MCP Server over stdio (for Claude Code / Cursor / Antigravity)
+    Mcp,
+    /// Run Root power, wakeup, FPS/jank, and thermal forensics report
+    Forensics {
+        /// Scope: all | power | fps | thermal | wakelocks
+        #[arg(long, default_value = "all")]
+        focus: String,
+        /// Optional package name for gfxinfo FPS analysis
+        #[arg(long)]
+        package: Option<String>,
+        /// Power & frequency sampling duration in seconds (1..8)
+        #[arg(long, default_value_t = 3)]
+        sample_secs: u32,
     },
     /// Manage AI providers (Codex, DeepSeek, OpenAI, Claude, Gemini, Ollama) and switch models
     Providers {
@@ -198,14 +217,25 @@ fn resolve_or_create_auth_token(token_file: Option<&Path>, cfg: &AppConfig) -> R
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,hyper=warn,reqwest=warn".into()),
-        )
-        .init();
-
     let cli = Cli::parse();
+    let is_mcp_stdio = matches!(cli.command, Commands::Mcp);
+    if is_mcp_stdio {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "warn".into()),
+            )
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "info,hyper=warn,reqwest=warn".into()),
+            )
+            .init();
+    }
+
     let cfg_path = cli
         .config
         .clone()
@@ -512,6 +542,7 @@ async fn main() -> Result<()> {
             max_steps,
             session,
             skill,
+            virtual_display,
         } => {
             let model = build_provider(cfg.to_model_config())?;
             let policy = Arc::new(PolicyEngine::new(cfg.to_policy_config()));
@@ -727,6 +758,7 @@ async fn main() -> Result<()> {
                         continue_session_id: session,
                         skill_ids: skill,
                         practice_skill_id: None,
+                        virtual_display,
                     },
                     cancel,
                 )
@@ -734,6 +766,21 @@ async fn main() -> Result<()> {
             drop(runner);
             let _ = printer.await;
             res?;
+        }
+        Commands::Mcp => {
+            let auth_token = resolve_or_create_auth_token(None, &cfg)?;
+            let state = web::WebState::new(cfg, cfg_path, auth_token, device, store, skills);
+            mcp::run_mcp_stdio(state).await?;
+        }
+        Commands::Forensics {
+            focus,
+            package,
+            sample_secs,
+        } => {
+            let report = device
+                .run_forensics(&focus, package.as_deref(), sample_secs)
+                .await?;
+            println!("{}", report);
         }
         Commands::Serve {
             bind,

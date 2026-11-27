@@ -3,6 +3,7 @@ use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Parsed Codex CLI / ChatGPT OAuth credentials extracted from `~/.codex/auth.json` or pasted JSON/token.
@@ -151,27 +152,88 @@ pub fn extract_chatgpt_account_id_from_jwt(jwt: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Dynamically fetch available models from a provider's live API (OpenAI `/models`, Ollama `/api/tags`,
-/// Anthropic `/v1/models`, Gemini `/v1beta/models`).
+/// Dynamically fetch available models from a provider's live API (OpenAI `/models`,
+/// Codex OAuth `/backend-api/codex/models`, Ollama `/api/tags`, Anthropic `/v1/models`,
+/// Gemini `/v1beta/models`).
 pub async fn fetch_provider_models(profile: &ProviderProfile) -> Result<Vec<String>> {
-    if profile.kind == ProviderKind::CodexOauth {
-        return Ok(if profile.models.is_empty() {
-            vec![
-                "gpt-5.3-codex".to_string(),
-                "gpt-5.2-codex".to_string(),
-                "gpt-5.1-codex".to_string(),
-                "gpt-5.1-codex-mini".to_string(),
-                "gpt-5-codex".to_string(),
-            ]
-        } else {
-            profile.models.clone()
-        });
-    }
-
     let http = pooled_http_client(20)?;
     let trimmed = profile.base_url.trim().trim_end_matches('/');
 
     match profile.kind {
+        ProviderKind::CodexOauth => {
+            let mut token = profile.api_key.trim().to_string();
+            let mut acct = if profile.account_id.trim().is_empty() {
+                None
+            } else {
+                Some(profile.account_id.trim().to_string())
+            };
+
+            if token.is_empty() {
+                let auth_path = if !profile.auth_file.trim().is_empty() {
+                    Some(PathBuf::from(profile.auth_file.trim()))
+                } else {
+                    detect_local_codex_auth_path()
+                };
+                if let Some(pb) = auth_path {
+                    if let Ok((imp, _)) = load_codex_auth_from_path(Some(&pb)) {
+                        if !imp.access_token.trim().is_empty() {
+                            token = imp.access_token;
+                        }
+                        if acct.is_none() {
+                            acct = imp.account_id;
+                        }
+                    }
+                }
+            }
+            if acct.is_none() && !token.is_empty() {
+                acct = extract_chatgpt_account_id_from_jwt(&token);
+            }
+            if token.is_empty() {
+                return Err(anyhow!(
+                    "未配置 Codex OAuth 凭证，请先导入 ~/.codex/auth.json 或粘贴凭证"
+                ));
+            }
+
+            let base = if trimmed.is_empty() {
+                "https://chatgpt.com/backend-api/codex"
+            } else {
+                trimmed
+                    .strip_suffix("/responses")
+                    .or_else(|| trimmed.strip_suffix("/models"))
+                    .unwrap_or(trimmed)
+            };
+            let url = format!("{}/models?client_version=0.165.0", base);
+            let mut req = http
+                .get(&url)
+                .bearer_auth(&token)
+                .header("originator", "codex_cli_rs");
+            if let Some(ref a) = acct {
+                req = req.header("chatgpt-account-id", a);
+            }
+            for (k, v) in &profile.extra_headers {
+                if !k.trim().is_empty() && !v.trim().is_empty() {
+                    req = req.header(k.trim(), v.trim());
+                }
+            }
+            let resp = req
+                .send()
+                .await
+                .with_context(|| format!("failed to fetch Codex models from {}", url))?;
+            if !resp.status().is_success() {
+                let txt = resp.text().await.unwrap_or_default();
+                return Err(anyhow!(
+                    "Codex models API HTTP error: {}",
+                    truncate_error(&txt)
+                ));
+            }
+            let v: Value = resp.json().await?;
+            let raw = extract_codex_model_ids(&v);
+            let models = filter_and_rank_models(ProviderKind::CodexOauth, raw);
+            if models.is_empty() {
+                return Err(anyhow!("Codex models API returned empty model list"));
+            }
+            Ok(models)
+        }
         ProviderKind::Gemini => {
             let prefix = if trimmed.ends_with("/v1beta") || trimmed.ends_with("/v1") {
                 trimmed.to_string()
@@ -179,9 +241,15 @@ pub async fn fetch_provider_models(profile: &ProviderProfile) -> Result<Vec<Stri
                 format!("{}/v1beta", trimmed)
             };
             let url = format!("{}/models?pageSize=100", prefix);
-            let resp = http
+            let mut req = http
                 .get(&url)
-                .header("x-goog-api-key", profile.api_key.trim())
+                .header("x-goog-api-key", profile.api_key.trim());
+            for (k, v) in &profile.extra_headers {
+                if !k.trim().is_empty() && !v.trim().is_empty() {
+                    req = req.header(k.trim(), v.trim());
+                }
+            }
+            let resp = req
                 .send()
                 .await
                 .with_context(|| format!("failed to fetch Gemini models from {}", url))?;
@@ -190,7 +258,7 @@ pub async fn fetch_provider_models(profile: &ProviderProfile) -> Result<Vec<Stri
                 return Err(anyhow!("Gemini models API HTTP error: {}", truncate_error(&txt)));
             }
             let v: Value = resp.json().await?;
-            let mut models: Vec<String> = v
+            let raw: Vec<String> = v
                 .get("models")
                 .and_then(|m| m.as_array())
                 .map(|arr| {
@@ -215,9 +283,7 @@ pub async fn fetch_provider_models(profile: &ProviderProfile) -> Result<Vec<Stri
                         .collect()
                 })
                 .unwrap_or_default();
-            models.sort();
-            models.dedup();
-            Ok(models)
+            Ok(filter_and_rank_models(ProviderKind::Gemini, raw))
         }
         ProviderKind::Anthropic => {
             let url = if trimmed.ends_with("/v1") {
@@ -225,10 +291,16 @@ pub async fn fetch_provider_models(profile: &ProviderProfile) -> Result<Vec<Stri
             } else {
                 format!("{}/v1/models", trimmed)
             };
-            let resp = http
+            let mut req = http
                 .get(&url)
                 .header("x-api-key", profile.api_key.trim())
-                .header("anthropic-version", "2023-06-01")
+                .header("anthropic-version", "2023-06-01");
+            for (k, v) in &profile.extra_headers {
+                if !k.trim().is_empty() && !v.trim().is_empty() {
+                    req = req.header(k.trim(), v.trim());
+                }
+            }
+            let resp = req
                 .send()
                 .await
                 .with_context(|| format!("failed to fetch Anthropic models from {}", url))?;
@@ -240,12 +312,10 @@ pub async fn fetch_provider_models(profile: &ProviderProfile) -> Result<Vec<Stri
                 ));
             }
             let v: Value = resp.json().await?;
-            let mut models = extract_openai_style_model_ids(&v);
-            models.sort();
-            models.dedup();
-            Ok(models)
+            let raw = extract_openai_style_model_ids(&v);
+            Ok(filter_and_rank_models(ProviderKind::Anthropic, raw))
         }
-        ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses | ProviderKind::CodexOauth => {
+        ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses => {
             // Try OpenAI-compatible `/v1/models` first
             let models_url = if trimmed.ends_with("/v1") {
                 format!("{}/models", trimmed)
@@ -258,14 +328,17 @@ pub async fn fetch_provider_models(profile: &ProviderProfile) -> Result<Vec<Stri
             if !profile.api_key.trim().is_empty() {
                 req = req.bearer_auth(profile.api_key.trim());
             }
+            for (k, v) in &profile.extra_headers {
+                if !k.trim().is_empty() && !v.trim().is_empty() {
+                    req = req.header(k.trim(), v.trim());
+                }
+            }
             if let Ok(resp) = req.send().await {
                 if resp.status().is_success() {
                     if let Ok(v) = resp.json::<Value>().await {
-                        let mut models = extract_openai_style_model_ids(&v);
-                        if !models.is_empty() {
-                            models.sort();
-                            models.dedup();
-                            return Ok(models);
+                        let raw = extract_openai_style_model_ids(&v);
+                        if !raw.is_empty() {
+                            return Ok(filter_and_rank_models(profile.kind, raw));
                         }
                     }
                 }
@@ -284,7 +357,7 @@ pub async fn fetch_provider_models(profile: &ProviderProfile) -> Result<Vec<Stri
                 return Err(anyhow!("models API failed: {}", truncate_error(&txt)));
             }
             let v: Value = resp.json().await?;
-            let mut models: Vec<String> = v
+            let raw: Vec<String> = v
                 .get("models")
                 .and_then(|m| m.as_array())
                 .map(|arr| {
@@ -293,9 +366,7 @@ pub async fn fetch_provider_models(profile: &ProviderProfile) -> Result<Vec<Stri
                         .collect()
                 })
                 .unwrap_or_default();
-            models.sort();
-            models.dedup();
-            Ok(models)
+            Ok(filter_and_rank_models(profile.kind, raw))
         }
     }
 }
@@ -309,4 +380,213 @@ fn extract_openai_style_model_ids(v: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Extract model identifiers from Codex `/backend-api/codex/models` responses (`models[].slug`),
+/// falling back to standard OpenAI `{ "data": [{ "id": ... }] }` arrays.
+pub fn extract_codex_model_ids(v: &Value) -> Vec<String> {
+    let codex_ids: Vec<String> = v
+        .get("models")
+        .and_then(|m| m.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.get("slug")
+                        .or_else(|| item.get("id"))
+                        .or_else(|| item.get("name"))
+                        .and_then(|s| s.as_str())
+                        .map(String::from)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !codex_ids.is_empty() {
+        codex_ids
+    } else {
+        extract_openai_style_model_ids(v)
+    }
+}
+
+fn is_non_chat_model(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    const EXCLUDED_SUBSTRS: &[&str] = &[
+        "embedding",
+        "embed-",
+        "text-embedding",
+        "tts-",
+        "whisper",
+        "dall-e",
+        "moderation",
+        "babbage",
+        "davinci",
+        "curie",
+        "sora",
+        "imagen",
+        "veo-",
+        "lyria",
+        "aqa",
+        "realtime",
+        "transcribe",
+        "gpt-image",
+        "gpt-audio",
+        "-audio-",
+        "diarize",
+        "-live",
+    ];
+    if EXCLUDED_SUBSTRS.iter().any(|s| lower.contains(s)) {
+        return true;
+    }
+    base == "ada" || base.starts_with("ada-") || base.contains("-ada")
+}
+
+fn has_date_suffix(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len() {
+        if i + 5 <= bytes.len() && &bytes[i..i + 4] == b"-202" && bytes[i + 4].is_ascii_digit() {
+            return true;
+        }
+        if i + 8 <= bytes.len()
+            && &bytes[i..i + 3] == b"202"
+            && bytes[i + 3..i + 8].iter().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn model_rank_score(kind: ProviderKind, id: &str) -> i32 {
+    let lower = id.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+
+    let mut score = if base.starts_with("gpt-7") {
+        1100
+    } else if base.starts_with("gpt-6") {
+        1000
+    } else if base.starts_with("gpt-5") {
+        850
+    } else if base.starts_with("o4") {
+        750
+    } else if base.starts_with("o3") {
+        720
+    } else if base.starts_with("o1") {
+        680
+    } else if base.starts_with("gpt-4.1") {
+        650
+    } else if base.starts_with("gpt-4o") {
+        600
+    } else if base.starts_with("gpt-4") {
+        500
+    } else if base.starts_with("gpt-3.5") {
+        300
+    } else if base.contains("claude-fable") {
+        980
+    } else if base.contains("claude-opus-5") || (base.contains("claude-5") && base.contains("opus"))
+    {
+        970
+    } else if base.contains("claude-sonnet-5")
+        || (base.contains("claude-5") && base.contains("sonnet"))
+    {
+        960
+    } else if base.contains("claude-haiku-5")
+        || (base.contains("claude-5") && base.contains("haiku"))
+    {
+        920
+    } else if base.contains("claude-")
+        && (base.contains("-4-9")
+            || base.contains("-4.9")
+            || base.contains("-4-8")
+            || base.contains("-4.8")
+            || base.contains("-4-7")
+            || base.contains("-4.7"))
+    {
+        860
+    } else if base.contains("claude-")
+        && (base.contains("-4-6")
+            || base.contains("-4.6")
+            || base.contains("-4-5")
+            || base.contains("-4.5"))
+    {
+        820
+    } else if base.contains("claude-")
+        && (base.contains("-4-") || base.contains("-4.") || base.ends_with("-4"))
+    {
+        760
+    } else if base.contains("claude-3-7") || base.contains("claude-3.7") {
+        650
+    } else if base.contains("claude-3") {
+        500
+    } else if base.starts_with("gemini-4") {
+        1000
+    } else if base.starts_with("gemini-3.8") {
+        920
+    } else if base.starts_with("gemini-3") {
+        850
+    } else if base.starts_with("gemini-2.5") {
+        700
+    } else if base.starts_with("gemini-2.0") {
+        550
+    } else if base.starts_with("gemini-1.5") {
+        400
+    } else if base.starts_with("deepseek-flash") {
+        980
+    } else if base.starts_with("deepseek-v4") {
+        960
+    } else if base.starts_with("deepseek-r1") {
+        750
+    } else if base.starts_with("deepseek-v3") {
+        700
+    } else if base.starts_with("qwen3") {
+        800
+    } else if base.starts_with("qwen2.5") {
+        700
+    } else {
+        100
+    };
+
+    if has_date_suffix(&lower) {
+        score -= 25;
+    }
+    if lower.contains("-preview") || lower.contains("-exp") || lower.contains(":free") {
+        score -= 10;
+    }
+    if matches!(
+        kind,
+        ProviderKind::OpenAiResponses | ProviderKind::CodexOauth
+    ) && base.contains("codex")
+    {
+        score += 20;
+    }
+    score
+}
+
+/// Filter out non-chat/non-agent models (embeddings, TTS, image/video generators, etc.)
+/// and rank newer flagship generations first, capped at 60 entries.
+pub fn filter_and_rank_models(kind: ProviderKind, raw: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::new();
+    for item in raw {
+        let trimmed = item.trim().to_string();
+        if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+            deduped.push(trimmed);
+        }
+    }
+
+    let mut filtered: Vec<String> = deduped
+        .iter()
+        .filter(|id| !is_non_chat_model(id))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        filtered = deduped;
+    }
+
+    filtered.sort_by(|a, b| {
+        let sa = model_rank_score(kind, a);
+        let sb = model_rank_score(kind, b);
+        sb.cmp(&sa).then_with(|| b.cmp(a))
+    });
+    filtered.truncate(60);
+    filtered
 }

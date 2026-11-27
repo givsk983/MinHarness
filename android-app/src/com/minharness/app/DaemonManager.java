@@ -132,7 +132,7 @@ public final class DaemonManager {
             "provider_dialect = \"auto\"\n" +
             "api_key = \"\"\n" +
             "temperature = 0.1\n" +
-            "max_tokens = 4096\n" +
+            "max_tokens = 16384\n" +
             "timeout_secs = 120\n\n" +
             "[device]\n" +
             "transport = \"local\"\n" +
@@ -144,7 +144,7 @@ public final class DaemonManager {
             "command_timeout_secs = 25\n" +
             "github_proxy = \"\"\n\n" +
             "[agent]\n" +
-            "max_steps = 25\n" +
+            "max_steps = 40\n" +
             "settle_delay_ms = 650\n" +
             "stuck_threshold = 2\n" +
             "include_shell_tool = true\n" +
@@ -158,7 +158,12 @@ public final class DaemonManager {
             "full_auto_protect_payments = true\n" +
             "extra_sensitive_keywords = []\n\n" +
             "[server]\n" +
-            "bind = \"" + BIND_ADDR + "\"\n";
+            "bind = \"" + BIND_ADDR + "\"\n\n" +
+            "[dev]\n" +
+            "enabled = true\n" +
+            "sdk_dir = \"/data/local/tmp/mh-sdk\"\n" +
+            "projects_dir = \"/data/local/tmp/mh-projects\"\n" +
+            "build_timeout_secs = 180\n";
         try (FileOutputStream fos = new FileOutputStream(cfg)) {
             fos.write(toml.getBytes(StandardCharsets.UTF_8));
         }

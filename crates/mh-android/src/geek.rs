@@ -33,7 +33,7 @@ exit 0
 
 const UPDATER_SCRIPT_STUB: &str = "#MAGISK\n";
 
-fn shared_github_client() -> Result<&'static Client> {
+pub(crate) fn shared_github_client() -> Result<&'static Client> {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     if let Some(c) = CLIENT.get() {
         return Ok(c);
@@ -72,7 +72,7 @@ pub fn validate_module_id(id: &str) -> Result<String> {
 }
 
 /// Validate a GitHub `owner/repo` slug.
-pub fn validate_github_repo(repo: &str) -> Result<(String, String)> {
+pub(crate) fn validate_github_repo(repo: &str) -> Result<(String, String)> {
     let clean = repo
         .trim()
         .trim_start_matches("https://github.com/")
@@ -343,7 +343,7 @@ pub fn build_stored_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-fn crc32_ieee(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFFFFFF;
     for &b in bytes {
         crc ^= b as u32;
@@ -353,6 +353,161 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+/// Build a 100% read-only root shell forensics script covering live wattage/power sampling,
+/// wakeup sources / batterystats / alarm wakeups, SurfaceFlinger/gfxinfo FPS & jank, and thermal throttling.
+pub fn build_forensics_script(
+    focus: &str,
+    package_name: Option<&str>,
+    sample_secs: u32,
+) -> Result<String> {
+    let f = focus.trim().to_ascii_lowercase();
+    let focus_norm = if f.is_empty() { "all" } else { f.as_str() };
+    let want_all = focus_norm == "all";
+    let want_power = want_all || focus_norm == "power" || focus_norm == "battery";
+    let want_wakelocks = want_all || focus_norm == "power" || focus_norm == "wakelocks";
+    let want_fps = want_all || focus_norm == "fps";
+    let want_thermal = want_all || focus_norm == "thermal" || focus_norm == "power";
+
+    if !want_power && !want_wakelocks && !want_fps && !want_thermal {
+        return Err(anyhow!(
+            "unsupported forensics focus '{}' (allowed: all, power, fps, thermal, wakelocks)",
+            focus
+        ));
+    }
+
+    let clean_pkg = if let Some(raw) = package_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let valid = raw.contains('.')
+            && !raw.contains("..")
+            && raw
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_'));
+        if !valid {
+            return Err(anyhow!("invalid package_name '{}' for forensics", raw));
+        }
+        Some(raw.to_string())
+    } else {
+        None
+    };
+
+    let secs = sample_secs.clamp(1, 8);
+    let mut script = String::new();
+    script.push_str("echo \"=== [MINHARNESS FORENSICS REPORT] ===\"\n");
+    script.push_str("echo \"device=$(getprop ro.product.model) | android=$(getprop ro.build.version.release) | kernel=$(uname -r)\"\n");
+
+    if want_power {
+        script.push_str(&format!(
+            r#"echo "=== [1. LIVE POWER, WATTAGE & FREQ SAMPLES ({secs}s)] ==="
+BAT=/sys/class/power_supply/battery
+for i in $(seq 1 {secs}); do
+  v_raw=$(cat "$BAT/voltage_now" 2>/dev/null || echo 0)
+  c_raw=$(cat "$BAT/current_now" 2>/dev/null || echo 0)
+  st=$(cat "$BAT/status" 2>/dev/null || echo unknown)
+  cap=$(cat "$BAT/capacity" 2>/dev/null || echo ?)
+  v_abs=$(echo "$v_raw" | tr -d '-')
+  c_abs=$(echo "$c_raw" | tr -d '-')
+  v_mv=0; [ "${{v_abs:-0}}" -gt 100000 ] 2>/dev/null && v_mv=$((v_abs / 1000)) || v_mv=${{v_abs:-0}}
+  c_ma=0; [ "${{c_abs:-0}}" -gt 25000 ] 2>/dev/null && c_ma=$((c_abs / 1000)) || c_ma=${{c_abs:-0}}
+  mw=$((v_mv * c_ma / 1000))
+  w_int=$((mw / 1000))
+  w_frac=$((mw % 1000))
+  w_pad=$(printf '%03d' "$w_frac" 2>/dev/null || echo "$w_frac")
+  cpus=""
+  for p in /sys/devices/system/cpu/cpufreq/policy*; do
+    [ -r "$p/scaling_cur_freq" ] || continue
+    cf=$(cat "$p/scaling_cur_freq" 2>/dev/null)
+    cpus="$cpus $(basename "$p")=$((cf / 1000))MHz"
+  done
+  gpu=$(cat /sys/class/kgsl/kgsl-3d0/devfreq/cur_freq /sys/class/misc/mali0/device/devfreq/*/cur_freq 2>/dev/null | head -n 1)
+  [ -n "$gpu" ] && gpu_mhz=$((gpu / 1000000)) || gpu_mhz=0
+  tmax=0
+  for tz in /sys/class/thermal/thermal_zone*; do
+    t=$(cat "$tz/temp" 2>/dev/null || echo 0)
+    [ "$t" -gt 1000 ] 2>/dev/null && t=$((t / 1000))
+    [ "$t" -gt "$tmax" ] 2>/dev/null && [ "$t" -lt 120 ] 2>/dev/null && tmax=$t
+  done
+  echo "  sample#$i: bat=${{cap}}% ($st) V=${{v_mv}}mV I=${{c_raw}} (~${{w_int}}.${{w_pad}}W) | gpu=${{gpu_mhz}}MHz | max_temp=${{tmax}}C |$cpus"
+  [ "$i" -lt {secs} ] && sleep 1
+done
+"#,
+            secs = secs
+        ));
+    }
+
+    if want_wakelocks {
+        script.push_str(
+            r#"echo "=== [2. KERNEL WAKEUP SOURCES & BATTERYSTATS] ==="
+if [ -d /sys/class/wakeup ]; then
+  echo "--- Top /sys/class/wakeup (by total_time_ms) ---"
+  for w in /sys/class/wakeup/wakeup*; do
+    [ -d "$w" ] || continue
+    nm=$(cat "$w/name" 2>/dev/null)
+    ms=$(cat "$w/total_time_ms" 2>/dev/null || echo 0)
+    cnt=$(cat "$w/active_count" 2>/dev/null || echo 0)
+    [ "${ms:-0}" -gt 0 ] 2>/dev/null && echo "$ms|$cnt|$nm"
+  done | sort -t'|' -k1,1nr | head -n 15 | while IFS='|' read -r ms cnt nm; do
+    echo "  ${ms}ms (count=${cnt}) : $nm"
+  done
+elif [ -r /sys/kernel/debug/wakeup_sources ]; then
+  echo "--- /sys/kernel/debug/wakeup_sources ---"
+  head -n 16 /sys/kernel/debug/wakeup_sources
+fi
+echo "--- Active Power Wake Locks ---"
+dumpsys power 2>/dev/null | grep -A 25 "Wake Locks:" | head -n 26
+echo "--- Batterystats Summary & Top Wake Locks ---"
+dumpsys batterystats --charged 2>/dev/null | grep -E "Discharge:|Screen on:|Kernel Wake lock|Partial Wake lock|Uid u0a|Estimated power use" | head -n 25
+echo "--- Top Alarm Wakeups (compact) ---"
+dumpsys alarm 2>/dev/null | grep -E "Wakeups:|Top Alarms:" -A 8 | head -n 22
+"#,
+        );
+    }
+
+    if want_fps {
+        let pkg_setup = if let Some(ref pkg) = clean_pkg {
+            format!("TARGET_PKG={}\n", shell_single_quote(pkg))
+        } else {
+            r#"TARGET_PKG=$(dumpsys activity activities 2>/dev/null | grep -m 1 -E "topResumedActivity|mResumedActivity" | sed -n 's/.* \([a-zA-Z0-9_.]*\)\/.*/\1/p')
+[ -z "$TARGET_PKG" ] && TARGET_PKG=$(dumpsys window 2>/dev/null | grep -m 1 -E "mCurrentFocus|mFocusedApp" | sed -n 's/.* \([a-zA-Z0-9_.]*\)\/.*/\1/p')
+"#
+            .to_string()
+        };
+        script.push_str("echo \"=== [3. FPS, FRAME JANK & DISPLAY RATE] ===\"\n");
+        script.push_str(&pkg_setup);
+        script.push_str(
+            r#"echo "refresh_info=$(dumpsys display 2>/dev/null | grep -m 2 -E 'renderFrameRate|refreshRateOverride' | tr '\n' ' ')"
+if [ -n "$TARGET_PKG" ]; then
+  echo "target_pkg=$TARGET_PKG"
+  dumpsys gfxinfo "$TARGET_PKG" 2>/dev/null | grep -E "Stats since:|Total frames rendered:|Janky frames|percentile:|Number Missed Vsync|Number High input latency|Number Slow UI thread|Number Slow bitmap uploads|Number Slow issue draw commands" | head -n 20
+else
+  echo "target_pkg=(none detected)"
+fi
+echo "--- Top CPU Processes ---"
+top -b -n 1 -m 10 2>/dev/null || ps -A -o PID,RSS,NAME 2>/dev/null | head -n 15
+"#,
+        );
+    }
+
+    if want_thermal {
+        script.push_str(
+            r#"echo "=== [4. THERMAL & CPU FREQUENCY CLAMPING] ==="
+dumpsys thermalservice 2>/dev/null | head -n 30
+echo "--- CPU Policy Clamping Check ---"
+for p in /sys/devices/system/cpu/cpufreq/policy*; do
+  [ -d "$p" ] || continue
+  hw_max=$(cat "$p/cpuinfo_max_freq" 2>/dev/null || echo 0)
+  sc_max=$(cat "$p/scaling_max_freq" 2>/dev/null || echo 0)
+  sc_cur=$(cat "$p/scaling_cur_freq" 2>/dev/null || echo 0)
+  gov=$(cat "$p/scaling_governor" 2>/dev/null)
+  clamp=""
+  [ "${sc_max:-0}" -gt 0 ] 2>/dev/null && [ "${sc_max:-0}" -lt "${hw_max:-0}" ] 2>/dev/null && clamp=" [THERMAL/LIMIT CLAMPED]"
+  echo "  $(basename "$p"): cur=$((sc_cur / 1000))MHz max_limit=$((sc_max / 1000))MHz hw_max=$((hw_max / 1000))MHz gov=$gov$clamp"
+done
+"#,
+        );
+    }
+
+    Ok(script)
 }
 
 /// Build a 100% read-only root shell probe script covering battery fuel-gauge, hardware/SoC, and KernelSU environment.
@@ -775,5 +930,22 @@ mod tests {
         assert!(text.contains("action.sh"));
         assert!(text.contains("sepolicy.rule"));
         assert!(text.contains("#!/system/bin/sh\necho hi\n"));
+    }
+
+    #[test]
+    fn builds_valid_forensics_scripts() {
+        let all = build_forensics_script("all", Some("com.android.settings"), 4).unwrap();
+        assert!(all.contains("LIVE POWER, WATTAGE & FREQ SAMPLES (4s)"));
+        assert!(all.contains("KERNEL WAKEUP SOURCES"));
+        assert!(all.contains("dumpsys gfxinfo"));
+        assert!(all.contains("THERMAL & CPU FREQUENCY CLAMPING"));
+        assert!(all.contains("'com.android.settings'"));
+
+        let fps = build_forensics_script("fps", None, 10).unwrap();
+        assert!(fps.contains("FPS, FRAME JANK"));
+        assert!(!fps.contains("LIVE POWER"));
+
+        assert!(build_forensics_script("bad_focus", None, 2).is_err());
+        assert!(build_forensics_script("fps", Some("bad;rm -rf /"), 2).is_err());
     }
 }

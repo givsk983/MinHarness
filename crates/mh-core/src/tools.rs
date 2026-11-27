@@ -30,6 +30,16 @@ pub fn build_gui_tools_full(
     enable_vision: bool,
     enable_skills: bool,
 ) -> Vec<ToolDefinition> {
+    build_gui_tools_with_dev(include_shell, enable_vision, enable_skills, false)
+}
+
+/// Build the full tool definitions including optional Vision, Root/KernelSU, Skill, and on-device Dev tools.
+pub fn build_gui_tools_with_dev(
+    include_shell: bool,
+    enable_vision: bool,
+    enable_skills: bool,
+    enable_dev_tools: bool,
+) -> Vec<ToolDefinition> {
     let mut tools = vec![
         tool(
             "launch_app",
@@ -197,6 +207,23 @@ pub fn build_gui_tools_full(
                 "required": ["reason"]
             }),
         ),
+        tool(
+            "virtual_display",
+            "Manage a headless background Android VirtualDisplay so GUI tasks (launch_app, tap, swipe, observe) run completely in the background without disturbing the user's physical main screen. Operations: 'create' (creates virtual display and routes subsequent GUI actions/observations to it), 'use_virtual' (ensures virtual display exists and routes to it), 'use_main' (switches routing back to physical display 0), 'destroy' (releases virtual display), 'status'.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "operation": {
+                        "type": "string",
+                        "enum": ["status", "create", "destroy", "use_virtual", "use_main"]
+                    },
+                    "width": { "type": "integer", "minimum": 360, "maximum": 2160, "default": 1080 },
+                    "height": { "type": "integer", "minimum": 640, "maximum": 3840, "default": 2400 },
+                    "dpi": { "type": "integer", "minimum": 160, "maximum": 640, "default": 420 }
+                },
+                "required": ["operation"]
+            }),
+        ),
     ];
 
     if enable_vision {
@@ -247,6 +274,22 @@ pub fn build_gui_tools_full(
                         "enum": ["all", "battery", "hardware", "ksu"],
                         "default": "all"
                     }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "probe_forensics",
+            "Read-only root forensics for battery wattage/drain, kernel wakeup sources & batterystats wakelocks, foreground/target app FPS & frame jank (gfxinfo), and thermal CPU frequency clamping. Always auto-allowed.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "focus": {
+                        "type": "string",
+                        "enum": ["all", "power", "fps", "thermal", "wakelocks"],
+                        "default": "all"
+                    },
+                    "package_name": { "type": "string", "description": "Optional target app package for gfxinfo FPS/jank sampling (auto-detects foreground app if omitted)." },
+                    "sample_secs": { "type": "integer", "minimum": 1, "maximum": 8, "default": 3, "description": "Live power/frequency sampling duration in seconds (1..8)." }
                 }
             }),
         ));
@@ -371,6 +414,137 @@ pub fn build_gui_tools_full(
                     "kind": { "type": "string", "enum": ["tip", "pitfall", "user_feedback"], "default": "tip" }
                 },
                 "required": ["skill_id", "lesson"]
+            }),
+        ));
+    }
+
+    if enable_dev_tools {
+        tools.push(tool(
+            "dev_sdk_status",
+            "Check whether the on-device Method A native Android build SDK (aapt2, ecj-art.jar, d8-art.jar, apksigner-art.jar, android.jar, debug.keystore, ART runtime) is installed and list existing projects.",
+            json!({
+                "type": "object",
+                "properties": {}
+            }),
+        ));
+        tools.push(tool(
+            "dev_install_sdk",
+            "Install or update the on-device Method A native Android SDK from a local archive path (under /sdcard/ or /data/local/tmp/) or a GitHub release repository ('owner/repo').",
+            json!({
+                "type": "object",
+                "properties": {
+                    "local_archive": { "type": "string", "description": "Optional path to .tar.gz/.zip SDK archive already on device (under /sdcard/ or /data/local/tmp/)." },
+                    "repo": { "type": "string", "description": "Optional GitHub repository in 'owner/repo' format hosting the SDK release." },
+                    "asset_pattern": { "type": "string", "description": "Optional case-insensitive asset filename substring (e.g. 'arm64')." }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "dev_init_project",
+            "Initialize a new zero-Gradle pure-native Android Java project (standard 'app' or compileOnly Xposed API 82 'lsposed' module) under the dev workspace.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string", "description": "Short ASCII project directory slug (2..48 chars, [a-zA-Z0-9_-], e.g. 'pomodoro_app')." },
+                    "app_name": { "type": "string", "description": "Display name of the Android app or LSPosed module." },
+                    "package_name": { "type": "string", "description": "Java/Android application package name (e.g. 'com.example.pomodoro')." },
+                    "min_sdk": { "type": "integer", "description": "Optional minSdkVersion (default 29)." },
+                    "target_sdk": { "type": "integer", "description": "Optional targetSdkVersion (default 35)." },
+                    "template": { "type": "string", "enum": ["app", "lsposed"], "default": "app", "description": "Project template: 'app' (standard Android app) or 'lsposed' (LSPosed/Xposed module with assets/xposed_init & HookEntry)." },
+                    "target_packages": { "type": "array", "items": { "type": "string" }, "description": "Optional list of target Android package names for xposedscope when template='lsposed'." },
+                    "description": { "type": "string", "description": "Optional module/app description (shown in LSPosed Manager for template='lsposed')." }
+                },
+                "required": ["project_id", "app_name", "package_name"]
+            }),
+        ));
+        tools.push(tool(
+            "dev_list_files",
+            "List all projects in the dev workspace (when project_id is omitted) or list files inside a project (excluding build/ by default).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string", "description": "Optional project ID; omit to list all projects." },
+                    "include_build": { "type": "boolean", "default": false, "description": "Include build/ and dist/ artifacts when listing project files." }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "dev_read_file",
+            "Read a UTF-8 file inside a dev project with 1-based line numbers.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "path": { "type": "string", "description": "Relative path inside project (e.g. 'src/com/example/MainActivity.java')." },
+                    "start_line": { "type": "integer", "description": "Optional 1-based start line." },
+                    "end_line": { "type": "integer", "description": "Optional 1-based inclusive end line." }
+                },
+                "required": ["project_id", "path"]
+            }),
+        ));
+        tools.push(tool(
+            "dev_write_file",
+            "Create or overwrite a UTF-8 file inside a dev project. Always prefer this over `shell` to avoid escaping errors.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "path": { "type": "string", "description": "Relative path inside project." },
+                    "content": { "type": "string", "description": "Full UTF-8 file contents." }
+                },
+                "required": ["project_id", "path", "content"]
+            }),
+        ));
+        tools.push(tool(
+            "dev_edit_file",
+            "Edit a file inside a dev project by replacing an exact matching text block `old_text` with `new_text`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "path": { "type": "string", "description": "Relative path inside project." },
+                    "old_text": { "type": "string", "description": "Exact existing snippet to replace (must match uniquely unless replace_all=true)." },
+                    "new_text": { "type": "string", "description": "Replacement snippet." },
+                    "replace_all": { "type": "boolean", "default": false }
+                },
+                "required": ["project_id", "path", "old_text", "new_text"]
+            }),
+        ));
+        tools.push(tool(
+            "dev_build_apk",
+            "Build a signed native APK for a dev project on-device using aapt2 -> ecj on ART -> d8 on ART -> Rust zipalign -> apksigner v2 on ART, and optionally install via `pm install -r`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "install": { "type": "boolean", "default": false, "description": "If true, also install the compiled APK on-device after signing." },
+                    "clean": { "type": "boolean", "default": false, "description": "If true, ignore incremental resource cache and run a clean rebuild." }
+                },
+                "required": ["project_id"]
+            }),
+        ));
+        tools.push(tool(
+            "dev_read_logcat",
+            "Read recent Android logcat lines filtered by package name, tag, or errors_only (*:E) to debug runtime crashes.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "package_name": { "type": "string", "description": "Optional app package name to inspect PID / crash logs." },
+                    "tag": { "type": "string", "description": "Optional logcat tag filter." },
+                    "errors_only": { "type": "boolean", "default": false },
+                    "lines": { "type": "integer", "default": 120, "description": "Number of tail lines (10..500)." }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "dev_inspect_app",
+            "Read-only Root inspector for target app package metadata, top Activity/View hierarchy class names & resource IDs, and live LSPosed module logs (/data/adb/lspd/log/modules_*.log). Useful before writing an LSPosed UI/UX hook.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "package_name": { "type": "string", "description": "Optional target package name (defaults to foreground app)." },
+                    "mode": { "type": "string", "enum": ["all", "ui", "package", "lsposed"], "default": "all" }
+                }
             }),
         ));
     }
@@ -630,6 +804,125 @@ pub fn parse_tool_call(name: &str, raw_args: &str) -> Result<GuiAction> {
                 .and_then(|x| x.as_str())
                 .unwrap_or("tip")
                 .to_string(),
+        }),
+        "dev_sdk_status" => Ok(GuiAction::DevSdkStatus),
+        "dev_install_sdk" => Ok(GuiAction::DevInstallSdk {
+            repo: v.get("repo").and_then(|x| x.as_str()).map(String::from),
+            asset_pattern: v
+                .get("asset_pattern")
+                .and_then(|x| x.as_str())
+                .map(String::from),
+            local_archive: v
+                .get("local_archive")
+                .and_then(|x| x.as_str())
+                .map(String::from),
+        }),
+        "dev_init_project" => {
+            let target_packages = v
+                .get("target_packages")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(GuiAction::DevInitProject {
+                project_id: get_str("project_id")?,
+                app_name: get_str("app_name")?,
+                package_name: get_str("package_name")?,
+                min_sdk: get_u32("min_sdk"),
+                target_sdk: get_u32("target_sdk"),
+                template: v
+                    .get("template")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string()),
+                target_packages,
+                description: v
+                    .get("description")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string()),
+            })
+        }
+        "dev_list_files" => Ok(GuiAction::DevListFiles {
+            project_id: v
+                .get("project_id")
+                .and_then(|x| x.as_str())
+                .map(String::from),
+            include_build: v
+                .get("include_build")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+        }),
+        "dev_read_file" => Ok(GuiAction::DevReadFile {
+            project_id: get_str("project_id")?,
+            path: get_str("path")?,
+            start_line: v
+                .get("start_line")
+                .and_then(|x| x.as_u64())
+                .map(|n| n as usize),
+            end_line: v
+                .get("end_line")
+                .and_then(|x| x.as_u64())
+                .map(|n| n as usize),
+        }),
+        "dev_write_file" => Ok(GuiAction::DevWriteFile {
+            project_id: get_str("project_id")?,
+            path: get_str("path")?,
+            content: get_str("content")?,
+        }),
+        "dev_edit_file" => Ok(GuiAction::DevEditFile {
+            project_id: get_str("project_id")?,
+            path: get_str("path")?,
+            old_text: get_str("old_text")?,
+            new_text: get_str("new_text")?,
+            replace_all: v
+                .get("replace_all")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+        }),
+        "dev_build_apk" => Ok(GuiAction::DevBuildApk {
+            project_id: get_str("project_id")?,
+            install: v.get("install").and_then(|x| x.as_bool()).unwrap_or(false),
+            clean: v.get("clean").and_then(|x| x.as_bool()).unwrap_or(false),
+        }),
+        "dev_read_logcat" => Ok(GuiAction::DevReadLogcat {
+            package_name: v
+                .get("package_name")
+                .and_then(|x| x.as_str())
+                .map(String::from),
+            tag: v.get("tag").and_then(|x| x.as_str()).map(String::from),
+            errors_only: v
+                .get("errors_only")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            lines: get_u32("lines"),
+        }),
+        "dev_inspect_app" => Ok(GuiAction::DevInspectApp {
+            package_name: v
+                .get("package_name")
+                .and_then(|x| x.as_str())
+                .map(String::from),
+            mode: v.get("mode").and_then(|x| x.as_str()).map(String::from),
+        }),
+        "virtual_display" => Ok(GuiAction::VirtualDisplay {
+            operation: get_str("operation")?,
+            width: get_u32("width"),
+            height: get_u32("height"),
+            dpi: get_u32("dpi"),
+        }),
+        "probe_forensics" => Ok(GuiAction::ProbeForensics {
+            focus: v
+                .get("focus")
+                .and_then(|x| x.as_str())
+                .unwrap_or("all")
+                .to_string(),
+            package_name: v
+                .get("package_name")
+                .and_then(|x| x.as_str())
+                .map(String::from),
+            sample_secs: get_u32("sample_secs"),
         }),
         other => Err(anyhow!("unknown tool '{}'", other)),
     }
