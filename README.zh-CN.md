@@ -1,12 +1,17 @@
-# MinHarness
+<div align="center">
 
-[English](README.md) · **简体中文** · [한국어](README.ko.md) · [日本語](README.ja.md)
+# MinHarness
 
 轻量级 Rust Android Root AI GUI 与 KernelSU 自动化引擎（支持 Android 11–16 / KernelSU），灵感源自 DeepSeek Harness（`dsh`）。
 
-- **最新版本**：`v0.2.0`
-- **GitHub 仓库**：[https://github.com/givsk983/MinHarness](https://github.com/givsk983/MinHarness)
-- **Telegram 频道**：[https://t.me/mbazhuan](https://t.me/mbazhuan)
+[![Release](https://img.shields.io/github/v/release/givsk983/MinHarness?style=flat-square&label=Release)](https://github.com/givsk983/MinHarness/releases/latest)
+[![Android](https://img.shields.io/badge/Android-11--16%20%7C%20Root%20%2F%20KernelSU-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/givsk983/MinHarness/releases/latest)
+[![Rust](https://img.shields.io/badge/Engine-Rust-DEA584?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
+[![Telegram](https://img.shields.io/badge/Telegram-Channel-26A5E4?style=flat-square&logo=telegram&logoColor=white)](https://t.me/mbazhuan)
+
+[English](README.md) &nbsp;·&nbsp; **简体中文** &nbsp;·&nbsp; [한국어](README.ko.md) &nbsp;·&nbsp; [日本語](README.ja.md)
+
+</div>
 
 ## 核心特性
 
