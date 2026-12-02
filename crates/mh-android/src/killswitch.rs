@@ -226,6 +226,7 @@ fn spawn_evdev_listener(
                             recent.push_back(now);
                             if recent.len() >= TRIGGER_COUNT {
                                 recent.clear();
+                                crate::usb_kvm::emergency_release_all_hid();
                                 if let Some(tok) = target_ref.lock().await.as_ref() {
                                     warn!(device = %path, "HARDWARE KILL SWITCH TRIGGERED (3x Volume Down)!");
                                     tok.cancel();

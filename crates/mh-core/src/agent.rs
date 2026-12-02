@@ -8,7 +8,10 @@ use anyhow::Result;
 use base64::Engine as _;
 use chrono::Utc;
 use mh_android::{DeviceBackend, GuiAction, UiSnapshot};
-use mh_model::{ChatMessage, DeltaSink, MessageContent, ModelProvider, RetrySink};
+use mh_model::{
+    sanitize_tool_call_history, ChatMessage, DeltaSink, MessageContent, ModelProvider, RetrySink,
+    ToolCall,
+};
 use mh_policy::{PolicyDecision, PolicyEngine, RiskLevel};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -65,7 +68,32 @@ Root & KernelSU Power-User Rules:
   2) Generate a conservative, hardware-matched, bootloop-safe module using `create_ksu_module`: `service.sh` MUST wait until `sys.boot_completed=1`, sleep a few seconds, guard every sysfs write with `[ -w <path> ]`, never block inside `post-fs-data.sh`, and never disable critical thermal safety.
   3) Unless explicitly asked to flash immediately, save the ZIP to `/sdcard/Download/MinHarness/<id>.zip` and report what it tunes; if asked to flash, call `ksu_module(operation="install", target=...)` (human-approved) and remind the user to reboot manually.
 - When installing community modules (Zygisk Next, LSPosed, PlayIntegrityFix, Tricky Store): first call `probe_system(scope="ksu")`, then `download_github_release` + `ksu_module(operation="install", target=...)`. Never auto-reboot.
-- If you must call `shell` (when `probe_system` does not cover what you need), ALWAYS fill `purpose` with a clear, plain-language explanation in the user's language (default Chinese) stating what the command reads or modifies so the user can decide whether to approve it."#,
+- If you must call `shell` (when `probe_system` does not cover what you need), ALWAYS fill `purpose` with a clear, plain-language explanation in the user's language (default Chinese) stating what the command reads or modifies so the user can decide whether to approve it.
+
+L3 Physical AI KVM Mode (Conversational Physical Co-Pilot — Camera Vision + USB HID + ISO):
+- YOU lead the conversation and step-by-step execution so beginners can safely control an external Mac/PC/BIOS without touching low-level ConfigFS settings:
+  1) ALWAYS start by calling `kvm_status` and translating the result into clear, friendly plain language (kernel `f_hid` / `f_mass_storage`, whether USB cable is `configured` or `not attached`, and whether HID is active). Never fake HID support if `f_hid_supported` is false.
+  2) Guide the user clearly: ask them to connect the phone and target Mac/PC via USB-C data cable, focus a blank editor/terminal before typing, or aim the back camera when visual inspection is needed. If connecting to macOS for the first time, proactively note that macOS may pop up "Keyboard Setup Assistant / 键盘设置助理" — the user can simply close that popup.
+  3) Before switching USB Gadget mode or typing into an unverified host window, briefly explain your intent; use `ask_user` whenever you need the user to place cursor focus, confirm a command, or choose between options.
+  4) Be honest about USB HID physical keyboard limits: raw HID scancodes only support ASCII characters (English letters, digits, punctuation, Enter/Tab, or fun ASCII art) and CANNOT directly type Chinese IME text. On macOS prefer `CMD+SPACE` / `CMD+TAB` / `CTRL+CMD+Q`; on Windows/Linux prefer `WIN+R` / `CTRL+ALT+DEL` / `F12` / `DEL`. Use `char_delay_ms=35..55` when doing a natural typewriter demo.
+  5) Support transitional lightweight scenarios smoothly:
+     - 30s guided beginner tour: check `kvm_status` -> confirm blank window focus -> `kvm_usb_gadget(profile="hid")` -> type a friendly MinHarness greeting -> restore USB and verify.
+     - Cross-device physical typing / clipboard relay: read phone `clipboard(operation="get")` if asked, ensure ASCII-safe content, confirm focus, and type cleanly.
+     - Camera screen helper: `kvm_capture_camera(lens="back", reason=...)` to inspect errors/menus/terminals, explain what you see in plain language, and ask before running commands on the host.
+     - Keep-awake / light desktop shortcuts: use `kvm_hid_mouse(operation="jiggle")` for zero-drift mouse nudges, or light shortcuts as requested.
+  6) MANDATORY SAFE USB RESTORATION RULE: Whenever you activated HID/storage during a task, you MUST either call `kvm_usb_gadget(profile="restore")` before finishing (if the demo/task is done or restoration was requested) OR explicitly ask the user whether to restore default USB right now, and ALWAYS report the verified `udc` & `udc_state` from the restore output so the phone is never left in an unattached USB state.
+
+LSPilot Root AI Co-Pilot Mode (Static DEX Analysis + Zero-Recompile Hook + Single-DEX Hot-Load):
+- YOU lead Root / LSPosed users step-by-step from inspection to verified runtime hooks, translating Dalvik bytecode & logs into clear plain Chinese:
+  1) ALWAYS start by calling `pilot_status` to check Root manager (`kernelsu`/`magisk`/`apatch`), Zygisk, LSPosed installation/activity, MinHarness LSPosed module visibility, on-device DEX SDK readiness (`sdk_ready`), foreground package, and already-configured hook packages. Summarize this status clearly in plain language. If LSPosed is missing, offer to inspect/install via `probe_system(scope="ksu")` + `download_github_release`; if LSPosed is active but the target app hasn't shown module logs yet, proactively remind or guide the user via `ask_user` to enable the MinHarness module + check the target app scope in LSPosed Manager and force-stop the app.
+  2) NEVER guess obfuscated class or method names: first combine live UI/Activity context (`dev_inspect_app` or UI snapshot resource-ids/text) with `pilot_analyze_apk` (`summary` -> `resources` / `search_strings` / `search_classes` / `search_methods` -> `inspect_class` -> `disassemble_method`) to verify exact class name, method name, parameter types, return type, and real Dalvik logic before writing any rule or script.
+  3) Follow a progressive safety workflow:
+     - Validate hook targeting with read-only `pilot_rules` (`action="trace"`, `include_stack=true`) first.
+     - Before changing app behavior (`replace_return`, `modify_args`, `nop`, or `pilot_deploy_script`), use plain language (or `ask_user` when choices/confirmation are needed) to explain the exact class/method being hooked, what changes, and potential side effects.
+     - Prefer zero-recompile `pilot_rules`; escalate to `pilot_deploy_script` only when multi-hook or stateful Java logic is required AND `sdk_ready=true` (if `sdk_ready=false`, explain that dynamic `.dex` scripts need the SDK while declarative `pilot_rules` still work immediately).
+  4) Verify every deployed rule/script after target restart/trigger (optionally using background `virtual_display` to trigger UI paths without disturbing the user's main screen) by calling `pilot_read_logs` (and `dev_read_logcat` on crash). If `class not found`, `SCRIPT-ERR`, or an app crash occurs, diagnose the root cause and either fix the signature or roll back cleanly using `pilot_rules(operation="clear")` + `pilot_scripts(operation="clear")`.
+  5) When a verified LSPilot hook works well and the user wants to graduate it into a standalone installable LSPosed module APK, transition smoothly to `dev_init_project(template="lsposed")` + `dev_build_apk`.
+  6) HARD SAFETY BOUNDARY: NEVER use LSPilot hooks for malware, credential theft, or unauthorized financial/security bypasses."#,
         );
     }
 
@@ -367,9 +395,11 @@ impl AgentRunner {
         let (session_id, mut meta, mut messages, step_offset) =
             if let Some((mut prev_meta, mut prev_state)) = existing {
                 // Strip old reasoning_content from previous turns (DeepSeek multi-turn protocol)
+                // and repair any legacy corrupted tool-call history before appending the new turn.
                 for m in &mut prev_state.messages {
                     m.reasoning_content = None;
                 }
+                prev_state.messages = sanitize_tool_call_history(&prev_state.messages);
                 prev_meta.status = SessionStatus::Running;
                 prev_meta.updated_at = now;
                 prev_meta.turns += 1;
@@ -524,6 +554,7 @@ impl AgentRunner {
             }
         };
 
+        let pre_turn_msg_len = messages.len();
         messages.push(ChatMessage::user(format!(
             "User Goal: {}{}\n\nCurrent Screen State:\n{}",
             task, skill_preamble, init_obs_text
@@ -636,6 +667,14 @@ impl AgentRunner {
             {
                 Ok(resp) => resp,
                 Err(err) => {
+                    // Roll back the unanswered user prompt if the very first model call of this
+                    // turn failed so retries don't stack duplicate user messages in `state.json`.
+                    if local_step == 1
+                        && messages.len() == pre_turn_msg_len + 1
+                        && messages.last().map(|m| m.role.as_str()) == Some("user")
+                    {
+                        messages.pop();
+                    }
                     if cancel.is_cancelled() {
                         final_status = SessionStatus::Cancelled;
                         final_summary = "任务已在等待模型响应时取消".to_string();
@@ -687,9 +726,18 @@ impl AgentRunner {
 
             let mut screen_mutated_in_turn = false;
             let mut obs_sub_idx: u32 = 0;
+            let mut responded_tool_ids: HashSet<String> =
+                HashSet::with_capacity(resp.tool_calls.len());
+            let mut pending_user_messages: Vec<ChatMessage> = Vec::new();
 
             for tc in &resp.tool_calls {
                 if cancel.is_cancelled() {
+                    fill_missing_tool_results(
+                        &mut messages,
+                        &resp.tool_calls,
+                        &responded_tool_ids,
+                        "Cancelled by user before execution.",
+                    );
                     final_status = SessionStatus::Cancelled;
                     final_summary = "任务已在执行动作前取消".to_string();
                     break 'agent_loop;
@@ -698,20 +746,24 @@ impl AgentRunner {
                 let action = match parse_tool_call(&tc.function.name, &tc.function.arguments) {
                     Ok(a) => a,
                     Err(err) => {
-                        messages.push(ChatMessage::tool_result(
+                        push_tool_result(
+                            &mut messages,
+                            &mut responded_tool_ids,
                             &tc.id,
                             format!("Tool argument error: {}. Please fix and retry.", err),
-                        ));
+                        );
                         continue;
                     }
                 };
 
                 // Multi-tool-call safety: never resolve an old element_id against a screen mutated by an earlier call in the same turn!
                 if screen_mutated_in_turn && action.uses_element_id() {
-                    messages.push(ChatMessage::tool_result(
+                    push_tool_result(
+                        &mut messages,
+                        &mut responded_tool_ids,
                         &tc.id,
                         "Skipped stale element_id action because an earlier tool call in this turn already updated the screen. Inspect the latest Updated Screen State and re-issue with updated element_id.",
-                    ));
+                    );
                     continue;
                 }
 
@@ -729,8 +781,20 @@ impl AgentRunner {
                             },
                         )
                         .await;
-                        // Record tool_result so multi-turn checkpoint remains valid OpenAI tool-call history!
-                        messages.push(ChatMessage::tool_result(&tc.id, "Task marked done."));
+                        // Record tool_result for this call AND close any trailing sibling tool_calls
+                        // so multi-turn checkpoint remains valid OpenAI tool-call history!
+                        push_tool_result(
+                            &mut messages,
+                            &mut responded_tool_ids,
+                            &tc.id,
+                            "Task marked done.",
+                        );
+                        fill_missing_tool_results(
+                            &mut messages,
+                            &resp.tool_calls,
+                            &responded_tool_ids,
+                            "Skipped: an earlier tool call already marked the task done.",
+                        );
                         final_status = SessionStatus::Completed;
                         final_summary = summary.clone();
                         break 'agent_loop;
@@ -747,7 +811,18 @@ impl AgentRunner {
                             },
                         )
                         .await;
-                        messages.push(ChatMessage::tool_result(&tc.id, "Task marked failed."));
+                        push_tool_result(
+                            &mut messages,
+                            &mut responded_tool_ids,
+                            &tc.id,
+                            "Task marked failed.",
+                        );
+                        fill_missing_tool_results(
+                            &mut messages,
+                            &resp.tool_calls,
+                            &responded_tool_ids,
+                            "Skipped: an earlier tool call already marked the task failed.",
+                        );
                         final_status = SessionStatus::Failed;
                         final_summary = reason.clone();
                         break 'agent_loop;
@@ -784,6 +859,12 @@ impl AgentRunner {
                             .await;
 
                         let Some(outcome) = outcome else {
+                            fill_missing_tool_results(
+                                &mut messages,
+                                &resp.tool_calls,
+                                &responded_tool_ids,
+                                "Cancelled by user while waiting for user input.",
+                            );
                             final_status = SessionStatus::Cancelled;
                             final_summary = "任务已在等待用户输入时取消".to_string();
                             break 'agent_loop;
@@ -800,10 +881,17 @@ impl AgentRunner {
                         .await;
 
                         if !outcome.approved {
-                            final_status = SessionStatus::Cancelled;
-                            final_summary = outcome
+                            let abort_msg = outcome
                                 .note
                                 .unwrap_or_else(|| "用户已中止任务".to_string());
+                            fill_missing_tool_results(
+                                &mut messages,
+                                &resp.tool_calls,
+                                &responded_tool_ids,
+                                format!("Cancelled: user aborted the task ({}).", abort_msg),
+                            );
+                            final_status = SessionStatus::Cancelled;
+                            final_summary = abort_msg;
                             break 'agent_loop;
                         }
 
@@ -823,14 +911,16 @@ impl AgentRunner {
                             .unwrap_or_else(|| {
                                 "User completed the manual step; please continue.".to_string()
                             });
-                        messages.push(ChatMessage::tool_result(
+                        push_tool_result(
+                            &mut messages,
+                            &mut responded_tool_ids,
                             &tc.id,
                             format!(
                                 "User response: {}\n\nUpdated Screen State:\n{}",
                                 user_note,
                                 wrap_screen_observation(&last_snap.to_llm_text())
                             ),
-                        ));
+                        );
                         continue;
                     }
                     _ => {}
@@ -852,13 +942,15 @@ impl AgentRunner {
                             },
                         )
                         .await;
-                        messages.push(ChatMessage::tool_result(
+                        push_tool_result(
+                            &mut messages,
+                            &mut responded_tool_ids,
                             &tc.id,
                             format!(
                                 "Action BLOCKED by safety policy: {}. Do not retry blocked actions; choose a safe alternative or call ask_user/fail.",
                                 reason
                             ),
-                        ));
+                        );
                         continue;
                     }
                     PolicyDecision::RequireApproval { reason, risk } => {
@@ -893,6 +985,12 @@ impl AgentRunner {
                             .await;
 
                         let Some(outcome) = outcome else {
+                            fill_missing_tool_results(
+                                &mut messages,
+                                &resp.tool_calls,
+                                &responded_tool_ids,
+                                "Cancelled by user while waiting for policy approval.",
+                            );
                             final_status = SessionStatus::Cancelled;
                             final_summary = "任务已在等待人工确认时取消".to_string();
                             break 'agent_loop;
@@ -914,7 +1012,7 @@ impl AgentRunner {
                                 reason,
                                 outcome.note.unwrap_or_default()
                             );
-                            messages.push(ChatMessage::tool_result(&tc.id, msg));
+                            push_tool_result(&mut messages, &mut responded_tool_ids, &tc.id, msg);
                             continue;
                         }
                     }
@@ -982,7 +1080,7 @@ impl AgentRunner {
                             },
                         )
                         .await;
-                        messages.push(ChatMessage::tool_result(&tc.id, out));
+                        push_tool_result(&mut messages, &mut responded_tool_ids, &tc.id, out);
                         continue;
                     }
                     GuiAction::LoadSkill { skill_id } => {
@@ -1017,7 +1115,7 @@ impl AgentRunner {
                             },
                         )
                         .await;
-                        messages.push(ChatMessage::tool_result(&tc.id, out));
+                        push_tool_result(&mut messages, &mut responded_tool_ids, &tc.id, out);
                         continue;
                     }
                     GuiAction::SaveSkill {
@@ -1090,7 +1188,7 @@ impl AgentRunner {
                             },
                         )
                         .await;
-                        messages.push(ChatMessage::tool_result(&tc.id, out));
+                        push_tool_result(&mut messages, &mut responded_tool_ids, &tc.id, out);
                         continue;
                     }
                     GuiAction::RecordSkillLesson {
@@ -1142,7 +1240,7 @@ impl AgentRunner {
                             },
                         )
                         .await;
-                        messages.push(ChatMessage::tool_result(&tc.id, out));
+                        push_tool_result(&mut messages, &mut responded_tool_ids, &tc.id, out);
                         continue;
                     }
                     _ => {}
@@ -1160,15 +1258,23 @@ impl AgentRunner {
                             s
                         }
                         Ok(None) => {
+                            fill_missing_tool_results(
+                                &mut messages,
+                                &resp.tool_calls,
+                                &responded_tool_ids,
+                                "Cancelled by user during visual screen capture.",
+                            );
                             final_status = SessionStatus::Cancelled;
                             final_summary = "任务已在视觉截屏分析时取消".to_string();
                             break 'agent_loop;
                         }
                         Err(err) => {
-                            messages.push(ChatMessage::tool_result(
+                            push_tool_result(
+                                &mut messages,
+                                &mut responded_tool_ids,
                                 &tc.id,
                                 format!("Visual capture error: {}", err),
-                            ));
+                            );
                             continue;
                         }
                     };
@@ -1185,17 +1291,19 @@ impl AgentRunner {
                         },
                     )
                     .await;
-                    messages.push(ChatMessage::tool_result(
+                    push_tool_result(
+                        &mut messages,
+                        &mut responded_tool_ids,
                         &tc.id,
                         format!(
                             "Visual screenshot captured ({}). See the attached image in the next user message.\n\nUpdated Screen State:\n{}",
                             reason,
                             wrap_screen_observation(&last_snap.to_llm_text())
                         ),
-                    ));
+                    );
                     if let Some(ref bytes) = last_snap.screenshot_png {
                         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                        messages.push(ChatMessage::user_with_image(
+                        pending_user_messages.push(ChatMessage::user_with_image(
                             format!(
                                 "[Visual Screenshot for Step {}] Screen {}x{} — use normalized 0..1000 coords if tapping elements missing from the text tree.",
                                 step, last_snap.screen.width, last_snap.screen.height
@@ -1203,6 +1311,96 @@ impl AgentRunner {
                             last_snap.screenshot_mime_type(),
                             &b64,
                         ));
+                    }
+                    continue;
+                }
+
+                // L3 Physical AI KVM live camera observation of external target monitor/screen
+                if let GuiAction::KvmCaptureCamera {
+                    ref lens,
+                    ref reason,
+                    quality,
+                } = action
+                {
+                    let t_cam = Instant::now();
+                    let cam_res = tokio::select! {
+                        _ = cancel.cancelled() => {
+                            fill_missing_tool_results(
+                                &mut messages,
+                                &resp.tool_calls,
+                                &responded_tool_ids,
+                                "Cancelled by user during KVM camera capture.",
+                            );
+                            final_status = SessionStatus::Cancelled;
+                            final_summary = "任务已在物理 KVM 摄像头抓帧时取消".to_string();
+                            break 'agent_loop;
+                        }
+                        r = self.device.capture_camera_frame(lens, quality.unwrap_or(82)) => r,
+                    };
+                    let cam_ms = t_cam.elapsed().as_millis() as u64;
+                    match cam_res {
+                        Ok((bytes, mime, w, h)) => {
+                            let saved_frame = self
+                                .store
+                                .save_screenshot_ext(&session_id, step, obs_sub_idx, &bytes, &mime)
+                                .await
+                                .ok();
+                            obs_sub_idx += 1;
+                            let frame_tag = saved_frame
+                                .as_deref()
+                                .map(|f| format!(" [frame={}]", f))
+                                .unwrap_or_default();
+                            let out_msg = format!(
+                                "Captured {} camera frame ({}x{}, {} bytes) for '{}'. Inspect the attached external-screen image.{}",
+                                lens, w, h, bytes.len(), reason, frame_tag
+                            );
+                            self.emit(
+                                &session_id,
+                                HarnessEvent::ActionExecuted {
+                                    step,
+                                    action: action.clone(),
+                                    ok: true,
+                                    output: out_msg.clone(),
+                                    duration_ms: cam_ms,
+                                },
+                            )
+                            .await;
+                            push_tool_result(
+                                &mut messages,
+                                &mut responded_tool_ids,
+                                &tc.id,
+                                out_msg,
+                            );
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            pending_user_messages.push(ChatMessage::user_with_image(
+                                format!(
+                                    "[L3 KVM External Camera Frame · Step {} · {}x{} · lens={}] Reason: {} — use kvm_hid_key / kvm_hid_type / kvm_hid_mouse to drive the external host.",
+                                    step, w, h, lens, reason
+                                ),
+                                &mime,
+                                &b64,
+                            ));
+                        }
+                        Err(err) => {
+                            let err_msg = format!("Camera capture failed: {}", err);
+                            self.emit(
+                                &session_id,
+                                HarnessEvent::ActionExecuted {
+                                    step,
+                                    action: action.clone(),
+                                    ok: false,
+                                    output: err_msg.clone(),
+                                    duration_ms: cam_ms,
+                                },
+                            )
+                            .await;
+                            push_tool_result(
+                                &mut messages,
+                                &mut responded_tool_ids,
+                                &tc.id,
+                                err_msg,
+                            );
+                        }
                     }
                     continue;
                 }
@@ -1228,6 +1426,12 @@ impl AgentRunner {
                 let t_act = Instant::now();
                 let exec_res = tokio::select! {
                     _ = cancel.cancelled() => {
+                        fill_missing_tool_results(
+                            &mut messages,
+                            &resp.tool_calls,
+                            &responded_tool_ids,
+                            "Cancelled by user while executing action.",
+                        );
                         final_status = SessionStatus::Cancelled;
                         final_summary = "任务已在执行操作时取消".to_string();
                         break 'agent_loop;
@@ -1255,10 +1459,12 @@ impl AgentRunner {
 
                 // Non-GUI system tools don't alter UI hierarchy
                 if action.is_system_tool() {
-                    messages.push(ChatMessage::tool_result(
+                    push_tool_result(
+                        &mut messages,
+                        &mut responded_tool_ids,
                         &tc.id,
                         format!("Tool Result (ok={}):\n{}", ok, output),
-                    ));
+                    );
                     continue;
                 }
 
@@ -1269,6 +1475,12 @@ impl AgentRunner {
                 if ok && settle_ms > 0 {
                     tokio::select! {
                         _ = cancel.cancelled() => {
+                            fill_missing_tool_results(
+                                &mut messages,
+                                &resp.tool_calls,
+                                &responded_tool_ids,
+                                "Cancelled by user while waiting for UI to settle.",
+                            );
                             final_status = SessionStatus::Cancelled;
                             final_summary = "任务已在等待界面稳定时取消".to_string();
                             break 'agent_loop;
@@ -1357,6 +1569,12 @@ impl AgentRunner {
                         )
                     }
                     Ok(None) => {
+                        fill_missing_tool_results(
+                            &mut messages,
+                            &resp.tool_calls,
+                            &responded_tool_ids,
+                            "Cancelled by user during screen observation.",
+                        );
                         final_status = SessionStatus::Cancelled;
                         final_summary = "任务已在屏幕观察时取消".to_string();
                         break 'agent_loop;
@@ -1364,15 +1582,17 @@ impl AgentRunner {
                     Err(err) => format!("[Observation warning: {}]", err),
                 };
 
-                messages.push(ChatMessage::tool_result(
+                push_tool_result(
+                    &mut messages,
+                    &mut responded_tool_ids,
                     &tc.id,
                     format!("Result: {}\n\nUpdated Screen State:\n{}", output, obs_text),
-                ));
+                );
 
                 if auto_attach_visual {
                     if let Some(ref bytes) = last_snap.screenshot_png {
                         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                        messages.push(ChatMessage::user_with_image(
+                        pending_user_messages.push(ChatMessage::user_with_image(
                             format!(
                                 "[Auto Visual Fallback · Step {}] Text UI tree was sparse or stuck; inspect this screenshot ({}x{}).",
                                 step, last_snap.screen.width, last_snap.screen.height
@@ -1383,6 +1603,15 @@ impl AgentRunner {
                     }
                 }
             }
+
+            // Guarantee all tool_calls have responses before appending any deferred visual user messages.
+            fill_missing_tool_results(
+                &mut messages,
+                &resp.tool_calls,
+                &responded_tool_ids,
+                "Skipped: tool call did not produce a result.",
+            );
+            messages.extend(pending_user_messages);
         }
 
         self.finalize_session(
@@ -1421,8 +1650,9 @@ impl AgentRunner {
             }
         }
 
-        // Save multi-turn conversation checkpoint (strip base64 image blobs so state.json stays tiny)
-        let slim_messages = strip_images_for_checkpoint(messages);
+        // Save multi-turn conversation checkpoint (sanitize tool-call pairing & strip base64 image blobs)
+        let sanitized_messages = sanitize_tool_call_history(messages);
+        let slim_messages = strip_images_for_checkpoint(&sanitized_messages);
         let _ = self
             .store
             .save_conversation_state(&ConversationState {
@@ -1524,6 +1754,31 @@ impl AgentRunner {
         .await;
 
         Ok(Some(snap))
+    }
+}
+
+fn push_tool_result(
+    messages: &mut Vec<ChatMessage>,
+    responded: &mut HashSet<String>,
+    tool_call_id: &str,
+    content: impl Into<String>,
+) {
+    responded.insert(tool_call_id.to_string());
+    messages.push(ChatMessage::tool_result(tool_call_id, content));
+}
+
+fn fill_missing_tool_results(
+    messages: &mut Vec<ChatMessage>,
+    tool_calls: &[ToolCall],
+    responded: &HashSet<String>,
+    reason: impl AsRef<str>,
+) {
+    let reason = reason.as_ref();
+    let mut emitted = HashSet::new();
+    for tc in tool_calls {
+        if !responded.contains(&tc.id) && emitted.insert(tc.id.as_str()) {
+            messages.push(ChatMessage::tool_result(&tc.id, reason));
+        }
     }
 }
 
@@ -1990,6 +2245,221 @@ mod tests {
             .unwrap();
         assert_eq!(res.status, SessionStatus::Completed);
         assert_eq!(res.total_steps, 65);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn assert_valid_tool_call_sequence(messages: &[ChatMessage]) {
+        let mut i = 0;
+        while i < messages.len() {
+            let m = &messages[i];
+            if m.role == "assistant" {
+                if let Some(ref tcs) = m.tool_calls {
+                    assert!(
+                        !tcs.is_empty(),
+                        "assistant message at {} has empty tool_calls vec",
+                        i
+                    );
+                    let expected: Vec<&str> = tcs.iter().map(|tc| tc.id.as_str()).collect();
+                    let mut got = Vec::new();
+                    let mut j = i + 1;
+                    while j < messages.len() && messages[j].role == "tool" {
+                        got.push(
+                            messages[j]
+                                .tool_call_id
+                                .as_deref()
+                                .expect("tool message missing tool_call_id"),
+                        );
+                        j += 1;
+                    }
+                    assert_eq!(
+                        got, expected,
+                        "assistant tool_calls at {} must be immediately followed by matching tool messages",
+                        i
+                    );
+                    i = j;
+                    continue;
+                }
+            }
+            assert_ne!(m.role, "tool", "orphaned tool message at {}", i);
+            i += 1;
+        }
+    }
+
+    struct ValidatingDoneModel {
+        multi_done: bool,
+    }
+
+    #[async_trait]
+    impl ModelProvider for ValidatingDoneModel {
+        fn model_name(&self) -> &str {
+            "mock-validating"
+        }
+
+        async fn chat(
+            &self,
+            messages: &[ChatMessage],
+            _tools: &[ToolDefinition],
+        ) -> Result<ModelResponse> {
+            assert_valid_tool_call_sequence(messages);
+            let tool_calls = if self.multi_done {
+                vec![
+                    ToolCall {
+                        id: "call_done_1".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "done".into(),
+                            arguments: r#"{"summary":"done first"}"#.into(),
+                        },
+                    },
+                    ToolCall {
+                        id: "call_trailing_2".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "wait".into(),
+                            arguments: r#"{"ms":100}"#.into(),
+                        },
+                    },
+                ]
+            } else {
+                vec![ToolCall {
+                    id: "call_done_only".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "done".into(),
+                        arguments: r#"{"summary":"recovered"}"#.into(),
+                    },
+                }]
+            };
+            Ok(ModelResponse {
+                content: None,
+                reasoning_content: None,
+                tool_calls,
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_tool_call_with_done_closes_all_sibling_tool_calls() {
+        let tmp = std::env::temp_dir().join(format!("mh_test_multi_done_{}", Uuid::new_v4()));
+        let store = TrajectoryStore::new(&tmp);
+        let (tx, _rx) = broadcast::channel(64);
+        let runner = AgentRunner::new(
+            AgentConfig {
+                settle_delay_ms: 0,
+                capture_screenshots: false,
+                ..Default::default()
+            },
+            Arc::new(MockDevice {
+                screen_idx: AtomicUsize::new(0),
+                fail_observe: false,
+            }),
+            Arc::new(ValidatingDoneModel { multi_done: true }),
+            Arc::new(PolicyEngine::new(PolicyConfig::default())),
+            store.clone(),
+            Arc::new(ApprovalBroker::new()),
+            tx,
+        );
+
+        let res1 = runner
+            .run("多工具测试", CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(res1.status, SessionStatus::Completed);
+
+        let state = store.load_conversation_state(&res1.session_id).await.unwrap();
+        assert_valid_tool_call_sequence(&state.messages);
+
+        // Follow-up turn must pass strict validation without HTTP 400
+        let res2 = runner
+            .run_with_session("?", Some(&res1.session_id), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(res2.status, SessionStatus::Completed);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn recovers_corrupted_legacy_checkpoint_on_continuation() {
+        let tmp = std::env::temp_dir().join(format!("mh_test_recover_{}", Uuid::new_v4()));
+        let store = TrajectoryStore::new(&tmp);
+        let sid = "20261202_120000_corrupt1";
+        let now = Utc::now();
+        store
+            .init_session(&SessionMeta {
+                session_id: sid.into(),
+                task: "旧任务".into(),
+                model: "deepseek-chat".into(),
+                status: SessionStatus::Cancelled,
+                summary: "任务已取消".into(),
+                created_at: now,
+                updated_at: now,
+                turns: 1,
+                total_steps: 1,
+                total_prompt_tokens: 0,
+                total_cache_hit_tokens: 0,
+                total_completion_tokens: 0,
+            })
+            .await
+            .unwrap();
+
+        // Simulate legacy corrupted state.json with dangling assistant(tool_calls)
+        store
+            .save_conversation_state(&ConversationState {
+                session_id: sid.into(),
+                turns: 1,
+                total_steps: 1,
+                total_prompt_tokens: 0,
+                total_cache_hit_tokens: 0,
+                total_completion_tokens: 0,
+                messages: vec![
+                    ChatMessage::system("sys"),
+                    ChatMessage::user("旧任务"),
+                    ChatMessage::assistant(
+                        None,
+                        None,
+                        Some(vec![ToolCall {
+                            id: "call_dangling_1".into(),
+                            kind: "function".into(),
+                            function: FunctionCall {
+                                name: "tap".into(),
+                                arguments: r#"{"element_id":1}"#.into(),
+                            },
+                        }]),
+                    ),
+                ],
+            })
+            .await
+            .unwrap();
+
+        let (tx, _rx) = broadcast::channel(64);
+        let runner = AgentRunner::new(
+            AgentConfig {
+                settle_delay_ms: 0,
+                capture_screenshots: false,
+                ..Default::default()
+            },
+            Arc::new(MockDevice {
+                screen_idx: AtomicUsize::new(0),
+                fail_observe: false,
+            }),
+            Arc::new(ValidatingDoneModel { multi_done: false }),
+            Arc::new(PolicyEngine::new(PolicyConfig::default())),
+            store.clone(),
+            Arc::new(ApprovalBroker::new()),
+            tx,
+        );
+
+        let res = runner
+            .run_with_session("?", Some(sid), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(res.status, SessionStatus::Completed);
+
+        let repaired = store.load_conversation_state(sid).await.unwrap();
+        assert_valid_tool_call_sequence(&repaired.messages);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -160,6 +160,7 @@ extra_sensitive_keywords = []
 extra_sensitive_packages = []
 
 [server]
+# Custom listen address and port (1024..65535); can also be overridden via MH_PORT / MH_BIND or `--port` / `--bind`
 bind = "127.0.0.1:18080"
 auth_token = ""
 

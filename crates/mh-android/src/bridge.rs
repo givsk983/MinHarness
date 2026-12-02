@@ -351,6 +351,42 @@ impl DeviceBridgeClient {
         let v = self.call(json!({ "op": "display_info" }), 2000).await?;
         parse_display_info(&v).ok_or_else(|| anyhow!("incomplete display_info"))
     }
+
+    pub async fn camera_info(&self) -> Result<Value> {
+        self.call(json!({ "op": "camera_info" }), 3500).await
+    }
+
+    pub async fn camera_capture(
+        &self,
+        lens: &str,
+        quality: u8,
+    ) -> Result<(Vec<u8>, String, u32, u32)> {
+        let v = self
+            .call(
+                json!({
+                    "op": "camera_capture",
+                    "lens": lens,
+                    "quality": quality
+                }),
+                10000,
+            )
+            .await?;
+        let b64 = v
+            .get("b64")
+            .and_then(|s| s.as_str())
+            .ok_or_else(|| anyhow!("missing b64 in camera_capture"))?;
+        let mime = v
+            .get("mime")
+            .and_then(|s| s.as_str())
+            .unwrap_or("image/jpeg")
+            .to_string();
+        let width = v.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let height = v.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .context("invalid base64 image from camera_capture")?;
+        Ok((bytes, mime, width, height))
+    }
 }
 
 fn parse_vdisplay_info(v: &Value) -> Result<VirtualDisplayInfo> {

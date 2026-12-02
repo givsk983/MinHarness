@@ -386,6 +386,69 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "required": ["task"]
             }
         }),
+        json!({
+            "name": "android_kvm",
+            "description": "L3 Physical AI KVM controller: probe USB gadget/HID/ISO capabilities, enable ConfigFS HID keyboard/mouse or ISO storage, capture phone camera frame of external target screen, and inject physical HID keys/typing/mouse.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "gadget", "iso", "camera", "hid_key", "hid_type", "hid_mouse"] },
+                    "profile": { "type": "string", "enum": ["hid", "hid_storage", "storage", "restore"] },
+                    "keep_adb": { "type": "boolean" },
+                    "mouse_mode": { "type": "string", "enum": ["rel", "abs"] },
+                    "iso_path": { "type": "string" },
+                    "operation": { "type": "string" },
+                    "path": { "type": "string" },
+                    "cdrom": { "type": "boolean" },
+                    "read_only": { "type": "boolean" },
+                    "size_mb": { "type": "integer" },
+                    "lens": { "type": "string", "enum": ["back", "front"] },
+                    "reason": { "type": "string" },
+                    "quality": { "type": "integer" },
+                    "keys": { "type": "string" },
+                    "repeat": { "type": "integer" },
+                    "interval_ms": { "type": "integer" },
+                    "hold_ms": { "type": "integer" },
+                    "text": { "type": "string" },
+                    "press_enter": { "type": "boolean" },
+                    "char_delay_ms": { "type": "integer" },
+                    "dx": { "type": "integer" },
+                    "dy": { "type": "integer" },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "wheel": { "type": "integer" },
+                    "button": { "type": "string" },
+                    "confirm": { "type": "boolean", "default": false }
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "android_pilot",
+            "description": "LSPilot static APK/DEX analyzer (summary, classes, methods, string xrefs, Dalvik disassembly, resources) & dynamic LSPosed Hook runtime (zero-recompile JSON rules, single-DEX InMemoryDexClassLoader scripts, and runtime logs).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["analyze_apk", "rules", "deploy_script", "read_logs"] },
+                    "package_name": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["summary", "search_classes", "search_methods", "search_strings", "inspect_class", "disassemble_method", "resources"] },
+                    "query": { "type": "string" },
+                    "class_name": { "type": "string" },
+                    "method_name": { "type": "string" },
+                    "limit": { "type": "integer" },
+                    "operation": { "type": "string", "enum": ["list", "upsert", "toggle", "delete", "clear"] },
+                    "rule_json": { "type": "string" },
+                    "rule_id": { "type": "string" },
+                    "enabled": { "type": "boolean" },
+                    "restart_target": { "type": "boolean" },
+                    "script_id": { "type": "string" },
+                    "java_source": { "type": "string" },
+                    "lines": { "type": "integer" },
+                    "confirm": { "type": "boolean", "default": false }
+                },
+                "required": ["action", "package_name"]
+            }
+        }),
     ]
 }
 
@@ -678,6 +741,72 @@ async fn call_mcp_tool(
             }
             Ok(mcp_text("Task finished.".to_string()))
         }
+        "android_kvm" => {
+            let sub = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "android_kvm requires 'action'".to_string())?;
+            if sub == "camera" {
+                let action =
+                    parse_tool_call("kvm_capture_camera", &args.to_string()).map_err(|e| e.to_string())?;
+                let snap = UiSnapshot::empty_unavailable("mcp");
+                evaluate_action_for_mcp(st, &action, &snap, confirm).await?;
+                let lens = args.get("lens").and_then(|v| v.as_str()).unwrap_or("back");
+                let quality = args.get("quality").and_then(|v| v.as_u64()).unwrap_or(82).clamp(50, 95) as u8;
+                let (bytes, mime, w, h) = st
+                    .device
+                    .capture_camera_frame(lens, quality)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                return Ok(json!({
+                    "content": [
+                        { "type": "text", "text": format!("Captured {} camera frame ({}x{}, {} bytes)", lens, w, h, bytes.len()) },
+                        { "type": "image", "data": b64, "mimeType": mime }
+                    ]
+                }));
+            }
+            let tool_name = match sub {
+                "status" => "kvm_status",
+                "gadget" => "kvm_usb_gadget",
+                "iso" => "kvm_iso",
+                "hid_key" => "kvm_hid_key",
+                "hid_type" => "kvm_hid_type",
+                "hid_mouse" => "kvm_hid_mouse",
+                other => return Err(format!("Unsupported android_kvm action '{}'", other)),
+            };
+            let action = parse_tool_call(tool_name, &args.to_string()).map_err(|e| e.to_string())?;
+            let snap = UiSnapshot::empty_unavailable("mcp");
+            evaluate_action_for_mcp(st, &action, &snap, confirm).await?;
+            let out = st
+                .device
+                .execute_action(&action, &snap)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(mcp_text(out))
+        }
+        "android_pilot" => {
+            let sub = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "android_pilot requires 'action'".to_string())?;
+            let tool_name = match sub {
+                "analyze_apk" => "pilot_analyze_apk",
+                "rules" => "pilot_rules",
+                "deploy_script" => "pilot_deploy_script",
+                "read_logs" => "pilot_read_logs",
+                other => return Err(format!("Unsupported android_pilot action '{}'", other)),
+            };
+            let action = parse_tool_call(tool_name, &args.to_string()).map_err(|e| e.to_string())?;
+            let snap = UiSnapshot::empty_unavailable("mcp");
+            evaluate_action_for_mcp(st, &action, &snap, confirm).await?;
+            let out = st
+                .device
+                .execute_action(&action, &snap)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(mcp_text(out))
+        }
         other => Err(format!("Unknown tool '{}'", other)),
     }
 }
@@ -796,7 +925,7 @@ mod tests {
         .await
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 12);
 
         // 4. resources/list & resources/read
         let rlist = handle_jsonrpc_message(
@@ -847,6 +976,32 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Blocked by MinHarness safety policy"));
+
+        // 7. android_pilot rules mutation on payment package requires confirmation
+        let gated_pilot = handle_jsonrpc_message(
+            &st,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "android_pilot",
+                    "arguments": {
+                        "action": "rules",
+                        "operation": "upsert",
+                        "package_name": "com.eg.android.AlipayGphone",
+                        "rule_json": "{}"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(gated_pilot["result"]["isError"], true);
+        assert!(gated_pilot["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("confirmation"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

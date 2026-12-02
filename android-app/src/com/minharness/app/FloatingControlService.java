@@ -232,6 +232,7 @@ public class FloatingControlService extends Service {
     public void onCreate() {
         super.onCreate();
         Theme.apply(this);
+        DaemonManager.init(this);
         HarnessApi.setAuthToken(DaemonManager.getOrCreateAuthToken(this));
         overlayStyle = getOverlayStyle(this);
         liveUpdatesEnabled = isLiveUpdatesEnabled(this);
@@ -251,11 +252,16 @@ public class FloatingControlService extends Service {
                 return START_STICKY;
             }
             if (ACTION_REFRESH_THEME.equals(action) || ACTION_REFRESH_CONFIG.equals(action)) {
+                int oldPort = DaemonManager.getPort();
                 Theme.apply(this);
+                DaemonManager.init(this);
                 overlayStyle = getOverlayStyle(this);
                 liveUpdatesEnabled = isLiveUpdatesEnabled(this);
                 rebuildOverlayPreservingState();
                 refreshNotification(true);
+                if (DaemonManager.getPort() != oldPort) {
+                    HarnessEventHub.forceReconnect();
+                }
                 refreshInitialStatus();
             }
         }

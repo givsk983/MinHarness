@@ -617,6 +617,122 @@ pub enum GuiAction {
         #[serde(default)]
         sample_secs: Option<u32>,
     },
+    KvmStatus,
+    KvmUsbGadget {
+        profile: String,
+        #[serde(default)]
+        keep_adb: bool,
+        #[serde(default)]
+        mouse_mode: Option<String>,
+        #[serde(default)]
+        iso_path: Option<String>,
+        #[serde(default = "default_true")]
+        cdrom: bool,
+        #[serde(default = "default_true")]
+        read_only: bool,
+    },
+    KvmIso {
+        operation: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default = "default_true")]
+        cdrom: bool,
+        #[serde(default = "default_true")]
+        read_only: bool,
+        #[serde(default)]
+        size_mb: Option<u32>,
+    },
+    KvmCaptureCamera {
+        #[serde(default = "default_camera_lens")]
+        lens: String,
+        #[serde(default)]
+        reason: String,
+        #[serde(default)]
+        quality: Option<u8>,
+    },
+    KvmHidKey {
+        keys: String,
+        #[serde(default)]
+        repeat: Option<u32>,
+        #[serde(default)]
+        interval_ms: Option<u64>,
+        #[serde(default)]
+        hold_ms: Option<u64>,
+    },
+    KvmHidType {
+        text: String,
+        #[serde(default)]
+        press_enter: bool,
+        #[serde(default)]
+        char_delay_ms: Option<u64>,
+    },
+    KvmHidMouse {
+        operation: String,
+        #[serde(default)]
+        dx: Option<i16>,
+        #[serde(default)]
+        dy: Option<i16>,
+        #[serde(default)]
+        x: Option<u16>,
+        #[serde(default)]
+        y: Option<u16>,
+        #[serde(default)]
+        wheel: Option<i8>,
+        #[serde(default)]
+        button: Option<String>,
+        #[serde(default)]
+        repeat: Option<u32>,
+        #[serde(default)]
+        interval_ms: Option<u64>,
+    },
+    PilotAnalyzeApk {
+        package_name: String,
+        #[serde(default = "default_pilot_analyze_mode")]
+        mode: String,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        class_name: Option<String>,
+        #[serde(default)]
+        method_name: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    PilotStatus,
+    PilotRules {
+        operation: String,
+        package_name: String,
+        #[serde(default)]
+        rule_json: Option<String>,
+        #[serde(default)]
+        rule_id: Option<String>,
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        restart_target: bool,
+    },
+    PilotScripts {
+        operation: String,
+        package_name: String,
+        #[serde(default)]
+        script_id: Option<String>,
+        #[serde(default)]
+        restart_target: bool,
+    },
+    PilotDeployScript {
+        package_name: String,
+        script_id: String,
+        #[serde(default)]
+        class_name: Option<String>,
+        java_source: String,
+        #[serde(default)]
+        restart_target: bool,
+    },
+    PilotReadLogs {
+        package_name: String,
+        #[serde(default)]
+        lines: Option<u32>,
+    },
 }
 
 fn default_probe_scope() -> String {
@@ -625,6 +741,14 @@ fn default_probe_scope() -> String {
 
 fn default_forensics_focus() -> String {
     "all".to_string()
+}
+
+fn default_camera_lens() -> String {
+    "back".to_string()
+}
+
+fn default_pilot_analyze_mode() -> String {
+    "summary".to_string()
 }
 
 impl GuiAction {
@@ -656,6 +780,19 @@ impl GuiAction {
                 | GuiAction::DevReadLogcat { .. }
                 | GuiAction::DevInspectApp { .. }
                 | GuiAction::VirtualDisplay { .. }
+                | GuiAction::KvmStatus
+                | GuiAction::KvmUsbGadget { .. }
+                | GuiAction::KvmIso { .. }
+                | GuiAction::KvmCaptureCamera { .. }
+                | GuiAction::KvmHidKey { .. }
+                | GuiAction::KvmHidType { .. }
+                | GuiAction::KvmHidMouse { .. }
+                | GuiAction::PilotAnalyzeApk { .. }
+                | GuiAction::PilotStatus
+                | GuiAction::PilotRules { .. }
+                | GuiAction::PilotScripts { .. }
+                | GuiAction::PilotDeployScript { .. }
+                | GuiAction::PilotReadLogs { .. }
         )
     }
 
@@ -776,6 +913,34 @@ impl GuiAction {
                 package_name,
                 ..
             } => format!("forensics:{}:{:?}", focus, package_name),
+            GuiAction::KvmStatus => "kvm:status".to_string(),
+            GuiAction::KvmUsbGadget { profile, .. } => format!("kvm:gadget:{}", profile),
+            GuiAction::KvmIso { operation, path, .. } => format!("kvm:iso:{}:{:?}", operation, path),
+            GuiAction::KvmCaptureCamera { lens, .. } => format!("kvm:camera:{}", lens),
+            GuiAction::KvmHidKey { keys, .. } => format!("kvm:key:{}", keys),
+            GuiAction::KvmHidType { text, .. } => format!("kvm:type:{}", text.len()),
+            GuiAction::KvmHidMouse { operation, .. } => format!("kvm:mouse:{}", operation),
+            GuiAction::PilotAnalyzeApk {
+                package_name, mode, ..
+            } => format!("pilot:analyze:{}:{}", package_name, mode),
+            GuiAction::PilotStatus => "pilot:status".to_string(),
+            GuiAction::PilotRules {
+                operation,
+                package_name,
+                ..
+            } => format!("pilot:rules:{}:{}", package_name, operation),
+            GuiAction::PilotScripts {
+                operation,
+                package_name,
+                script_id,
+                ..
+            } => format!("pilot:scripts:{}:{}:{:?}", package_name, operation, script_id),
+            GuiAction::PilotDeployScript {
+                package_name,
+                script_id,
+                ..
+            } => format!("pilot:script:{}:{}", package_name, script_id),
+            GuiAction::PilotReadLogs { package_name, .. } => format!("pilot:logs:{}", package_name),
             GuiAction::AskUser { .. } => "ask_user".to_string(),
             GuiAction::Done { .. } => "done".to_string(),
             GuiAction::Fail { .. } => "fail".to_string(),

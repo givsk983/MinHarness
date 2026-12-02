@@ -74,7 +74,7 @@ public final class HarnessApi {
     public static Bitmap fetchVirtualDisplayScreenshot() {
         HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(DaemonManager.BASE_URL + "/api/vdisplay/screenshot").openConnection();
+            conn = (HttpURLConnection) new URL(DaemonManager.getClientBaseUrl() + "/api/vdisplay/screenshot").openConnection();
             attachAuth(conn);
             conn.setConnectTimeout(3000);
             conn.setReadTimeout(6000);
@@ -100,6 +100,149 @@ public final class HarnessApi {
 
     public static JSONObject getMcpInfo() throws Exception {
         return getJson("/api/mcp/info", 4000);
+    }
+
+    // === L3 Physical AI KVM APIs ===
+
+    public static JSONObject getKvmStatus() throws Exception {
+        return getJson("/api/kvm/status", 8000);
+    }
+
+    public static JSONObject controlKvmGadget(
+        String profile,
+        boolean keepAdb,
+        String mouseMode,
+        String isoPath,
+        boolean cdrom,
+        boolean readOnly
+    ) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("profile", profile);
+        body.put("keep_adb", keepAdb);
+        if (mouseMode != null && !mouseMode.isEmpty()) body.put("mouse_mode", mouseMode);
+        if (isoPath != null && !isoPath.trim().isEmpty()) body.put("iso_path", isoPath.trim());
+        body.put("cdrom", cdrom);
+        body.put("read_only", readOnly);
+        return postJson("/api/kvm/gadget", body, 15000);
+    }
+
+    public static JSONObject controlKvmIso(String operation, String path, boolean cdrom, boolean readOnly, Integer sizeMb) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("operation", operation);
+        if (path != null && !path.trim().isEmpty()) body.put("path", path.trim());
+        body.put("cdrom", cdrom);
+        body.put("read_only", readOnly);
+        if (sizeMb != null) body.put("size_mb", sizeMb);
+        return postJson("/api/kvm/iso", body, 15000);
+    }
+
+    public static JSONObject sendKvmHidKey(String keys, int repeat) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("kind", "key");
+        body.put("keys", keys);
+        body.put("repeat", repeat);
+        return postJson("/api/kvm/hid", body, 8000);
+    }
+
+    public static JSONObject sendKvmHidType(String text, boolean pressEnter) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("kind", "type");
+        body.put("text", text);
+        body.put("press_enter", pressEnter);
+        return postJson("/api/kvm/hid", body, 15000);
+    }
+
+    public static JSONObject sendKvmHidMouse(String operation, Integer dx, Integer dy, String button, Integer wheel) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("kind", "mouse");
+        body.put("operation", operation);
+        if (dx != null) body.put("dx", dx);
+        if (dy != null) body.put("dy", dy);
+        if (button != null) body.put("button", button);
+        if (wheel != null) body.put("wheel", wheel);
+        return postJson("/api/kvm/hid", body, 8000);
+    }
+
+    public static Bitmap fetchKvmCameraFrame(String lens) {
+        HttpURLConnection conn = null;
+        try {
+            String l = URLEncoder.encode(lens != null ? lens : "back", "UTF-8");
+            conn = (HttpURLConnection) new URL(DaemonManager.getClientBaseUrl() + "/api/kvm/camera?lens=" + l + "&quality=82").openConnection();
+            attachAuth(conn);
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(12000);
+            if (conn.getResponseCode() != 200) return null;
+            byte[] bytes = readAllBytes(conn.getInputStream());
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    // === LSPilot Analysis & Dynamic Hook APIs ===
+
+    public static JSONObject pilotStatus() throws Exception {
+        return getJson("/api/pilot/status", 12000);
+    }
+
+    public static JSONObject pilotAnalyzeApk(String packageName, String mode, String query, String className, String methodName, int limit) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("package_name", packageName);
+        body.put("mode", mode != null ? mode : "summary");
+        if (query != null && !query.trim().isEmpty()) body.put("query", query.trim());
+        if (className != null && !className.trim().isEmpty()) body.put("class_name", className.trim());
+        if (methodName != null && !methodName.trim().isEmpty()) body.put("method_name", methodName.trim());
+        body.put("limit", limit);
+        return postJson("/api/pilot/analyze", body, 45000);
+    }
+
+    public static JSONObject pilotGetRules(String packageName) throws Exception {
+        String enc = URLEncoder.encode(packageName, "UTF-8");
+        return getJson("/api/pilot/rules/" + enc, 8000);
+    }
+
+    public static JSONObject pilotManageRules(String operation, String packageName, String ruleJson, String ruleId, Boolean enabled, boolean restartTarget) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("operation", operation);
+        body.put("package_name", packageName);
+        if (ruleJson != null && !ruleJson.trim().isEmpty()) body.put("rule_json", ruleJson.trim());
+        if (ruleId != null && !ruleId.trim().isEmpty()) body.put("rule_id", ruleId.trim());
+        if (enabled != null) body.put("enabled", enabled);
+        body.put("restart_target", restartTarget);
+        return postJson("/api/pilot/rules", body, 15000);
+    }
+
+    public static JSONObject pilotDeployScript(String packageName, String scriptId, String className, String javaSource, boolean restartTarget) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("package_name", packageName);
+        body.put("script_id", scriptId);
+        if (className != null && !className.trim().isEmpty()) body.put("class_name", className.trim());
+        body.put("java_source", javaSource);
+        body.put("restart_target", restartTarget);
+        return postJson("/api/pilot/script", body, 60000);
+    }
+
+    public static JSONObject pilotReadLogs(String packageName, int lines) throws Exception {
+        String enc = URLEncoder.encode(packageName, "UTF-8");
+        return getJson("/api/pilot/logs/" + enc + "?lines=" + Math.max(10, Math.min(400, lines)), 10000);
+    }
+
+    public static JSONObject pilotManageScripts(String operation, String packageName, String scriptId, boolean restartTarget) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("operation", operation);
+        body.put("package_name", packageName);
+        if (scriptId != null && !scriptId.trim().isEmpty()) body.put("script_id", scriptId.trim());
+        body.put("restart_target", restartTarget);
+        return postJson("/api/pilot/scripts", body, 15000);
+    }
+
+    public static JSONObject pilotCleanupPackage(String packageName, boolean forceStop) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("package_name", packageName);
+        body.put("force_stop", forceStop);
+        return postJson("/api/pilot/cleanup", body, 15000);
     }
 
     public static JSONObject getStatus() throws Exception {
@@ -412,7 +555,7 @@ public final class HarnessApi {
         try {
             String path = "/api/sessions/" + URLEncoder.encode(sessionId, "UTF-8")
                 + "/screenshots/" + URLEncoder.encode(file, "UTF-8");
-            conn = (HttpURLConnection) new URL(DaemonManager.BASE_URL + path).openConnection();
+            conn = (HttpURLConnection) new URL(DaemonManager.getClientBaseUrl() + path).openConnection();
             attachAuth(conn);
             conn.setConnectTimeout(3000);
             conn.setReadTimeout(8000);
@@ -446,7 +589,7 @@ public final class HarnessApi {
         while (running.get()) {
             HttpURLConnection conn = null;
             try {
-                conn = (HttpURLConnection) new URL(DaemonManager.BASE_URL + "/api/events").openConnection();
+                conn = (HttpURLConnection) new URL(DaemonManager.getClientBaseUrl() + "/api/events").openConnection();
                 if (activeConnRef != null) {
                     activeConnRef.set(conn);
                 }
@@ -504,7 +647,7 @@ public final class HarnessApi {
     }
 
     private static JSONObject getJson(String path, int timeoutMs) throws Exception {
-        HttpURLConnection conn = (HttpURLConnection) new URL(DaemonManager.BASE_URL + path).openConnection();
+        HttpURLConnection conn = (HttpURLConnection) new URL(DaemonManager.getClientBaseUrl() + path).openConnection();
         attachAuth(conn);
         conn.setConnectTimeout(timeoutMs);
         conn.setReadTimeout(timeoutMs);
@@ -517,7 +660,7 @@ public final class HarnessApi {
     }
 
     private static JSONObject deleteJson(String path, int timeoutMs) throws Exception {
-        HttpURLConnection conn = (HttpURLConnection) new URL(DaemonManager.BASE_URL + path).openConnection();
+        HttpURLConnection conn = (HttpURLConnection) new URL(DaemonManager.getClientBaseUrl() + path).openConnection();
         attachAuth(conn);
         conn.setConnectTimeout(timeoutMs);
         conn.setReadTimeout(timeoutMs);
@@ -530,7 +673,7 @@ public final class HarnessApi {
     }
 
     private static JSONObject postJson(String path, JSONObject body, int timeoutMs) throws Exception {
-        HttpURLConnection conn = (HttpURLConnection) new URL(DaemonManager.BASE_URL + path).openConnection();
+        HttpURLConnection conn = (HttpURLConnection) new URL(DaemonManager.getClientBaseUrl() + path).openConnection();
         attachAuth(conn);
         conn.setConnectTimeout(timeoutMs);
         conn.setReadTimeout(timeoutMs);

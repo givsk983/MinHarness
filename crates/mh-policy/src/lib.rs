@@ -186,7 +186,11 @@ impl PolicyEngine {
             | GuiAction::DevListFiles { .. }
             | GuiAction::DevReadFile { .. }
             | GuiAction::DevReadLogcat { .. }
-            | GuiAction::DevInspectApp { .. } => return PolicyDecision::Allow,
+            | GuiAction::DevInspectApp { .. }
+            | GuiAction::KvmStatus
+            | GuiAction::PilotStatus
+            | GuiAction::PilotAnalyzeApk { .. }
+            | GuiAction::PilotReadLogs { .. } => return PolicyDecision::Allow,
             GuiAction::KsuModule { operation, .. } if operation.eq_ignore_ascii_case("list") => {
                 return PolicyDecision::Allow;
             }
@@ -194,6 +198,204 @@ impl PolicyEngine {
                 if operation.eq_ignore_ascii_case("status") =>
             {
                 return PolicyDecision::Allow;
+            }
+            GuiAction::KvmIso { operation, .. } if operation.eq_ignore_ascii_case("list") => {
+                return PolicyDecision::Allow;
+            }
+            GuiAction::PilotRules { operation, .. }
+                if operation.eq_ignore_ascii_case("list") =>
+            {
+                return PolicyDecision::Allow;
+            }
+            GuiAction::PilotScripts { operation, .. }
+                if operation.eq_ignore_ascii_case("list") =>
+            {
+                return PolicyDecision::Allow;
+            }
+            _ => {}
+        }
+
+        // L3 Physical AI KVM (USB HID / Mass Storage ISO / Camera Vision)
+        match action {
+            GuiAction::KvmCaptureCamera { .. } => {
+                return match self.cfg.mode {
+                    PolicyMode::ObserveOnly => PolicyDecision::RequireApproval {
+                        reason: "L3 物理 KVM 需要调用本机摄像头拍摄外部设备屏幕，请确认".to_string(),
+                        risk: RiskLevel::Medium,
+                    },
+                    PolicyMode::SafeGui | PolicyMode::FullAuto => PolicyDecision::Allow,
+                };
+            }
+            GuiAction::KvmUsbGadget { profile, .. } => {
+                if profile.eq_ignore_ascii_case("restore") {
+                    return match self.cfg.mode {
+                        PolicyMode::ObserveOnly => PolicyDecision::Deny {
+                            reason: "USB gadget modifications are disabled in observe_only mode"
+                                .to_string(),
+                        },
+                        PolicyMode::SafeGui | PolicyMode::FullAuto => PolicyDecision::Allow,
+                    };
+                }
+                return match self.cfg.mode {
+                    PolicyMode::ObserveOnly => PolicyDecision::Deny {
+                        reason: "USB gadget modifications are disabled in observe_only mode"
+                            .to_string(),
+                    },
+                    PolicyMode::SafeGui => PolicyDecision::RequireApproval {
+                        reason: format!(
+                            "切换 USB-C 为「{}」物理 KVM 设备（HID 键鼠 / 镜像光驱，可能暂时重连 ADB）",
+                            profile
+                        ),
+                        risk: RiskLevel::High,
+                    },
+                    PolicyMode::FullAuto => PolicyDecision::Allow,
+                };
+            }
+            GuiAction::KvmIso {
+                operation, path, ..
+            } => {
+                let op = operation.to_ascii_lowercase();
+                return match self.cfg.mode {
+                    PolicyMode::ObserveOnly => PolicyDecision::Deny {
+                        reason: "ISO image operations are disabled in observe_only mode"
+                            .to_string(),
+                    },
+                    PolicyMode::SafeGui => PolicyDecision::RequireApproval {
+                        reason: format!(
+                            "USB 虚拟光驱/镜像操作「{}」{}",
+                            op,
+                            path.as_deref().unwrap_or("")
+                        ),
+                        risk: if op == "create_img" {
+                            RiskLevel::High
+                        } else {
+                            RiskLevel::Medium
+                        },
+                    },
+                    PolicyMode::FullAuto => PolicyDecision::Allow,
+                };
+            }
+            GuiAction::KvmHidKey { keys, .. } => {
+                if self.cfg.mode == PolicyMode::ObserveOnly {
+                    return PolicyDecision::Deny {
+                        reason: "USB HID injection is disabled in observe_only mode".to_string(),
+                    };
+                }
+                let upper = keys.to_ascii_uppercase();
+                let dangerous_combo = (upper.contains("CTRL")
+                    && upper.contains("ALT")
+                    && (upper.contains("DEL") || upper.contains("F")))
+                    || (upper.contains("ALT") && upper.contains("F4"));
+                if dangerous_combo {
+                    return PolicyDecision::RequireApproval {
+                        reason: format!("即将向目标主机发送高危物理组合键: {}", keys),
+                        risk: RiskLevel::High,
+                    };
+                }
+                return PolicyDecision::Allow;
+            }
+            GuiAction::KvmHidType { .. } | GuiAction::KvmHidMouse { .. } => {
+                return match self.cfg.mode {
+                    PolicyMode::ObserveOnly => PolicyDecision::Deny {
+                        reason: "USB HID injection is disabled in observe_only mode".to_string(),
+                    },
+                    PolicyMode::SafeGui | PolicyMode::FullAuto => PolicyDecision::Allow,
+                };
+            }
+            GuiAction::PilotRules {
+                operation,
+                package_name,
+                ..
+            } => {
+                if self.cfg.mode == PolicyMode::ObserveOnly {
+                    return PolicyDecision::Deny {
+                        reason: "LSPilot rule changes are disabled in observe_only mode"
+                            .to_string(),
+                    };
+                }
+                if self.is_sensitive_pilot_target(package_name) {
+                    return PolicyDecision::RequireApproval {
+                        reason: format!(
+                            "对高敏/支付/Root 管理应用（{}）下发 LSPilot Hook 规则（{}）需显式确认",
+                            package_name, operation
+                        ),
+                        risk: RiskLevel::Critical,
+                    };
+                }
+                return match self.cfg.mode {
+                    PolicyMode::SafeGui => PolicyDecision::RequireApproval {
+                        reason: format!(
+                            "对应用 {} 下发 LSPilot 动态 Hook 规则（{}）",
+                            package_name, operation
+                        ),
+                        risk: RiskLevel::High,
+                    },
+                    PolicyMode::FullAuto => PolicyDecision::Allow,
+                    PolicyMode::ObserveOnly => unreachable!(),
+                };
+            }
+            GuiAction::PilotDeployScript {
+                package_name,
+                script_id,
+                java_source,
+                ..
+            } => {
+                if let Some(violation) = audit_pilot_java_source(java_source) {
+                    return PolicyDecision::Deny { reason: violation };
+                }
+                if self.cfg.mode == PolicyMode::ObserveOnly {
+                    return PolicyDecision::Deny {
+                        reason: "LSPilot dynamic script deployment is disabled in observe_only mode"
+                            .to_string(),
+                    };
+                }
+                if self.is_sensitive_pilot_target(package_name) {
+                    return PolicyDecision::RequireApproval {
+                        reason: format!(
+                            "向高敏/支付/Root 管理应用（{}）热注入动态 DEX Hook 脚本「{}」需显式确认",
+                            package_name, script_id
+                        ),
+                        risk: RiskLevel::Critical,
+                    };
+                }
+                return match self.cfg.mode {
+                    PolicyMode::SafeGui => PolicyDecision::RequireApproval {
+                        reason: format!(
+                            "编译并热部署 LSPilot 动态 DEX 脚本「{}」到应用 {}",
+                            script_id, package_name
+                        ),
+                        risk: RiskLevel::High,
+                    },
+                    PolicyMode::FullAuto => PolicyDecision::Allow,
+                    PolicyMode::ObserveOnly => unreachable!(),
+                };
+            }
+            GuiAction::PilotScripts {
+                operation,
+                package_name,
+                ..
+            } => {
+                if self.cfg.mode == PolicyMode::ObserveOnly {
+                    return PolicyDecision::Deny {
+                        reason: "LSPilot dynamic script modifications are disabled in observe_only mode"
+                            .to_string(),
+                    };
+                }
+                let op = operation.trim().to_ascii_lowercase();
+                if op == "delete" || op == "clear" {
+                    return PolicyDecision::Allow;
+                }
+                return match self.cfg.mode {
+                    PolicyMode::SafeGui => PolicyDecision::RequireApproval {
+                        reason: format!(
+                            "对应用 {} 执行 LSPilot 脚本操作（{}）",
+                            package_name, operation
+                        ),
+                        risk: RiskLevel::Medium,
+                    },
+                    PolicyMode::FullAuto => PolicyDecision::Allow,
+                    PolicyMode::ObserveOnly => unreachable!(),
+                };
             }
             _ => {}
         }
@@ -621,6 +823,39 @@ impl PolicyEngine {
                 .iter()
                 .any(|p| p.eq_ignore_ascii_case(pkg))
     }
+
+    fn is_sensitive_pilot_target(&self, pkg: &str) -> bool {
+        if self.is_sensitive_package(pkg) {
+            return true;
+        }
+        let lower = pkg.to_ascii_lowercase();
+        [
+            "alipay",
+            "egame",
+            "wallet",
+            "bank",
+            "unionpay",
+            "paypal",
+            "biometric",
+            "keyguard",
+            "systemui",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw))
+    }
+}
+
+fn audit_pilot_java_source(src: &str) -> Option<String> {
+    let lower = src.to_ascii_lowercase();
+    for pat in ["/dev/block", "flash_image", "mkfs", "rm -rf /data", "setenforce 0"] {
+        if lower.contains(pat) {
+            return Some(format!(
+                "blocked unsafe pattern '{}' inside LSPilot script source",
+                pat
+            ));
+        }
+    }
+    None
 }
 
 /// Normalize shell command text against simple obfuscation (quote splicing, backslash escaping,
@@ -1759,5 +1994,109 @@ mod tests {
             PolicyDecision::Deny { .. }
         ));
         assert_eq!(safe.evaluate(&vd_create, &snap), PolicyDecision::Allow);
+    }
+
+    #[test]
+    fn enforces_kvm_and_pilot_policy_across_all_modes() {
+        let snap = sample_snapshot("com.minharness.app", "MinHarness", false);
+        let observe = PolicyEngine::new(PolicyConfig {
+            mode: PolicyMode::ObserveOnly,
+            ..Default::default()
+        });
+        let safe = PolicyEngine::new(PolicyConfig {
+            mode: PolicyMode::SafeGui,
+            ..Default::default()
+        });
+        let full = PolicyEngine::new(PolicyConfig {
+            mode: PolicyMode::FullAuto,
+            ..Default::default()
+        });
+
+        let analyze = GuiAction::PilotAnalyzeApk {
+            package_name: "com.example.demo".into(),
+            mode: "summary".into(),
+            query: None,
+            class_name: None,
+            method_name: None,
+            limit: None,
+        };
+        assert_eq!(observe.evaluate(&GuiAction::KvmStatus, &snap), PolicyDecision::Allow);
+        assert_eq!(observe.evaluate(&analyze, &snap), PolicyDecision::Allow);
+
+        let gadget_on = GuiAction::KvmUsbGadget {
+            profile: "hid_storage".into(),
+            keep_adb: true,
+            mouse_mode: None,
+            iso_path: None,
+            cdrom: true,
+            read_only: true,
+        };
+        assert!(matches!(observe.evaluate(&gadget_on, &snap), PolicyDecision::Deny { .. }));
+        assert!(matches!(
+            safe.evaluate(&gadget_on, &snap),
+            PolicyDecision::RequireApproval {
+                risk: RiskLevel::High,
+                ..
+            }
+        ));
+        assert_eq!(full.evaluate(&gadget_on, &snap), PolicyDecision::Allow);
+
+        let cad = GuiAction::KvmHidKey {
+            keys: "CTRL+ALT+DEL".into(),
+            repeat: None,
+            interval_ms: None,
+            hold_ms: None,
+        };
+        assert!(matches!(
+            full.evaluate(&cad, &snap),
+            PolicyDecision::RequireApproval {
+                risk: RiskLevel::High,
+                ..
+            }
+        ));
+        let f12 = GuiAction::KvmHidKey {
+            keys: "F12".into(),
+            repeat: Some(5),
+            interval_ms: None,
+            hold_ms: None,
+        };
+        assert_eq!(safe.evaluate(&f12, &snap), PolicyDecision::Allow);
+
+        let hook_bank = GuiAction::PilotRules {
+            operation: "upsert".into(),
+            package_name: "com.eg.android.AlipayGphone".into(),
+            rule_json: Some("{}".into()),
+            rule_id: None,
+            enabled: None,
+            restart_target: false,
+        };
+        assert!(matches!(
+            full.evaluate(&hook_bank, &snap),
+            PolicyDecision::RequireApproval {
+                risk: RiskLevel::Critical,
+                ..
+            }
+        ));
+
+        assert_eq!(observe.evaluate(&GuiAction::PilotStatus, &snap), PolicyDecision::Allow);
+        let list_scripts = GuiAction::PilotScripts {
+            operation: "list".into(),
+            package_name: "com.example.demo".into(),
+            script_id: None,
+            restart_target: false,
+        };
+        assert_eq!(observe.evaluate(&list_scripts, &snap), PolicyDecision::Allow);
+
+        let clear_scripts = GuiAction::PilotScripts {
+            operation: "clear".into(),
+            package_name: "com.example.demo".into(),
+            script_id: None,
+            restart_target: true,
+        };
+        assert!(matches!(
+            observe.evaluate(&clear_scripts, &snap),
+            PolicyDecision::Deny { .. }
+        ));
+        assert_eq!(safe.evaluate(&clear_scripts, &snap), PolicyDecision::Allow);
     }
 }

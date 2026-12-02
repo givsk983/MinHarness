@@ -15,6 +15,11 @@
 
 ## 核心特性
 
+- **LSPilot · Root AI 逆向分析与动态 Hook 副驾驶**：
+  - 内置纯 Rust 离线 APK/DEX/ARSC 静态分析器（`dex_analyzer.rs`，支持 Manifest 解析、Multi-DEX 类/方法检索、`const-string` 交叉引用、Dalvik 字节码反汇编与 ARSC 资源读取），配合 AI Co-Pilot 实现 `pilot_status` 全环境体检、作用域引导与人话日志诊断。
+  - 支持零重编声明式 JSON Hook 规则（`trace`、`replace_return`、`modify_args`、`nop`，热加载与按规则独立日志配额）以及端上单 DEX `InMemoryDexClassLoader` Java 脚本实时部署（`ecj` + `d8` 直接编译，`PilotBridge` + `PilotShimDex` 兼容混淆版 LSPosed），全流程受 `mh-policy` 敏感应用策略护栏保护。
+- **L3 物理 AI KVM（`视觉识屏 · USB-C HID 键鼠 · ISO 虚拟光驱`）**：
+  - 基于 USB ConfigFS（`usb_kvm.rs`）与 `CameraCaptureHelper` 让 Root 手机化身带外物理 AI KVM：通过前后置摄像头识别外部主机/BIOS/服务器屏幕，注入物理 USB HID 键鼠操作（相对/绝对坐标、自动打字、防休眠微动），并可通过 `f_mass_storage` 挂载可引导 ISO/IMG 虚拟光驱，支持 UDC 安全校验与一键还原。
 - **后台 `VirtualDisplay` 无感执行（`DeviceBridge` + Agent）**：
   - 通过隔离的后台 `VirtualDisplay`（`DisplayManager` + `ImageReader` RGBA 帧捕获 + 多屏 `UiAutomation` + `input -d <id>` + `am start --display <id>`）静默运行 GUI 自动化任务，完全不亮屏、不打扰物理主屏（`display 0`）正常使用。
   - 支持 CLI（`--virtual-display`）、Web UI（「后台虚拟屏执行」开关）、Android 客户端设置中心（带实时虚拟屏截图预览）与 MCP 工具按需开启，任务结束后自动销毁并切回主屏 `0`。
@@ -22,24 +27,25 @@
   - 直接在手机端 Android ART 上完成 `aapt2` + `ecj` + `d8` + `apksigner` 全链路编译、打包、Zipalign 与 v3 签名安装，配套预打包端上工具链 `minharness-dev-sdk-arm64.tar.gz`。
   - 内置自包含仅编译期（`compileOnly`）`lib/xposed-api-82.jar`，提供 `template="lsposed"` 一键脚手架（自动生成 `assets/xposed_init`、`HookEntry.java`、`res/values/arrays.xml` `xposedscope` 与 Manifest 元数据），并配有只读 `dev_inspect_app` 采集目标 App 元数据、Top Activity 视图层级及 Zygisk LSPosed 模块日志。
 - **标准 MCP Server（`POST /mcp` & `stdio`）与 Root 功耗/温控/帧率取证**：
-  - 提供符合 JSON-RPC 2.0 规范的 MCP 服务端（`protocolVersion: "2024-11-05"`），同时支持 Bearer 鉴权 HTTP Streamable（`POST /mcp`）与 `minharness mcp`（`stdio`）通道，开放 10 个受 `mh-policy` 策略审计保护的设备控制工具与 4 个只读资源，方便外部 AI 客户端直接接入真机。
+  - 提供符合 JSON-RPC 2.0 规范的 MCP 服务端（`protocolVersion: "2024-11-05"`），同时支持 Bearer 鉴权 HTTP Streamable（`POST /mcp`）与 `minharness mcp`（`stdio`）通道，开放 12 个受 `mh-policy` 策略审计保护的设备控制工具（新增 `android_kvm`、`android_pilot`）与 4 个只读资源，方便外部 AI 客户端直接接入真机。
   - 只读 `forensics`（`minharness forensics`）实时采样电池电压/电流/瓦数、CPU/GPU 频点、内核 `/sys/class/wakeup/*` 与 `batterystats` 唤醒源/闹钟、`gfxinfo`/刷新率档位以及 `thermalservice` CPU Policy 温控降频状态。
-- **多 AI 协议接入与一键模型切换（`mh-model`）**：
-  - 原生支持 **OpenAI Codex**（`/v1/responses` 与 Codex CLI / ChatGPT OAuth `~/.codex/auth.json` 自动续期）、**Anthropic Claude**（`/v1/messages`、Extended Thinking 与 Prompt Cache）、**Google Gemini**（`generateContent` / SSE 思考深度与视觉）、以及 **DeepSeek / OpenAI Chat / OpenRouter / 本地 Ollama 及自定义中转**，支持在线拉取模型列表及对话中途无缝切模型。
+- **多 AI 协议接入、自定义监听端口与调用链鲁棒性（`mh-model`）**：
+  - 原生支持 **OpenAI Codex**（`/v1/responses` 与 Codex CLI / ChatGPT OAuth `~/.codex/auth.json` 自动续期）、**Anthropic Claude**（`/v1/messages`、Extended Thinking 与 Prompt Cache）、**Google Gemini**（`generateContent` / SSE 思考深度与视觉）、以及 **DeepSeek / OpenAI Chat / OpenRouter / 本地 Ollama 及自定义中转**，内置 `sanitize_tool_call_history` 与同批次 `tool_result` 原子补全，多轮中断也能无缝续跑。
+  - 支持在 CLI（`--port`）、环境变量（`MH_BIND`/`MH_PORT`）、Android 客户端与 `ksu-module/service.sh` 中自由配置守护进程监听 IP 与端口（`1024–65535`）。
 - **可自培养 Skill 技能系统（`mh-core` Skill 工坊）与智能 HITL 审批（`mh-policy`）**：
   - 标准 `SKILL.md` + `meta.json` + 不可变版本历史（支持回滚），支持从真实执行轨迹提炼、AI 一句话生成、练习模式迭代进化及手动导入导出，内置 `Lv.1`–`Lv.4` 熟练度成长与防 Prompt Injection 审计。
   - 引号感知只读 Shell 静态分析器精确区分「低危 · 只读」与「高危 / 极高危」变更命令，Android 主界面、悬浮窗与 Web UI 统一提供分色风险徽章及折叠命令预览。
 - **一体化原生 Android 客户端（`MinHarness.apk`）与 Android 16 实况胶囊**：
-  - 单 APK 内置裁剪 ARM64 Rust 守护引擎（`libminharness.so`），升级覆盖安装自动无缝重启；支持浅色/深色对话界面、Android 16（API 36）通知栏实况进度胶囊（`LiveUpdateNotifier`）、可穿透悬浮球以及完整 Web 控制台。
+  - 单 APK 内置裁剪 ARM64 Rust 守护引擎（`libminharness.so`），自动探测 KernelSU 全局挂载命名空间（`su -M`）完整访问 `/data/data`，升级覆盖安装自动无缝重启；支持浅色/深色对话界面、Android 16（API 36）通知栏实况进度胶囊（`LiveUpdateNotifier`）、可穿透悬浮球、AI 优先 LSPilot/KVM 面板及 Web 控制台。
 
 ## 项目架构
 
-- **`crates/mh-android`**：双通道 Android 后端（`adb` / `local`）、常驻 `DeviceBridge` RPC 客户端（含 VirtualDisplay 与多屏 UiAutomation）、`quick-xml` UI 树裁剪器、端上无 Gradle 编译器（`dev_builder.rs`）、Root/KSU 与功耗取证探针及 `AsyncFd` 物理急停。
-- **`crates/mh-policy`**：三级安全模式（`observe_only` / `safe_gui` / `full_auto`）、四级风险评估（`low` / `medium` / `high` / `critical`）、引号感知只读 Shell 分析器、反绕过与 Skill 内容审计、敏感界面拦截与人工审批门控。
-- **`crates/mh-model`**：多协议 AI 引擎（纯 `rustls`，零 OpenSSL 依赖），支持 `openai_chat`、`openai_responses`、`codex_oauth`、`anthropic` 与 `gemini`，内置 SSE 流式、视觉识图、指数退避重试与远程模型发现。
-- **`crates/mh-core`**：多轮 Agent Loop（支持自动路由并回收 VirtualDisplay）、`SkillStore` 与 `SkillCultivator`、上下文压缩、防卡死升级、`ApprovalBroker` 与原子 JSONL `TrajectoryStore`。
-- **`crates/mh-daemon`**：单二进制 CLI + 带 Bearer 鉴权的 Axum HTTP/SSE/WebSocket 守护服务、标准 JSON-RPC 2.0 MCP Server（HTTP `/mcp` 与 `stdio`）及内置 Web UI。
-- **`android-app/`**：纯 Android SDK 原生编译（零 Gradle/Maven 膨胀）客户端 + `DeviceBridge` + `FeatureSheets` + `FloatingControlService` + Android 16 `LiveUpdateNotifier`。
+- **`crates/mh-android`**：双通道 Android 后端（`adb` / `local`）、常驻 `DeviceBridge` RPC 客户端（含 VirtualDisplay 与多屏 UiAutomation）、`quick-xml` UI 树裁剪器、纯 Rust DEX/ARSC 分析器（`dex_analyzer.rs`）、`LSPilot`（`pilot.rs`）、`L3 Physical AI KVM`（`usb_kvm.rs`）、端上无 Gradle 编译器（`dev_builder.rs`）、Root/KSU 与功耗取证探针及 `AsyncFd` 物理急停。
+- **`crates/mh-policy`**：三级安全模式（`observe_only` / `safe_gui` / `full_auto`）、四级风险评估（`low` / `medium` / `high` / `critical`）、引号感知只读 Shell 分析器、反绕过与 Skill 内容审计、敏感界面/包名（含 LSPilot 与 KVM）拦截与人工审批门控。
+- **`crates/mh-model`**：多协议 AI 引擎（纯 `rustls`，零 OpenSSL 依赖），支持 `openai_chat`、`openai_responses`、`codex_oauth`、`anthropic` 与 `gemini`，内置 SSE 流式、视觉识图、`sanitize_tool_call_history` 历史修复、指数退避重试与远程模型发现。
+- **`crates/mh-core`**：多轮 Agent Loop（支持自动路由并回收 VirtualDisplay、LSPilot/KVM 工具与 `tool_result` 原子恢复）、`SkillStore` 与 `SkillCultivator`、上下文压缩、防卡死升级、`ApprovalBroker` 与原子 JSONL `TrajectoryStore`。
+- **`crates/mh-daemon`**：单二进制 CLI + 带 Bearer 鉴权与 `validate_server_bind` 的 Axum HTTP/SSE/WebSocket 守护服务、标准 JSON-RPC 2.0 MCP Server（12 工具，支持 HTTP `/mcp` 与 `stdio`）及内置 Web UI（含 LSPilot 与 KVM 交互面板）。
+- **`android-app/`**：纯 Android SDK 原生编译（零 Gradle/Maven 膨胀）客户端 + `DeviceBridge` + `PilotHookEntry`/`PilotBridge`/`PilotShimDex` + `CameraCaptureHelper` + `UiSheets` + `su -M` `DaemonManager` + `FloatingControlService` + Android 16 `LiveUpdateNotifier`。
 
 ## 快速开始
 
@@ -66,7 +72,7 @@ cargo run -- --transport adb forensics --focus all --sample-secs 3
 
 # 3. 将真机暴露为标准 MCP Server（支持 stdio 或带鉴权 HTTP POST /mcp）
 cargo run -- --transport adb mcp
-cargo run -- --transport adb serve --bind 127.0.0.1:18080
+cargo run -- --transport adb serve --bind 127.0.0.1:18080 --port 18080
 
 # 4. 管理 AI 供应商并培养 Skill
 cargo run -- providers list
@@ -85,4 +91,4 @@ cargo run -- skills cultivate --goal "每天检查未读消息并整理待办事
 
 ## 物理硬件急停
 
-在 Root 手机本地运行（`--transport local`）时，**1.5 秒内连续按 3 次音量下键**即可立即强行中止当前运行中的 Agent 任务。
+在 Root 手机本地运行（`--transport local`）时，**1.5 秒内连续按 3 次音量下键**即可立即强行中止当前运行中的 Agent 任务，并自动释放所有已按下的 USB HID KVM 按键。

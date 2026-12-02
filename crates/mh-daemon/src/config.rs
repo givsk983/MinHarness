@@ -1,10 +1,16 @@
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use mh_android::{DevConfig, DeviceConfig, TextInputMode, TransportMode};
 use mh_core::AgentConfig;
 use mh_model::{default_provider_profiles, ModelConfig, ProviderProfile};
 use mh_policy::{PolicyConfig, PolicyMode};
 use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+
+pub const DEFAULT_SERVER_HOST: &str = "127.0.0.1";
+pub const DEFAULT_SERVER_PORT: u16 = 18080;
+pub const MIN_CUSTOM_PORT: u16 = 1024;
+pub const MAX_CUSTOM_PORT: u16 = 65535;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -172,10 +178,93 @@ pub struct ServerConfigFile {
 impl Default for ServerConfigFile {
     fn default() -> Self {
         Self {
-            bind: "127.0.0.1:18080".to_string(),
+            bind: format!("{}:{}", DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT),
             auth_token: String::new(),
         }
     }
+}
+
+/// Split a `host:port` or `[ipv6]:port` bind string into `(host, port)` with safe defaults.
+pub fn parse_bind_host_port(bind: &str) -> (String, u16) {
+    let trimmed = bind.trim();
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return (addr.ip().to_string(), addr.port());
+    }
+    if let Some((h, p_str)) = trimmed.rsplit_once(':') {
+        let host = h.trim().trim_start_matches('[').trim_end_matches(']');
+        if let Ok(port) = p_str.trim().parse::<u16>() {
+            return (
+                if host.is_empty() {
+                    DEFAULT_SERVER_HOST.to_string()
+                } else {
+                    host.to_string()
+                },
+                port,
+            );
+        }
+    }
+    (DEFAULT_SERVER_HOST.to_string(), DEFAULT_SERVER_PORT)
+}
+
+/// Format an `IpAddr` and port into a canonical `SocketAddr` string (bracketing IPv6).
+pub fn format_bind_addr(ip: IpAddr, port: u16) -> String {
+    SocketAddr::new(ip, port).to_string()
+}
+
+/// Validate and normalize a custom daemon bind address and/or port (`1024..=65535`).
+/// - If `raw_bind` is given (`host:port`, `[::1]:port`, or bare `host`/`ip` when combined with `raw_port`), validates IP + port.
+/// - If only `raw_port` is given, preserves the IP host from `fallback_bind`.
+pub fn validate_server_bind(
+    raw_bind: Option<&str>,
+    raw_port: Option<u16>,
+    fallback_bind: &str,
+) -> Result<String> {
+    let (fallback_host, fallback_port) = parse_bind_host_port(fallback_bind);
+
+    let (host_str, mut port) = match raw_bind.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if let Ok(sa) = raw.parse::<SocketAddr>() {
+                (sa.ip().to_string(), sa.port())
+            } else if let Ok(ip) = raw.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+                (ip.to_string(), fallback_port)
+            } else if let Some((h, p_str)) = raw.rsplit_once(':') {
+                let host_clean = h.trim().trim_start_matches('[').trim_end_matches(']');
+                let parsed_port: u16 = p_str
+                    .trim()
+                    .parse()
+                    .map_err(|_| anyhow!("invalid server port '{}' in bind '{}'", p_str.trim(), raw))?;
+                (host_clean.to_string(), parsed_port)
+            } else {
+                return Err(anyhow!(
+                    "invalid bind address '{}' (expected e.g. 127.0.0.1:18080 or 0.0.0.0:28080)",
+                    raw
+                ));
+            }
+        }
+        None => (fallback_host, fallback_port),
+    };
+
+    if let Some(p) = raw_port {
+        port = p;
+    }
+
+    if port < MIN_CUSTOM_PORT {
+        return Err(anyhow!(
+            "server port {} out of allowed range ({}..={})",
+            port,
+            MIN_CUSTOM_PORT,
+            MAX_CUSTOM_PORT
+        ));
+    }
+
+    let ip: IpAddr = host_str.parse().map_err(|_| {
+        anyhow!(
+            "invalid bind IP '{}' (expected 127.0.0.1, 0.0.0.0, ::1, or valid IP)",
+            host_str
+        )
+    })?;
+
+    Ok(format_bind_addr(ip, port))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +403,18 @@ impl AppConfig {
             if !tok.trim().is_empty() {
                 cfg.server.auth_token = tok;
             }
+        }
+        let env_bind = std::env::var("MH_BIND").ok();
+        let env_port = match std::env::var("MH_PORT") {
+            Ok(raw) if !raw.trim().is_empty() => Some(
+                raw.trim()
+                    .parse::<u16>()
+                    .with_context(|| format!("invalid MH_PORT '{}'", raw.trim()))?,
+            ),
+            _ => None,
+        };
+        if env_bind.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() || env_port.is_some() {
+            cfg.server.bind = validate_server_bind(env_bind.as_deref(), env_port, &cfg.server.bind)?;
         }
         if let Ok(sdk) = std::env::var("MH_SDK_DIR") {
             if !sdk.trim().is_empty() {

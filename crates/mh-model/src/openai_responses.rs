@@ -2,10 +2,10 @@ use crate::discovery::{
     detect_local_codex_auth_path, extract_chatgpt_account_id_from_jwt, parse_codex_auth_json,
 };
 use crate::types::{
-    parse_retry_after_ms, pooled_http_client, run_with_retry, truncate_error, AttemptError,
-    ChatMessage, ContentPart, DeltaSink, FunctionCall, MessageContent, ModelConfig, ModelProvider,
-    ModelResponse, ProviderKind, RetrySink, StreamDelta, ThinkingLevel, TokenUsage, ToolCall,
-    ToolDefinition,
+    parse_retry_after_ms, pooled_http_client, run_with_retry, sanitize_tool_call_history,
+    truncate_error, AttemptError, ChatMessage, ContentPart, DeltaSink, FunctionCall,
+    MessageContent, ModelConfig, ModelProvider, ModelResponse, ProviderKind, RetrySink,
+    StreamDelta, ThinkingLevel, TokenUsage, ToolCall, ToolDefinition,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -67,10 +67,11 @@ impl OpenAiResponsesProvider {
         tools: &[ToolDefinition],
         stream: bool,
     ) -> Value {
+        let sanitized = sanitize_tool_call_history(messages);
         let mut system_parts = Vec::new();
         let mut input_items: Vec<Value> = Vec::new();
 
-        for msg in messages {
+        for msg in &sanitized {
             match msg.role.as_str() {
                 "system" => {
                     if let Some(c) = &msg.content {

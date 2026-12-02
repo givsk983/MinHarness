@@ -320,6 +320,17 @@ public final class DeviceBridge {
                 case "screenshot":
                     return captureScreenshot(req.optInt("quality", 78), req.optInt("display_id", 0));
 
+                case "camera_info":
+                    return CameraCaptureHelper.listCameras(resolveAppContext());
+
+                case "camera_capture":
+                    return CameraCaptureHelper.captureJpeg(
+                        resolveAppContext(),
+                        req.optString("lens", "back"),
+                        req.optInt("quality", 82),
+                        getCurrentDisplayRotation()
+                    );
+
                 default:
                     out.put("ok", false);
                     out.put("error", "unknown op: " + op);
@@ -333,6 +344,35 @@ public final class DeviceBridge {
             }
             return out;
         }
+    }
+
+    private static Context resolveAppContext() {
+        if (systemContext != null) {
+            try {
+                Context pkgCtx = systemContext.createPackageContext(
+                    "com.minharness.app",
+                    Context.CONTEXT_IGNORE_SECURITY
+                );
+                if (pkgCtx != null) return pkgCtx;
+            } catch (Throwable ignored) {
+            }
+            return systemContext;
+        }
+        throw new IllegalStateException("systemContext unavailable");
+    }
+
+    private static int getCurrentDisplayRotation() {
+        try {
+            if (systemContext != null) {
+                DisplayManager dm = (DisplayManager) systemContext.getSystemService(Context.DISPLAY_SERVICE);
+                if (dm != null) {
+                    Display d = dm.getDisplay(Display.DEFAULT_DISPLAY);
+                    if (d != null) return d.getRotation();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0;
     }
 
     private static JSONObject getVirtualDisplayInfo() throws Exception {

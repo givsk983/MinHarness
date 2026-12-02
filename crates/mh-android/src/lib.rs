@@ -2,10 +2,13 @@ pub mod apps;
 pub mod backend;
 pub mod bridge;
 pub mod dev_builder;
+pub mod dex_analyzer;
 pub mod geek;
 pub mod killswitch;
+pub mod pilot;
 pub mod types;
 pub mod ui_tree;
+pub mod usb_kvm;
 
 pub use apps::AppEntry;
 pub use backend::{DeviceBackend, DeviceConfig, ShellDeviceBackend, TextInputMode, TransportMode};

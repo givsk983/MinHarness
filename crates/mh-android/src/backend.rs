@@ -6,13 +6,24 @@ use crate::dev_builder::{
     stream_download_github_release_to_file, validate_local_archive_path, validate_package_name,
     validate_project_id, DevConfig, SdkComponentCheck, SdkStatusReport,
 };
+use crate::dex_analyzer::{analyze_apk_bytes, ApkAnalyzeRequest};
 use crate::geek::{
     build_forensics_script, build_ksu_module_command, build_ksu_module_zip_from_spec,
     build_probe_script, fetch_github_release_asset, sanitize_dest_dir, sanitize_output_zip_path,
     validate_module_id, KsuModuleSpec,
 };
+use crate::pilot::{
+    build_cleanup_package_script, build_deploy_script_cmd, build_manage_scripts_script,
+    build_pilot_status_script, build_read_pilot_logs_script, build_sync_rules_script,
+    normalize_pilot_rule, validate_pilot_id, PilotPackageRules, PilotRule, PILOT_ROOT_DIR,
+};
 use crate::types::{DeviceInfo, GuiAction, ScreenSize, UiSnapshot};
 use crate::ui_tree::{compute_state_hash, parse_ui_xml_with_meta, UiTreeOptions};
+use crate::usb_kvm::{
+    build_gadget_profile_script, build_hid_shell_write_cmd, build_iso_control_script,
+    build_kvm_probe_script, encode_ascii_char, encode_keyboard_report, encode_mouse_abs_report,
+    encode_mouse_rel_report, mouse_button_mask, parse_key_combo, write_hid_report_nonblock,
+};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -139,6 +150,85 @@ pub trait DeviceBackend: Send + Sync {
         _sample_secs: u32,
     ) -> Result<String> {
         Err(anyhow!("forensics unavailable on this backend"))
+    }
+    async fn capture_camera_frame(
+        &self,
+        _lens: &str,
+        _quality: u8,
+    ) -> Result<(Vec<u8>, String, u32, u32)> {
+        Err(anyhow!("camera capture unavailable on this backend"))
+    }
+    async fn kvm_status(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::json!({
+            "ok": false,
+            "error": "KVM unavailable on this backend"
+        }))
+    }
+    async fn kvm_control_gadget(
+        &self,
+        _profile: &str,
+        _keep_adb: bool,
+        _mouse_mode: Option<&str>,
+        _iso_path: Option<&str>,
+        _cdrom: bool,
+        _read_only: bool,
+    ) -> Result<String> {
+        Err(anyhow!("USB gadget control unavailable on this backend"))
+    }
+    async fn kvm_control_iso(
+        &self,
+        _operation: &str,
+        _path: Option<&str>,
+        _cdrom: bool,
+        _read_only: bool,
+        _size_mb: Option<u32>,
+    ) -> Result<String> {
+        Err(anyhow!("ISO control unavailable on this backend"))
+    }
+    async fn kvm_send_hid(&self, _action: &GuiAction) -> Result<String> {
+        Err(anyhow!("USB HID injection unavailable on this backend"))
+    }
+    async fn pilot_status(&self) -> Result<serde_json::Value> {
+        Err(anyhow!("LSPilot status unavailable on this backend"))
+    }
+    async fn pilot_analyze_apk(&self, _package_name: &str, _req: &ApkAnalyzeRequest) -> Result<String> {
+        Err(anyhow!("APK analysis unavailable on this backend"))
+    }
+    async fn pilot_rules_manage(
+        &self,
+        _operation: &str,
+        _package_name: &str,
+        _rule_json: Option<&str>,
+        _rule_id: Option<&str>,
+        _enabled: Option<bool>,
+        _restart_target: bool,
+    ) -> Result<serde_json::Value> {
+        Err(anyhow!("LSPilot rules management unavailable on this backend"))
+    }
+    async fn pilot_scripts_manage(
+        &self,
+        _operation: &str,
+        _package_name: &str,
+        _script_id: Option<&str>,
+        _restart_target: bool,
+    ) -> Result<serde_json::Value> {
+        Err(anyhow!("LSPilot scripts management unavailable on this backend"))
+    }
+    async fn pilot_deploy_script(
+        &self,
+        _package_name: &str,
+        _script_id: &str,
+        _class_name: Option<&str>,
+        _java_source: &str,
+        _restart_target: bool,
+    ) -> Result<String> {
+        Err(anyhow!("LSPilot script deployment unavailable on this backend"))
+    }
+    async fn pilot_read_logs(&self, _package_name: &str, _lines: u32) -> Result<String> {
+        Err(anyhow!("LSPilot log reader unavailable on this backend"))
+    }
+    async fn pilot_cleanup_package(&self, _package_name: &str, _force_stop: bool) -> Result<serde_json::Value> {
+        Err(anyhow!("LSPilot package cleanup unavailable on this backend"))
     }
 }
 
@@ -2554,6 +2644,136 @@ impl DeviceBackend for ShellDeviceBackend {
                 self.run_forensics_impl(focus, package_name.as_deref(), sample_secs.unwrap_or(3))
                     .await
             }
+            GuiAction::KvmStatus => {
+                let st = self.kvm_status().await?;
+                Ok(serde_json::to_string_pretty(&st)?)
+            }
+            GuiAction::KvmUsbGadget {
+                profile,
+                keep_adb,
+                mouse_mode,
+                iso_path,
+                cdrom,
+                read_only,
+            } => {
+                self.kvm_control_gadget(
+                    profile,
+                    *keep_adb,
+                    mouse_mode.as_deref(),
+                    iso_path.as_deref(),
+                    *cdrom,
+                    *read_only,
+                )
+                .await
+            }
+            GuiAction::KvmIso {
+                operation,
+                path,
+                cdrom,
+                read_only,
+                size_mb,
+            } => {
+                self.kvm_control_iso(operation, path.as_deref(), *cdrom, *read_only, *size_mb)
+                    .await
+            }
+            GuiAction::KvmCaptureCamera { lens, quality, .. } => {
+                let (bytes, mime, w, h) = self
+                    .capture_camera_frame(lens, quality.unwrap_or(82))
+                    .await?;
+                Ok(format!(
+                    "captured camera frame ({}x{}, {} bytes, {})",
+                    w,
+                    h,
+                    bytes.len(),
+                    mime
+                ))
+            }
+            GuiAction::KvmHidKey { .. }
+            | GuiAction::KvmHidType { .. }
+            | GuiAction::KvmHidMouse { .. } => self.kvm_send_hid(action).await,
+            GuiAction::PilotStatus => {
+                let st = self.pilot_status().await?;
+                Ok(serde_json::to_string_pretty(&st)?)
+            }
+            GuiAction::PilotAnalyzeApk {
+                package_name,
+                mode,
+                query,
+                class_name,
+                method_name,
+                limit,
+            } => {
+                self.pilot_analyze_apk(
+                    package_name,
+                    &ApkAnalyzeRequest {
+                        mode: mode.clone(),
+                        query: query.clone(),
+                        class_name: class_name.clone(),
+                        method_name: method_name.clone(),
+                        limit: limit.unwrap_or(30),
+                    },
+                )
+                .await
+            }
+            GuiAction::PilotRules {
+                operation,
+                package_name,
+                rule_json,
+                rule_id,
+                enabled,
+                restart_target,
+            } => {
+                let res = self
+                    .pilot_rules_manage(
+                        operation,
+                        package_name,
+                        rule_json.as_deref(),
+                        rule_id.as_deref(),
+                        *enabled,
+                        *restart_target,
+                    )
+                    .await?;
+                Ok(serde_json::to_string_pretty(&res)?)
+            }
+            GuiAction::PilotScripts {
+                operation,
+                package_name,
+                script_id,
+                restart_target,
+            } => {
+                let res = self
+                    .pilot_scripts_manage(
+                        operation,
+                        package_name,
+                        script_id.as_deref(),
+                        *restart_target,
+                    )
+                    .await?;
+                Ok(serde_json::to_string_pretty(&res)?)
+            }
+            GuiAction::PilotDeployScript {
+                package_name,
+                script_id,
+                class_name,
+                java_source,
+                restart_target,
+            } => {
+                self.pilot_deploy_script(
+                    package_name,
+                    script_id,
+                    class_name.as_deref(),
+                    java_source,
+                    *restart_target,
+                )
+                .await
+            }
+            GuiAction::PilotReadLogs {
+                package_name,
+                lines,
+            } => {
+                self.pilot_read_logs(package_name, lines.unwrap_or(100))
+                    .await
+            }
             GuiAction::AskUser { reason } => Ok(format!("asked user: {}", reason)),
             GuiAction::Done { summary } => Ok(format!("done: {}", summary)),
             GuiAction::Fail { reason } => Ok(format!("failed: {}", reason)),
@@ -2565,6 +2785,761 @@ impl DeviceBackend for ShellDeviceBackend {
             warn!("root shell requested but use_root=false; running unprivileged");
         }
         self.exec_text(cmd, as_root).await
+    }
+
+    async fn capture_camera_frame(
+        &self,
+        lens: &str,
+        quality: u8,
+    ) -> Result<(Vec<u8>, String, u32, u32)> {
+        let _ = self
+            .exec_text_timeout(
+                "pm grant com.minharness.app android.permission.CAMERA >/dev/null 2>&1 || true",
+                true,
+                5,
+            )
+            .await;
+        self.bridge.camera_capture(lens, quality.clamp(50, 95)).await
+    }
+
+    async fn kvm_status(&self) -> Result<serde_json::Value> {
+        let script = build_kvm_probe_script();
+        let raw = self.exec_text_timeout(&script, true, 15).await?;
+        let mut kernel = String::new();
+        let mut kernel_config = String::new();
+        let mut usb_config = String::new();
+        let mut persist_usb_config = String::new();
+        let mut usb_state = String::new();
+        let mut usb_controller = String::new();
+        let mut gadget_root = String::new();
+        let mut gadget_udc = String::new();
+        let mut udc_state = String::new();
+        let mut gadget_functions = String::new();
+        let mut gadget_linked = String::new();
+        let mut backup_exists = false;
+        let mut hid_devices = Vec::new();
+        let mut active_iso = String::new();
+        let mut iso_files = Vec::new();
+
+        for line in raw.lines() {
+            let t = line.trim();
+            if let Some(v) = t.strip_prefix("kernel=") {
+                kernel = v.to_string();
+            } else if let Some(v) = t.strip_prefix("kernel_config=") {
+                kernel_config = v.to_string();
+            } else if let Some(v) = t.strip_prefix("usb_config=") {
+                usb_config = v.to_string();
+            } else if let Some(v) = t.strip_prefix("persist_usb_config=") {
+                persist_usb_config = v.to_string();
+            } else if let Some(v) = t.strip_prefix("usb_state=") {
+                usb_state = v.to_string();
+            } else if let Some(v) = t.strip_prefix("usb_controller=") {
+                usb_controller = v.to_string();
+            } else if let Some(v) = t.strip_prefix("gadget_root=") {
+                gadget_root = v.to_string();
+            } else if let Some(v) = t.strip_prefix("gadget_udc=") {
+                gadget_udc = v.to_string();
+            } else if let Some(v) = t.strip_prefix("udc_state=") {
+                udc_state = v.to_string();
+            } else if let Some(v) = t.strip_prefix("gadget_functions=") {
+                gadget_functions = v.to_string();
+            } else if let Some(v) = t.strip_prefix("gadget_linked=") {
+                gadget_linked = v.to_string();
+            } else if let Some(v) = t.strip_prefix("backup_exists=") {
+                backup_exists = v.trim() == "1";
+            } else if let Some(v) = t.strip_prefix("hid_devices=") {
+                for seg in v.split(';').filter(|s| !s.trim().is_empty()) {
+                    if let Some(dev) = seg.split_whitespace().last() {
+                        if dev.starts_with("/dev/hidg") {
+                            hid_devices.push(dev.to_string());
+                        }
+                    }
+                }
+            } else if t.starts_with("lun_path=") {
+                if let Some(idx) = t.find("file=") {
+                    let rest = &t[idx + 5..];
+                    let f = rest.split(" cdrom=").next().unwrap_or("").trim();
+                    if !f.is_empty() && !f.starts_with("cdrom=") {
+                        active_iso = f.to_string();
+                    }
+                }
+            } else if t.ends_with(".iso")
+                || t.ends_with(".ISO")
+                || t.ends_with(".img")
+                || t.ends_with(".IMG")
+            {
+                if let Some(fname) = t.split_whitespace().last() {
+                    iso_files.push(fname.to_string());
+                }
+            }
+        }
+
+        let cams = self.bridge.camera_info().await.ok();
+        let f_hid_supported = kernel_config.contains("CONFIG_USB_CONFIGFS_F_HID=y")
+            || kernel_config.contains("CONFIG_USB_CONFIGFS_F_HID=m")
+            || kernel_config.contains("CONFIG_USB_F_HID=y")
+            || kernel_config.contains("CONFIG_USB_F_HID=m")
+            || !hid_devices.is_empty()
+            || gadget_linked.contains("hid.");
+        let f_mass_supported = kernel_config.contains("CONFIG_USB_CONFIGFS_F_MASS_STORAGE=y")
+            || kernel_config.contains("CONFIG_USB_CONFIGFS_F_MASS_STORAGE=m")
+            || kernel_config.contains("CONFIG_USB_CONFIGFS_MASS_STORAGE=y")
+            || kernel_config.contains("CONFIG_USB_CONFIGFS_MASS_STORAGE=m")
+            || kernel_config.contains("CONFIG_USB_F_MASS_STORAGE=y")
+            || kernel_config.contains("CONFIG_USB_F_MASS_STORAGE=m")
+            || gadget_functions.contains("mass_storage")
+            || gadget_linked.contains("mass_storage");
+        let kvm_active = !hid_devices.is_empty()
+            || gadget_linked.contains("hid.mh_")
+            || gadget_linked.contains("mass_storage.mh0")
+            || (backup_exists && gadget_udc.is_empty());
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "kernel": kernel,
+            "kernel_config": kernel_config,
+            "f_hid_supported": f_hid_supported,
+            "f_mass_storage_supported": f_mass_supported,
+            "hid_ready": !hid_devices.is_empty(),
+            "kvm_active": kvm_active,
+            "backup_exists": backup_exists,
+            "hid_devices": hid_devices,
+            "usb_config": usb_config,
+            "persist_usb_config": persist_usb_config,
+            "usb_state": usb_state,
+            "usb_controller": usb_controller,
+            "gadget_root": gadget_root,
+            "gadget_udc": gadget_udc,
+            "udc_state": udc_state,
+            "linked_functions": gadget_linked,
+            "active_iso": active_iso,
+            "iso_dir": crate::usb_kvm::DEFAULT_ISO_DIR,
+            "iso_files": iso_files,
+            "cameras": cams.and_then(|v| v.get("cameras").cloned()).unwrap_or_else(|| serde_json::json!([])),
+            "raw_report": raw
+        }))
+    }
+
+    async fn kvm_control_gadget(
+        &self,
+        profile: &str,
+        keep_adb: bool,
+        mouse_mode: Option<&str>,
+        iso_path: Option<&str>,
+        cdrom: bool,
+        read_only: bool,
+    ) -> Result<String> {
+        if profile.trim().eq_ignore_ascii_case("restore") {
+            crate::usb_kvm::emergency_release_all_hid();
+        }
+        let script = build_gadget_profile_script(
+            profile,
+            keep_adb,
+            mouse_mode.unwrap_or("rel"),
+            iso_path,
+            cdrom,
+            read_only,
+        )?;
+        self.exec_text_timeout(&script, true, 25).await
+    }
+
+    async fn kvm_control_iso(
+        &self,
+        operation: &str,
+        path: Option<&str>,
+        cdrom: bool,
+        read_only: bool,
+        size_mb: Option<u32>,
+    ) -> Result<String> {
+        let script = build_iso_control_script(operation, path, cdrom, read_only, size_mb)?;
+        self.exec_text_timeout(&script, true, 30).await
+    }
+
+    async fn kvm_send_hid(&self, action: &GuiAction) -> Result<String> {
+        match action {
+            GuiAction::KvmHidKey {
+                keys,
+                repeat,
+                interval_ms,
+                hold_ms,
+            } => {
+                let (modifier, keycodes) = parse_key_combo(keys)?;
+                let down = encode_keyboard_report(modifier, &keycodes);
+                let up = [0u8; 8];
+                let rep = repeat.unwrap_or(1).clamp(1, 25);
+                let hold = hold_ms.unwrap_or(45).clamp(15, 1000);
+                let gap = interval_ms.unwrap_or(90).clamp(25, 1000);
+                for i in 0..rep {
+                    self.write_hid_packet("/dev/hidg0", &down).await?;
+                    sleep(Duration::from_millis(hold)).await;
+                    self.write_hid_packet("/dev/hidg0", &up).await?;
+                    if i + 1 < rep {
+                        sleep(Duration::from_millis(gap)).await;
+                    }
+                }
+                Ok(format!("sent HID key '{}' ({}x)", keys, rep))
+            }
+            GuiAction::KvmHidType {
+                text,
+                press_enter,
+                char_delay_ms,
+            } => {
+                let delay = char_delay_ms.unwrap_or(10).clamp(2, 120);
+                let mut sent = 0usize;
+                let mut skipped = 0usize;
+                let up = [0u8; 8];
+                for ch in text.chars().take(2048) {
+                    if let Some((m, kc)) = encode_ascii_char(ch) {
+                        let down = encode_keyboard_report(m, &[kc]);
+                        self.write_hid_packet("/dev/hidg0", &down).await?;
+                        sleep(Duration::from_millis(delay)).await;
+                        self.write_hid_packet("/dev/hidg0", &up).await?;
+                        sleep(Duration::from_millis(delay)).await;
+                        sent += 1;
+                    } else {
+                        skipped += 1;
+                    }
+                }
+                if sent == 0 && skipped > 0 {
+                    return Err(anyhow!(
+                        "USB HID physical keyboard only supports ASCII characters ({} non-ASCII chars skipped); send ASCII/English text or commands instead",
+                        skipped
+                    ));
+                }
+                if *press_enter {
+                    let down = encode_keyboard_report(0, &[0x28]);
+                    self.write_hid_packet("/dev/hidg0", &down).await?;
+                    sleep(Duration::from_millis(35)).await;
+                    self.write_hid_packet("/dev/hidg0", &up).await?;
+                }
+                Ok(format!(
+                    "typed {} ASCII chars via HID keyboard (skipped {} non-ASCII){}",
+                    sent,
+                    skipped,
+                    if *press_enter { " + ENTER" } else { "" }
+                ))
+            }
+            GuiAction::KvmHidMouse {
+                operation,
+                dx,
+                dy,
+                x,
+                y,
+                wheel,
+                button,
+                repeat,
+                interval_ms,
+            } => {
+                let mouse_dev = self.resolve_hid_mouse_device().await?;
+                let op = operation.trim().to_ascii_lowercase();
+                let btn = mouse_button_mask(button.as_deref());
+                let wh = wheel.unwrap_or(0);
+                match op.as_str() {
+                    "move" => {
+                        let rpt = encode_mouse_rel_report(
+                            0,
+                            dx.unwrap_or(0).clamp(-127, 127) as i8,
+                            dy.unwrap_or(0).clamp(-127, 127) as i8,
+                            0,
+                        );
+                        self.write_hid_packet(&mouse_dev, &rpt).await?;
+                        Ok(format!("moved mouse ({},{})", dx.unwrap_or(0), dy.unwrap_or(0)))
+                    }
+                    "jiggle" => {
+                        let rep = repeat.unwrap_or(3).clamp(1, 30);
+                        let gap = interval_ms.unwrap_or(600).clamp(250, 5000);
+                        let right = encode_mouse_rel_report(0, 8, 0, 0);
+                        let left = encode_mouse_rel_report(0, -8, 0, 0);
+                        for i in 0..rep {
+                            self.write_hid_packet(&mouse_dev, &right).await?;
+                            sleep(Duration::from_millis(40)).await;
+                            self.write_hid_packet(&mouse_dev, &left).await?;
+                            if i + 1 < rep {
+                                sleep(Duration::from_millis(gap)).await;
+                            }
+                        }
+                        Ok(format!(
+                            "jiggled HID mouse ({}x pulses, interval={}ms, zero net drift)",
+                            rep, gap
+                        ))
+                    }
+                    "click" | "double_click" => {
+                        let clicks = if op == "double_click" { 2 } else { 1 };
+                        for i in 0..clicks {
+                            let down = encode_mouse_rel_report(btn, 0, 0, 0);
+                            let up = [0u8; 4];
+                            self.write_hid_packet(&mouse_dev, &down).await?;
+                            sleep(Duration::from_millis(45)).await;
+                            self.write_hid_packet(&mouse_dev, &up).await?;
+                            if i + 1 < clicks {
+                                sleep(Duration::from_millis(80)).await;
+                            }
+                        }
+                        Ok(format!("sent HID mouse {} ({})", op, button.as_deref().unwrap_or("left")))
+                    }
+                    "scroll" => {
+                        let rpt = encode_mouse_rel_report(0, 0, 0, wh);
+                        self.write_hid_packet(&mouse_dev, &rpt).await?;
+                        Ok(format!("scrolled HID mouse wheel={}", wh))
+                    }
+                    "abs_move" | "abs_click" => {
+                        let nx = x.ok_or_else(|| anyhow!("abs_move/abs_click requires x (0..1000)"))?;
+                        let ny = y.ok_or_else(|| anyhow!("abs_move/abs_click requires y (0..1000)"))?;
+                        let mv = encode_mouse_abs_report(0, nx, ny, 0);
+                        self.write_hid_packet(&mouse_dev, &mv).await?;
+                        if op == "abs_click" {
+                            sleep(Duration::from_millis(25)).await;
+                            let down = encode_mouse_abs_report(btn, nx, ny, 0);
+                            self.write_hid_packet(&mouse_dev, &down).await?;
+                            sleep(Duration::from_millis(45)).await;
+                            let up = encode_mouse_abs_report(0, nx, ny, 0);
+                            self.write_hid_packet(&mouse_dev, &up).await?;
+                        }
+                        Ok(format!("sent HID {} at ({},{})", op, nx, ny))
+                    }
+                    other => Err(anyhow!("unsupported mouse operation '{}'", other)),
+                }
+            }
+            _ => Err(anyhow!("not a HID action")),
+        }
+    }
+
+    async fn pilot_status(&self) -> Result<serde_json::Value> {
+        let script = build_pilot_status_script(self.dev_sdk_dir());
+        let raw = self.exec_text_timeout(&script, true, 12).await?;
+
+        let mut root_uid = String::new();
+        let mut root_manager = "none".to_string();
+        let mut zygisk_detected = false;
+        let mut lsposed_installed = false;
+        let mut lsposed_active = false;
+        let mut minharness_module_seen = false;
+        let mut sdk_ready = false;
+        let mut sdk_dir = self.dev_sdk_dir().to_string();
+        let mut foreground_package = String::new();
+
+        #[derive(Default)]
+        struct PkgHookSummary {
+            rules_total: u32,
+            rules_enabled: u32,
+            scripts: Vec<serde_json::Value>,
+        }
+        let mut pkg_map: std::collections::BTreeMap<String, PkgHookSummary> =
+            std::collections::BTreeMap::new();
+
+        for line in raw.lines() {
+            let t = line.trim();
+            if let Some(v) = t.strip_prefix("root_uid=") {
+                root_uid = v.trim().to_string();
+            } else if let Some(v) = t.strip_prefix("root_manager=") {
+                root_manager = v.trim().to_string();
+            } else if let Some(v) = t.strip_prefix("zygisk_detected=") {
+                zygisk_detected = v.trim() == "1";
+            } else if let Some(v) = t.strip_prefix("lsposed_installed=") {
+                lsposed_installed = v.trim() == "1";
+            } else if let Some(v) = t.strip_prefix("lsposed_active=") {
+                lsposed_active = v.trim() == "1";
+            } else if let Some(v) = t.strip_prefix("minharness_module_seen=") {
+                minharness_module_seen = v.trim() == "1";
+            } else if let Some(v) = t.strip_prefix("sdk_ready=") {
+                sdk_ready = v.trim() == "1";
+            } else if let Some(v) = t.strip_prefix("sdk_dir=") {
+                if !v.trim().is_empty() {
+                    sdk_dir = v.trim().to_string();
+                }
+            } else if let Some(v) = t.strip_prefix("foreground_package=") {
+                foreground_package = v.trim().to_string();
+            } else if let Some(v) = t.strip_prefix("rule_pkg=") {
+                let parts: Vec<&str> = v.splitn(3, '|').collect();
+                if parts.len() == 3 {
+                    let pkg = parts[0].trim().to_string();
+                    let total = parts[1].trim().parse::<u32>().unwrap_or(0);
+                    let enabled = parts[2].trim().parse::<u32>().unwrap_or(0);
+                    if !pkg.is_empty() {
+                        let entry = pkg_map.entry(pkg).or_default();
+                        entry.rules_total = total;
+                        entry.rules_enabled = enabled;
+                    }
+                }
+            } else if let Some(v) = t.strip_prefix("script_entry=") {
+                let parts: Vec<&str> = v.splitn(3, '|').collect();
+                if parts.len() == 3 {
+                    let pkg = parts[0].trim().to_string();
+                    let sid = parts[1].trim().to_string();
+                    let cls = parts[2].trim().to_string();
+                    if !pkg.is_empty() && !sid.is_empty() {
+                        let entry = pkg_map.entry(pkg).or_default();
+                        entry.scripts.push(serde_json::json!({
+                            "script_id": sid,
+                            "class_name": cls,
+                        }));
+                    }
+                }
+            }
+        }
+
+        let configured_packages: Vec<serde_json::Value> = pkg_map
+            .into_iter()
+            .filter(|(_, info)| info.rules_total > 0 || !info.scripts.is_empty())
+            .map(|(pkg, info)| {
+                serde_json::json!({
+                    "package_name": pkg,
+                    "rules_total": info.rules_total,
+                    "rules_enabled": info.rules_enabled,
+                    "scripts": info.scripts,
+                })
+            })
+            .collect();
+
+        let installed_apps: Vec<serde_json::Value> =
+            match timeout(Duration::from_secs(3), self.get_cached_apps(false)).await {
+                Ok(Ok((pkgs, labeled))) => {
+                    if !labeled.is_empty() {
+                        let mut sorted: Vec<AppEntry> = labeled
+                            .into_iter()
+                            .filter(|a| a.package != "com.minharness.app")
+                            .collect();
+                        sorted.sort_by(|a, b| {
+                            a.label
+                                .to_lowercase()
+                                .cmp(&b.label.to_lowercase())
+                                .then_with(|| a.package.cmp(&b.package))
+                        });
+                        sorted.dedup_by(|a, b| a.package == b.package);
+                        sorted
+                            .into_iter()
+                            .take(150)
+                            .map(|a| {
+                                serde_json::json!({
+                                    "package": a.package,
+                                    "label": a.label,
+                                })
+                            })
+                            .collect()
+                    } else {
+                        let mut sorted: Vec<String> = pkgs
+                            .into_iter()
+                            .filter(|p| p != "com.minharness.app")
+                            .collect();
+                        sorted.sort();
+                        sorted.dedup();
+                        sorted
+                            .into_iter()
+                            .take(150)
+                            .map(|p| {
+                                serde_json::json!({
+                                    "package": p,
+                                    "label": p,
+                                })
+                            })
+                            .collect()
+                    }
+                }
+                _ => Vec::new(),
+            };
+
+        let root_ready = root_uid == "0";
+        Ok(serde_json::json!({
+            "ok": true,
+            "root_ready": root_ready,
+            "root_manager": root_manager,
+            "zygisk_detected": zygisk_detected,
+            "lsposed_installed": lsposed_installed,
+            "lsposed_active": lsposed_active,
+            "minharness_module_seen": minharness_module_seen,
+            "sdk_ready": sdk_ready,
+            "sdk_dir": sdk_dir,
+            "foreground_package": foreground_package,
+            "configured_packages": configured_packages,
+            "installed_apps": installed_apps,
+            "raw_report": clip_utf8_output(&raw, 4000),
+        }))
+    }
+
+    async fn pilot_analyze_apk(&self, package_name: &str, req: &ApkAnalyzeRequest) -> Result<String> {
+        let pkg = validate_package_name(package_name)?;
+        let pm_out = self
+            .exec_text_timeout(
+                &format!("pm path {} 2>/dev/null | head -n 1 | cut -d: -f2", shell_single_quote(&pkg)),
+                false,
+                10,
+            )
+            .await?;
+        let apk_path = pm_out.trim().to_string();
+        if apk_path.is_empty() {
+            return Err(anyhow!("package '{}' not found or has no APK path", pkg));
+        }
+        let apk_bytes = self.read_device_file(&apk_path).await?;
+        let req_clone = req.clone();
+        let report = tokio::task::spawn_blocking(move || analyze_apk_bytes(&apk_bytes, &req_clone))
+            .await
+            .map_err(|e| anyhow!("APK analyzer task failed: {}", e))??;
+        Ok(clip_utf8_output(&report, 11000))
+    }
+
+    async fn pilot_rules_manage(
+        &self,
+        operation: &str,
+        package_name: &str,
+        rule_json: Option<&str>,
+        rule_id: Option<&str>,
+        enabled: Option<bool>,
+        restart_target: bool,
+    ) -> Result<serde_json::Value> {
+        let pkg = validate_package_name(package_name)?;
+        let op = operation.trim().to_ascii_lowercase();
+        let canonical = format!("{}/rules/{}.json", PILOT_ROOT_DIR, pkg);
+        let existing_raw = self
+            .exec_text_timeout(
+                &format!("cat {} 2>/dev/null || true", shell_single_quote(&canonical)),
+                true,
+                8,
+            )
+            .await
+            .unwrap_or_default();
+
+        let mut pkg_rules: PilotPackageRules = if existing_raw.trim().is_empty() {
+            PilotPackageRules {
+                package_name: pkg.clone(),
+                rules: Vec::new(),
+            }
+        } else {
+            serde_json::from_str(&existing_raw).unwrap_or_else(|_| PilotPackageRules {
+                package_name: pkg.clone(),
+                rules: Vec::new(),
+            })
+        };
+        pkg_rules.package_name = pkg.clone();
+
+        let mut sync_out = String::new();
+        match op.as_str() {
+            "list" => {}
+            "upsert" => {
+                let raw_rule = rule_json
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("pilot_rules(operation='upsert') requires 'rule_json'"))?;
+                let parsed: PilotRule = serde_json::from_str(raw_rule)
+                    .with_context(|| "invalid PilotRule JSON")?;
+                let norm = normalize_pilot_rule(parsed)?;
+                if let Some(pos) = pkg_rules.rules.iter().position(|r| r.id == norm.id) {
+                    pkg_rules.rules[pos] = norm;
+                } else {
+                    pkg_rules.rules.push(norm);
+                }
+                let payload = serde_json::to_string_pretty(&pkg_rules)?;
+                let script = build_sync_rules_script(&pkg, &payload)?;
+                sync_out = self.exec_text_timeout(&script, true, 15).await?;
+            }
+            "toggle" => {
+                let rid = validate_pilot_id(
+                    rule_id.ok_or_else(|| anyhow!("toggle requires rule_id"))?,
+                    "rule_id",
+                )?;
+                let target = pkg_rules
+                    .rules
+                    .iter_mut()
+                    .find(|r| r.id == rid)
+                    .ok_or_else(|| anyhow!("rule '{}' not found for {}", rid, pkg))?;
+                target.enabled = enabled.unwrap_or(!target.enabled);
+                let payload = serde_json::to_string_pretty(&pkg_rules)?;
+                let script = build_sync_rules_script(&pkg, &payload)?;
+                sync_out = self.exec_text_timeout(&script, true, 15).await?;
+            }
+            "delete" => {
+                let rid = validate_pilot_id(
+                    rule_id.ok_or_else(|| anyhow!("delete requires rule_id"))?,
+                    "rule_id",
+                )?;
+                let before = pkg_rules.rules.len();
+                pkg_rules.rules.retain(|r| r.id != rid);
+                if pkg_rules.rules.len() == before {
+                    return Err(anyhow!("rule '{}' not found for {}", rid, pkg));
+                }
+                let payload = serde_json::to_string_pretty(&pkg_rules)?;
+                let script = build_sync_rules_script(&pkg, &payload)?;
+                sync_out = self.exec_text_timeout(&script, true, 15).await?;
+            }
+            "clear" => {
+                pkg_rules.rules.clear();
+                let payload = serde_json::to_string_pretty(&pkg_rules)?;
+                let script = build_sync_rules_script(&pkg, &payload)?;
+                sync_out = self.exec_text_timeout(&script, true, 15).await?;
+            }
+            other => {
+                return Err(anyhow!(
+                    "unsupported pilot_rules operation '{}' (expected list, upsert, toggle, delete, or clear)",
+                    other
+                ));
+            }
+        }
+
+        if restart_target && op != "list" {
+            let pkg_q = shell_single_quote(&pkg);
+            let _ = self
+                .exec_text_timeout(
+                    &format!(
+                        "am force-stop {p} >/dev/null 2>&1 || true; sleep 0.3; monkey -p {p} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true",
+                        p = pkg_q
+                    ),
+                    true,
+                    12,
+                )
+                .await;
+        }
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "package_name": pkg,
+            "operation": op,
+            "rules": pkg_rules.rules,
+            "sync_output": sync_out.trim(),
+            "restarted": restart_target && op != "list"
+        }))
+    }
+
+    async fn pilot_deploy_script(
+        &self,
+        package_name: &str,
+        script_id: &str,
+        class_name: Option<&str>,
+        java_source: &str,
+        restart_target: bool,
+    ) -> Result<String> {
+        let cls = class_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("com.minharness.pilot.PilotScript");
+        let cmd = build_deploy_script_cmd(
+            self.dev_sdk_dir(),
+            package_name,
+            script_id,
+            cls,
+            java_source,
+        )?;
+        let out = self
+            .exec_text_timeout(&cmd, true, self.dev_build_timeout_secs())
+            .await?;
+        if restart_target {
+            let pkg = validate_package_name(package_name)?;
+            let pkg_q = shell_single_quote(&pkg);
+            let _ = self
+                .exec_text_timeout(
+                    &format!(
+                        "am force-stop {p} >/dev/null 2>&1 || true; sleep 0.3; monkey -p {p} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true",
+                        p = pkg_q
+                    ),
+                    true,
+                    12,
+                )
+                .await;
+        }
+        Ok(clip_utf8_output(&out, 6000))
+    }
+
+    async fn pilot_read_logs(&self, package_name: &str, lines: u32) -> Result<String> {
+        let script = build_read_pilot_logs_script(package_name, lines)?;
+        let out = self.exec_text_timeout(&script, true, 12).await?;
+        Ok(clip_utf8_output(&out, 8500))
+    }
+
+    async fn pilot_scripts_manage(
+        &self,
+        operation: &str,
+        package_name: &str,
+        script_id: Option<&str>,
+        restart_target: bool,
+    ) -> Result<serde_json::Value> {
+        let pkg = validate_package_name(package_name)?;
+        let op = operation.trim().to_ascii_lowercase();
+        let script = build_manage_scripts_script(&op, &pkg, script_id)?;
+        let out = self.exec_text_timeout(&script, true, 15).await?;
+
+        let mut scripts = Vec::new();
+        if op == "list" {
+            for line in out.lines() {
+                let t = line.trim();
+                if let Some(v) = t.strip_prefix("script=") {
+                    let parts: Vec<&str> = v.splitn(3, '|').collect();
+                    if parts.len() == 3 {
+                        scripts.push(serde_json::json!({
+                            "script_id": parts[0].trim(),
+                            "class_name": parts[1].trim(),
+                            "synced": parts[2].trim() == "1",
+                        }));
+                    }
+                }
+            }
+        }
+
+        if restart_target && op != "list" {
+            let pkg_q = shell_single_quote(&pkg);
+            let _ = self
+                .exec_text_timeout(
+                    &format!(
+                        "am force-stop {p} >/dev/null 2>&1 || true; sleep 0.3; monkey -p {p} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true",
+                        p = pkg_q
+                    ),
+                    true,
+                    12,
+                )
+                .await;
+        }
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "package_name": pkg,
+            "operation": op,
+            "scripts": scripts,
+            "output": out.trim(),
+            "restarted": restart_target && op != "list"
+        }))
+    }
+
+    async fn pilot_cleanup_package(
+        &self,
+        package_name: &str,
+        force_stop: bool,
+    ) -> Result<serde_json::Value> {
+        let pkg = validate_package_name(package_name)?;
+        let script = build_cleanup_package_script(&pkg, force_stop)?;
+        let out = self.exec_text_timeout(&script, true, 15).await?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "package_name": pkg,
+            "force_stopped": force_stop,
+            "output": out.trim(),
+        }))
+    }
+}
+
+impl ShellDeviceBackend {
+    async fn write_hid_packet(&self, dev_path: &str, report: &[u8]) -> Result<()> {
+        if self.cfg.transport == TransportMode::Local {
+            if let Ok(()) = write_hid_report_nonblock(dev_path, report, 350) {
+                return Ok(());
+            }
+        }
+        let cmd = build_hid_shell_write_cmd(dev_path, report);
+        self.exec_text_timeout(&cmd, true, 5).await?;
+        Ok(())
+    }
+
+    async fn resolve_hid_mouse_device(&self) -> Result<String> {
+        let probe = self
+            .exec_text_timeout(
+                "if [ -e /dev/hidg1 ]; then echo /dev/hidg1; elif [ -e /dev/hidg0 ]; then echo /dev/hidg0; fi",
+                true,
+                5,
+            )
+            .await?;
+        let dev = probe.trim().to_string();
+        if dev.is_empty() {
+            return Err(anyhow!(
+                "no /dev/hidg* mouse device found (enable USB HID gadget profile first)"
+            ));
+        }
+        Ok(dev)
     }
 }
 

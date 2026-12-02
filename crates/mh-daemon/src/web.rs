@@ -15,7 +15,9 @@ use axum::{
     Json, Router,
 };
 use futures_util::{stream, SinkExt, Stream, StreamExt};
-use mh_android::{DeviceBackend, KillSwitchHub};
+use mh_android::{
+    dex_analyzer::ApkAnalyzeRequest, DeviceBackend, GuiAction, KillSwitchHub,
+};
 use mh_core::{
     events::{HarnessEvent, TimestampedEvent},
     AgentRunner, ApprovalBroker, ApprovalOutcome, RunOptions, SaveSkillInput, SkillCultivator,
@@ -58,6 +60,7 @@ pub struct WebState {
     pub daemon_binary: String,
     pub daemon_binary_size: u64,
     pub daemon_binary_mtime_ms: u64,
+    pub running_bind: String,
     last_session_id: RwLock<Option<String>>,
     active_task: Mutex<Option<ActiveTask>>,
 }
@@ -99,6 +102,7 @@ impl WebState {
         let (events_tx, _) = broadcast::channel(512);
         let (daemon_pid, daemon_binary, daemon_binary_size, daemon_binary_mtime_ms) =
             capture_binary_identity();
+        let running_bind = cfg.server.bind.clone();
         Arc::new(Self {
             cfg: RwLock::new(cfg),
             config_path,
@@ -113,6 +117,7 @@ impl WebState {
             daemon_binary,
             daemon_binary_size,
             daemon_binary_mtime_ms,
+            running_bind,
             last_session_id: RwLock::new(None),
             active_task: Mutex::new(None),
         })
@@ -141,6 +146,19 @@ pub fn router(state: Arc<WebState>) -> Router {
         )
         .route("/api/vdisplay/screenshot", get(vdisplay_screenshot_handler))
         .route("/api/forensics", get(forensics_handler))
+        .route("/api/kvm/status", get(kvm_status_handler))
+        .route("/api/kvm/gadget", post(kvm_gadget_handler))
+        .route("/api/kvm/iso", post(kvm_iso_handler))
+        .route("/api/kvm/hid", post(kvm_hid_handler))
+        .route("/api/kvm/camera", get(kvm_camera_handler))
+        .route("/api/pilot/status", get(pilot_status_handler))
+        .route("/api/pilot/analyze", post(pilot_analyze_handler))
+        .route("/api/pilot/rules/:pkg", get(pilot_get_rules_handler))
+        .route("/api/pilot/rules", post(pilot_manage_rules_handler))
+        .route("/api/pilot/scripts", post(pilot_manage_scripts_handler))
+        .route("/api/pilot/script", post(pilot_deploy_script_handler))
+        .route("/api/pilot/cleanup", post(pilot_cleanup_handler))
+        .route("/api/pilot/logs/:pkg", get(pilot_logs_handler))
         .route("/api/mcp/info", get(mcp_info_handler))
         .route("/mcp", post(crate::mcp::mcp_http_handler))
         .route("/api/observe", get(observe_handler))
@@ -207,7 +225,8 @@ async fn auth_middleware(
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
     {
-        if !is_allowed_local_origin(origin) {
+        let allow_lan = st.running_bind.starts_with("0.0.0.0:") || st.running_bind.starts_with("[::]:");
+        if !is_allowed_local_origin(origin, allow_lan) {
             warn!(origin = %origin, "rejected cross-origin request to MinHarness daemon");
             return (
                 StatusCode::FORBIDDEN,
@@ -238,13 +257,25 @@ async fn auth_middleware(
     next.run(req).await
 }
 
-fn is_allowed_local_origin(origin: &str) -> bool {
+fn is_allowed_local_origin(origin: &str, allow_lan: bool) -> bool {
     let lower = origin.trim().to_ascii_lowercase();
-    lower.starts_with("http://127.0.0.1")
+    if lower.starts_with("http://127.0.0.1")
         || lower.starts_with("http://localhost")
         || lower.starts_with("https://127.0.0.1")
         || lower.starts_with("https://localhost")
         || lower.starts_with("http://[::1]")
+    {
+        return true;
+    }
+    if allow_lan {
+        if let Some(rest) = lower.strip_prefix("http://").or_else(|| lower.strip_prefix("https://")) {
+            let host = rest.split([':', '/']).next().unwrap_or("");
+            if let Ok(std::net::IpAddr::V4(v4)) = host.parse::<std::net::IpAddr>() {
+                return v4.is_private() || v4.is_loopback();
+            }
+        }
+    }
+    false
 }
 
 fn extract_request_token(req: &Request) -> Option<String> {
@@ -409,8 +440,16 @@ async fn forensics_handler(
 
 async fn mcp_info_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
     let cfg = st.cfg.read().await;
-    let bind = cfg.server.bind.clone();
-    let endpoint = format!("http://{}/mcp", bind);
+    let running_bind = st.running_bind.clone();
+    let (host, port) = crate::config::parse_bind_host_port(&running_bind);
+    let connect_host = if host == "0.0.0.0" || host == "::" {
+        "127.0.0.1".to_string()
+    } else if host.contains(':') {
+        format!("[{}]", host)
+    } else {
+        host
+    };
+    let endpoint = format!("http://{}:{}/mcp", connect_host, port);
     let tools_count = crate::mcp::mcp_tool_definitions().len();
     let snippet = serde_json::json!({
         "mcpServers": {
@@ -426,13 +465,417 @@ async fn mcp_info_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse 
         "ok": true,
         "protocol_version": "2024-11-05",
         "endpoint": endpoint,
-        "bind": bind,
+        "bind": running_bind,
+        "port": port,
+        "configured_bind": cfg.server.bind,
         "auth_token": st.auth_token,
         "tools_count": tools_count,
-        "adb_forward_cmd": "adb forward tcp:18080 tcp:18080",
+        "adb_forward_cmd": format!("adb forward tcp:{} tcp:{}", port, port),
         "stdio_cmd": "minharness --transport adb mcp",
         "client_config": snippet
     }))
+}
+
+// === L3 Physical AI KVM & LSPilot HTTP APIs ===
+
+async fn kvm_status_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
+    match st.device.kvm_status().await {
+        Ok(val) => (StatusCode::OK, Json(val)),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct KvmGadgetReq {
+    profile: String,
+    #[serde(default)]
+    keep_adb: bool,
+    mouse_mode: Option<String>,
+    iso_path: Option<String>,
+    #[serde(default = "default_true_bool")]
+    cdrom: bool,
+    #[serde(default = "default_true_bool")]
+    read_only: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+async fn kvm_gadget_handler(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<KvmGadgetReq>,
+) -> impl IntoResponse {
+    match st
+        .device
+        .kvm_control_gadget(
+            &req.profile,
+            req.keep_adb,
+            req.mouse_mode.as_deref(),
+            req.iso_path.as_deref(),
+            req.cdrom,
+            req.read_only,
+        )
+        .await
+    {
+        Ok(out) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "output": out })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct KvmIsoReq {
+    operation: String,
+    path: Option<String>,
+    #[serde(default = "default_true_bool")]
+    cdrom: bool,
+    #[serde(default = "default_true_bool")]
+    read_only: bool,
+    size_mb: Option<u32>,
+}
+
+async fn kvm_iso_handler(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<KvmIsoReq>,
+) -> impl IntoResponse {
+    match st
+        .device
+        .kvm_control_iso(
+            &req.operation,
+            req.path.as_deref(),
+            req.cdrom,
+            req.read_only,
+            req.size_mb,
+        )
+        .await
+    {
+        Ok(out) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "output": out })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct KvmHidReq {
+    kind: String,
+    keys: Option<String>,
+    repeat: Option<u32>,
+    interval_ms: Option<u64>,
+    hold_ms: Option<u64>,
+    text: Option<String>,
+    #[serde(default)]
+    press_enter: bool,
+    char_delay_ms: Option<u64>,
+    operation: Option<String>,
+    dx: Option<i16>,
+    dy: Option<i16>,
+    x: Option<u16>,
+    y: Option<u16>,
+    wheel: Option<i8>,
+    button: Option<String>,
+}
+
+async fn kvm_hid_handler(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<KvmHidReq>,
+) -> impl IntoResponse {
+    let action = match req.kind.trim().to_ascii_lowercase().as_str() {
+        "key" => GuiAction::KvmHidKey {
+            keys: req.keys.unwrap_or_default(),
+            repeat: req.repeat,
+            interval_ms: req.interval_ms,
+            hold_ms: req.hold_ms,
+        },
+        "type" => GuiAction::KvmHidType {
+            text: req.text.unwrap_or_default(),
+            press_enter: req.press_enter,
+            char_delay_ms: req.char_delay_ms,
+        },
+        "mouse" => GuiAction::KvmHidMouse {
+            operation: req.operation.unwrap_or_else(|| "click".to_string()),
+            dx: req.dx,
+            dy: req.dy,
+            x: req.x,
+            y: req.y,
+            wheel: req.wheel,
+            button: req.button,
+            repeat: req.repeat,
+            interval_ms: req.interval_ms,
+        },
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": format!("unknown hid kind '{}'", other) })),
+            );
+        }
+    };
+    match st.device.kvm_send_hid(&action).await {
+        Ok(out) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "output": out })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct KvmCameraQuery {
+    lens: Option<String>,
+    quality: Option<u8>,
+}
+
+async fn kvm_camera_handler(
+    State(st): State<Arc<WebState>>,
+    Query(q): Query<KvmCameraQuery>,
+) -> impl IntoResponse {
+    let lens = q.lens.as_deref().unwrap_or("back");
+    let quality = q.quality.unwrap_or(82).clamp(50, 95);
+    match st.device.capture_camera_frame(lens, quality).await {
+        Ok((bytes, mime, _w, _h)) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn pilot_status_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
+    match st.device.pilot_status().await {
+        Ok(val) => (StatusCode::OK, Json(val)),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct PilotAnalyzeReq {
+    package_name: String,
+    #[serde(default = "default_analyze_mode")]
+    mode: String,
+    query: Option<String>,
+    class_name: Option<String>,
+    method_name: Option<String>,
+    limit: Option<usize>,
+}
+
+fn default_analyze_mode() -> String {
+    "summary".to_string()
+}
+
+async fn pilot_analyze_handler(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<PilotAnalyzeReq>,
+) -> impl IntoResponse {
+    let analyze_req = ApkAnalyzeRequest {
+        mode: req.mode,
+        query: req.query,
+        class_name: req.class_name,
+        method_name: req.method_name,
+        limit: req.limit.unwrap_or(30),
+    };
+    match st
+        .device
+        .pilot_analyze_apk(&req.package_name, &analyze_req)
+        .await
+    {
+        Ok(report) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "report": report })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn pilot_get_rules_handler(
+    State(st): State<Arc<WebState>>,
+    Path(pkg): Path<String>,
+) -> impl IntoResponse {
+    match st
+        .device
+        .pilot_rules_manage("list", &pkg, None, None, None, false)
+        .await
+    {
+        Ok(val) => (StatusCode::OK, Json(val)),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct PilotRulesReq {
+    operation: String,
+    package_name: String,
+    rule_json: Option<String>,
+    rule_id: Option<String>,
+    enabled: Option<bool>,
+    #[serde(default)]
+    restart_target: bool,
+}
+
+async fn pilot_manage_rules_handler(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<PilotRulesReq>,
+) -> impl IntoResponse {
+    match st
+        .device
+        .pilot_rules_manage(
+            &req.operation,
+            &req.package_name,
+            req.rule_json.as_deref(),
+            req.rule_id.as_deref(),
+            req.enabled,
+            req.restart_target,
+        )
+        .await
+    {
+        Ok(val) => (StatusCode::OK, Json(val)),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct PilotScriptsManageReq {
+    operation: String,
+    package_name: String,
+    script_id: Option<String>,
+    #[serde(default)]
+    restart_target: bool,
+}
+
+async fn pilot_manage_scripts_handler(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<PilotScriptsManageReq>,
+) -> impl IntoResponse {
+    match st
+        .device
+        .pilot_scripts_manage(
+            &req.operation,
+            &req.package_name,
+            req.script_id.as_deref(),
+            req.restart_target,
+        )
+        .await
+    {
+        Ok(val) => (StatusCode::OK, Json(val)),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct PilotCleanupReq {
+    package_name: String,
+    #[serde(default = "default_true_bool")]
+    force_stop: bool,
+}
+
+async fn pilot_cleanup_handler(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<PilotCleanupReq>,
+) -> impl IntoResponse {
+    match st
+        .device
+        .pilot_cleanup_package(&req.package_name, req.force_stop)
+        .await
+    {
+        Ok(val) => (StatusCode::OK, Json(val)),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct PilotScriptReq {
+    package_name: String,
+    script_id: String,
+    class_name: Option<String>,
+    java_source: String,
+    #[serde(default)]
+    restart_target: bool,
+}
+
+async fn pilot_deploy_script_handler(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<PilotScriptReq>,
+) -> impl IntoResponse {
+    match st
+        .device
+        .pilot_deploy_script(
+            &req.package_name,
+            &req.script_id,
+            req.class_name.as_deref(),
+            &req.java_source,
+            req.restart_target,
+        )
+        .await
+    {
+        Ok(out) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "output": out })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct PilotLogsQuery {
+    lines: Option<u32>,
+}
+
+async fn pilot_logs_handler(
+    State(st): State<Arc<WebState>>,
+    Path(pkg): Path<String>,
+    Query(q): Query<PilotLogsQuery>,
+) -> impl IntoResponse {
+    match st
+        .device
+        .pilot_read_logs(&pkg, q.lines.unwrap_or(100))
+        .await
+    {
+        Ok(log) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "log": log })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
 }
 
 async fn observe_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
@@ -495,7 +938,13 @@ struct StatusResp {
     skills_count: usize,
     codex_auth_detected: bool,
     active_display_id: u32,
+    server_bind: String,
+    server_port: u16,
+    configured_bind: String,
+    configured_port: u16,
     mcp_endpoint: String,
+    kvm_active: bool,
+    kvm_profile_summary: String,
     pending_approvals: Vec<mh_core::PendingApproval>,
 }
 
@@ -522,12 +971,22 @@ async fn status_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
     let pending = st.approvals.list_pending().await;
     let skills_count = st.skills.list_skills().await.map(|v| v.len()).unwrap_or(0);
     let active_display_id = st.device.active_display_id().await;
+    let (kvm_active, kvm_profile_summary) = mh_android::usb_kvm::detect_local_kvm_active();
     let cfg = st.cfg.read().await;
     let active_p = cfg.active_provider();
     let has_cred = active_p
         .map(|p| p.has_credentials())
         .unwrap_or_else(|| !cfg.model.api_key.trim().is_empty());
-    let mcp_endpoint = format!("http://{}/mcp", cfg.server.bind);
+    let (host, running_port) = crate::config::parse_bind_host_port(&st.running_bind);
+    let (_, configured_port) = crate::config::parse_bind_host_port(&cfg.server.bind);
+    let connect_host = if host == "0.0.0.0" || host == "::" {
+        "127.0.0.1".to_string()
+    } else if host.contains(':') {
+        format!("[{}]", host)
+    } else {
+        host
+    };
+    let mcp_endpoint = format!("http://{}:{}/mcp", connect_host, running_port);
 
     Json(StatusResp {
         running,
@@ -557,7 +1016,13 @@ async fn status_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
         skills_count,
         codex_auth_detected: detect_local_codex_auth_path().is_some(),
         active_display_id,
+        server_bind: st.running_bind.clone(),
+        server_port: running_port,
+        configured_bind: cfg.server.bind.clone(),
+        configured_port,
         mcp_endpoint,
+        kvm_active,
+        kvm_profile_summary,
         pending_approvals: pending,
     })
 }
@@ -588,6 +1053,10 @@ struct ConfigView {
     enable_dev_tools: bool,
     dev_sdk_dir: String,
     dev_projects_dir: String,
+    server_bind: String,
+    server_port: u16,
+    running_bind: String,
+    running_port: u16,
 }
 
 async fn get_config_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
@@ -599,6 +1068,8 @@ async fn get_config_handler(State(st): State<Arc<WebState>>) -> impl IntoRespons
     let preview = active_p
         .map(|p| p.masked_key_preview())
         .unwrap_or_default();
+    let (_, server_port) = crate::config::parse_bind_host_port(&cfg.server.bind);
+    let (_, running_port) = crate::config::parse_bind_host_port(&st.running_bind);
 
     Json(serde_json::json!({
         "ok": true,
@@ -627,6 +1098,10 @@ async fn get_config_handler(State(st): State<Arc<WebState>>) -> impl IntoRespons
             enable_dev_tools: cfg.dev.enabled,
             dev_sdk_dir: cfg.dev.sdk_dir.clone(),
             dev_projects_dir: cfg.dev.projects_dir.clone(),
+            server_bind: cfg.server.bind.clone(),
+            server_port,
+            running_bind: st.running_bind.clone(),
+            running_port,
         }
     }))
 }
@@ -654,6 +1129,8 @@ struct UpdateConfigReq {
     enable_dev_tools: Option<bool>,
     dev_sdk_dir: Option<String>,
     dev_projects_dir: Option<String>,
+    server_bind: Option<String>,
+    server_port: Option<u16>,
 }
 
 async fn update_config_handler(
@@ -751,9 +1228,37 @@ async fn update_config_handler(
     if let Some(proj) = req.dev_projects_dir.filter(|s| !s.trim().is_empty()) {
         cfg.dev.projects_dir = proj.trim().to_string();
     }
+    if req.server_bind.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some()
+        || req.server_port.is_some()
+    {
+        match crate::config::validate_server_bind(
+            req.server_bind.as_deref(),
+            req.server_port,
+            &cfg.server.bind,
+        ) {
+            Ok(normalized) => cfg.server.bind = normalized,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+                );
+            }
+        }
+    }
 
+    let (_, server_port) = crate::config::parse_bind_host_port(&cfg.server.bind);
+    let restart_required = cfg.server.bind != st.running_bind;
     match st.persist_config(&cfg).await {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))),
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "server_bind": cfg.server.bind,
+                "server_port": server_port,
+                "running_bind": st.running_bind,
+                "restart_required": restart_required
+            })),
+        ),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "ok": false, "error": err })),
@@ -2464,6 +2969,95 @@ mod tests {
             let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(json["config"]["max_steps"].as_u64(), Some(target as u64));
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn custom_port_validation_mcp_info_and_config_update() {
+        assert_eq!(
+            crate::config::validate_server_bind(None, Some(28080), "127.0.0.1:18080").unwrap(),
+            "127.0.0.1:28080"
+        );
+        assert_eq!(
+            crate::config::validate_server_bind(Some("0.0.0.0:19090"), None, "127.0.0.1:18080").unwrap(),
+            "0.0.0.0:19090"
+        );
+        assert!(crate::config::validate_server_bind(None, Some(80), "127.0.0.1:18080").is_err());
+        assert!(crate::config::validate_server_bind(Some("not_an_ip:18080"), None, "127.0.0.1:18080").is_err());
+
+        let tmp = std::env::temp_dir().join(format!("mh_web_port_{}", uuid::Uuid::new_v4()));
+        let mut cfg = AppConfig::default();
+        cfg.server.bind = "0.0.0.0:24567".to_string();
+        let state = WebState::new(
+            cfg,
+            tmp.join("minharness.toml"),
+            "secret_test_token_123".to_string(),
+            Arc::new(DummyDevice),
+            TrajectoryStore::new(&tmp),
+            SkillStore::new(tmp.join("skills")),
+        );
+        let app = router(state);
+
+        // /api/mcp/info reflects live custom port in endpoint and adb_forward_cmd
+        let mcp_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/mcp/info")
+                    .header(header::AUTHORIZATION, "Bearer secret_test_token_123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mcp_resp.status(), StatusCode::OK);
+        let mcp_bytes = axum::body::to_bytes(mcp_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let mcp_json: serde_json::Value = serde_json::from_slice(&mcp_bytes).unwrap();
+        assert_eq!(mcp_json["port"], 24567);
+        assert_eq!(mcp_json["endpoint"], "http://127.0.0.1:24567/mcp");
+        assert_eq!(mcp_json["adb_forward_cmd"], "adb forward tcp:24567 tcp:24567");
+
+        // Invalid port in POST /api/config -> 400 BAD_REQUEST
+        let bad_cfg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config")
+                    .header(header::AUTHORIZATION, "Bearer secret_test_token_123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"server_port":80}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_cfg.status(), StatusCode::BAD_REQUEST);
+
+        // Valid port update persists to config and marks restart_required
+        let good_cfg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config")
+                    .header(header::AUTHORIZATION, "Bearer secret_test_token_123")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"server_port":29999}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(good_cfg.status(), StatusCode::OK);
+        let good_bytes = axum::body::to_bytes(good_cfg.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let good_json: serde_json::Value = serde_json::from_slice(&good_bytes).unwrap();
+        assert_eq!(good_json["server_port"], 29999);
+        assert_eq!(good_json["server_bind"], "0.0.0.0:29999");
+        assert_eq!(good_json["restart_required"], true);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

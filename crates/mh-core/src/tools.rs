@@ -362,6 +362,188 @@ pub fn build_gui_tools_with_dev(
                 "required": ["command", "purpose"]
             }),
         ));
+        tools.push(tool(
+            "kvm_status",
+            "Probe L3 Physical AI KVM hardware capabilities (kernel CONFIG_USB_CONFIGFS_F_HID & F_MASS_STORAGE, /config/usb_gadget/g1, active /dev/hidg* devices, ISO directory, and Camera2 lenses). Always auto-allowed.",
+            json!({
+                "type": "object",
+                "properties": {}
+            }),
+        ));
+        tools.push(tool(
+            "kvm_usb_gadget",
+            "Configure this phone's USB-C port as a composite physical HID keyboard/mouse and/or USB Mass Storage CD-ROM/flash drive via Linux ConfigFS (/config/usb_gadget/g1) to control an external PC/BIOS/server. Profiles: 'hid', 'hid_storage', 'storage', 'restore'.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "profile": { "type": "string", "enum": ["hid", "hid_storage", "storage", "restore"] },
+                    "keep_adb": { "type": "boolean", "default": false, "description": "Optional: keep ffs.adb alongside HID/storage (default false for clean macOS/BIOS HID enumeration; restore always brings ADB back)." },
+                    "mouse_mode": { "type": "string", "enum": ["rel", "abs"], "default": "rel" },
+                    "iso_path": { "type": "string", "description": "Optional .iso or .img path under /sdcard/Download/MinHarness/isos/ to mount immediately." },
+                    "cdrom": { "type": "boolean", "default": true },
+                    "read_only": { "type": "boolean", "default": true }
+                },
+                "required": ["profile"]
+            }),
+        ));
+        tools.push(tool(
+            "kvm_iso",
+            "Manage bootable ISO/IMG images under /sdcard/Download/MinHarness/isos/ and hot-mount/eject them on the USB Mass Storage LUN ('list', 'mount', 'eject', 'create_img').",
+            json!({
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "enum": ["list", "mount", "eject", "create_img"] },
+                    "path": { "type": "string", "description": "Target .iso or .img path under /sdcard/ or /data/local/tmp/." },
+                    "cdrom": { "type": "boolean", "default": true },
+                    "read_only": { "type": "boolean", "default": true },
+                    "size_mb": { "type": "integer", "minimum": 16, "maximum": 4096, "default": 256 }
+                },
+                "required": ["operation"]
+            }),
+        ));
+        tools.push(tool(
+            "kvm_capture_camera",
+            "Capture a live upright JPEG frame from the phone's physical camera (back/front) to visually observe an external PC monitor, BIOS menu, boot menu, or terminal screen during L3 Physical AI KVM tasks.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "lens": { "type": "string", "enum": ["back", "front"], "default": "back" },
+                    "reason": { "type": "string", "description": "What you are checking on the external screen." },
+                    "quality": { "type": "integer", "minimum": 50, "maximum": 95, "default": 82 }
+                },
+                "required": ["reason"]
+            }),
+        ));
+        tools.push(tool(
+            "kvm_hid_key",
+            "Send physical USB HID keyboard key or shortcut chord (e.g. 'F12', 'DEL', 'ESC', 'ENTER', 'UP', 'DOWN', 'ALT+TAB', 'WIN+R', 'CMD+SPACE', 'CMD+TAB', 'CTRL+CMD+Q', 'CTRL+ALT+DEL') to the connected target host (macOS, Windows, Linux, or BIOS). Supports repeat bursts.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "keys": { "type": "string", "description": "Single key or '+'-separated combo (supports CMD/COMMAND/OPT/CTRL/ALT/SHIFT/WIN)." },
+                    "repeat": { "type": "integer", "minimum": 1, "maximum": 25, "default": 1 },
+                    "interval_ms": { "type": "integer", "minimum": 25, "maximum": 1000, "default": 90 },
+                    "hold_ms": { "type": "integer", "minimum": 15, "maximum": 1000, "default": 45 }
+                },
+                "required": ["keys"]
+            }),
+        ));
+        tools.push(tool(
+            "kvm_hid_type",
+            "Type ASCII text (commands, scripts, URLs, English greetings, or ASCII art) over the physical USB HID keyboard to the connected target host. Note: raw USB HID scancodes support ASCII characters only; use char_delay_ms (e.g. 35-55ms) for natural typewriter pacing.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "press_enter": { "type": "boolean", "default": false },
+                    "char_delay_ms": { "type": "integer", "minimum": 2, "maximum": 120, "default": 10 }
+                },
+                "required": ["text"]
+            }),
+        ));
+        tools.push(tool(
+            "kvm_hid_mouse",
+            "Control physical USB HID mouse on the connected target host: 'move' (relative dx,dy in -127..127), 'click'/'double_click' (left/right/middle), 'scroll' (wheel), 'jiggle' (tiny zero-net-drift keep-awake nudge with optional repeat & interval_ms), or 'abs_move'/'abs_click' (normalized 0..1000 x,y when mouse_mode='abs').",
+            json!({
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "enum": ["move", "click", "double_click", "scroll", "jiggle", "abs_move", "abs_click"] },
+                    "dx": { "type": "integer", "minimum": -127, "maximum": 127 },
+                    "dy": { "type": "integer", "minimum": -127, "maximum": 127 },
+                    "x": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                    "y": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                    "wheel": { "type": "integer", "minimum": -127, "maximum": 127 },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
+                    "repeat": { "type": "integer", "minimum": 1, "maximum": 30, "default": 3, "description": "Number of keep-awake jiggle pulses when operation='jiggle'." },
+                    "interval_ms": { "type": "integer", "minimum": 250, "maximum": 5000, "default": 600, "description": "Delay between jiggle pulses in ms." }
+                },
+                "required": ["operation"]
+            }),
+        ));
+        tools.push(tool(
+            "pilot_status",
+            "Probe Root/Zygisk/LSPosed activation status, MinHarness module activity, on-device DEX compiler SDK readiness, foreground package, and all apps with active LSPilot rules or dynamic .dex scripts.",
+            json!({
+                "type": "object",
+                "properties": {}
+            }),
+        ));
+        tools.push(tool(
+            "pilot_analyze_apk",
+            "Pure-Rust LSPilot static analyzer for any installed Android APK (reads AndroidManifest, classes*.dex, resources.arsc without external jadx). Modes: 'summary', 'search_classes', 'search_methods', 'search_strings' (finds const-string cross-references), 'inspect_class', 'disassemble_method' (Dalvik bytecode), 'resources'.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "package_name": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["summary", "search_classes", "search_methods", "search_strings", "inspect_class", "disassemble_method", "resources"], "default": "summary" },
+                    "query": { "type": "string" },
+                    "class_name": { "type": "string" },
+                    "method_name": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 30 }
+                },
+                "required": ["package_name"]
+            }),
+        ));
+        tools.push(tool(
+            "pilot_rules",
+            "Manage zero-recompile declarative LSPosed Hook rules for MinHarness's built-in LSPilot runtime (/data/data/<pkg>/cache/mh_pilot/rules.json). Operations: 'list', 'upsert' (pass rule_json with id/enabled/class_name/method_name/param_types/action[trace|replace_return|modify_args|nop]/value_type/value), 'toggle', 'delete', 'clear'.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "enum": ["list", "upsert", "toggle", "delete", "clear"] },
+                    "package_name": { "type": "string" },
+                    "rule_json": { "type": "string", "description": "JSON object matching PilotRule schema for 'upsert'." },
+                    "rule_id": { "type": "string" },
+                    "enabled": { "type": "boolean" },
+                    "restart_target": { "type": "boolean", "default": false }
+                },
+                "required": ["operation", "package_name"]
+            }),
+        ));
+        tools.push(tool(
+            "pilot_scripts",
+            "List, delete, or clear hot-deployed dynamic .dex scripts under /data/data/<pkg>/cache/mh_pilot/scripts/ and canonical storage.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "enum": ["list", "delete", "clear"] },
+                    "package_name": { "type": "string" },
+                    "script_id": { "type": "string", "description": "Required when operation='delete'." },
+                    "restart_target": { "type": "boolean", "default": false }
+                },
+                "required": ["operation", "package_name"]
+            }),
+        ));
+        tools.push(tool(
+            "pilot_read_logs",
+            "Read runtime hook trace output from /data/data/<pkg>/cache/mh_pilot/pilot.log and MinHarness LSPosed module logs.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "package_name": { "type": "string" },
+                    "lines": { "type": "integer", "minimum": 10, "maximum": 400, "default": 100 }
+                },
+                "required": ["package_name"]
+            }),
+        ));
+    }
+
+    if include_shell || enable_dev_tools {
+        tools.push(tool(
+            "pilot_deploy_script",
+            "Compile a single Java hook class on-device via ecj+d8 directly to a standalone .dex (zero APK rebuild/reinstall) and deploy it to /data/data/<pkg>/cache/mh_pilot/scripts/ for InMemoryDexClassLoader execution. Class must have public void init(XC_LoadPackage.LoadPackageParam, java.util.function.Consumer<String>).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "package_name": { "type": "string" },
+                    "script_id": { "type": "string", "description": "Short ASCII slug (2..48 chars)." },
+                    "class_name": { "type": "string", "default": "com.minharness.pilot.PilotScript" },
+                    "java_source": { "type": "string" },
+                    "restart_target": { "type": "boolean", "default": false }
+                },
+                "required": ["package_name", "script_id", "java_source"]
+            }),
+        ));
     }
 
     if enable_skills {
@@ -923,6 +1105,110 @@ pub fn parse_tool_call(name: &str, raw_args: &str) -> Result<GuiAction> {
                 .and_then(|x| x.as_str())
                 .map(String::from),
             sample_secs: get_u32("sample_secs"),
+        }),
+        "kvm_status" => Ok(GuiAction::KvmStatus),
+        "kvm_usb_gadget" => Ok(GuiAction::KvmUsbGadget {
+            profile: get_str("profile")?,
+            keep_adb: v.get("keep_adb").and_then(|x| x.as_bool()).unwrap_or(false),
+            mouse_mode: v.get("mouse_mode").and_then(|x| x.as_str()).map(String::from),
+            iso_path: v.get("iso_path").and_then(|x| x.as_str()).map(String::from),
+            cdrom: v.get("cdrom").and_then(|x| x.as_bool()).unwrap_or(true),
+            read_only: v.get("read_only").and_then(|x| x.as_bool()).unwrap_or(true),
+        }),
+        "kvm_iso" => Ok(GuiAction::KvmIso {
+            operation: get_str("operation")?,
+            path: v.get("path").and_then(|x| x.as_str()).map(String::from),
+            cdrom: v.get("cdrom").and_then(|x| x.as_bool()).unwrap_or(true),
+            read_only: v.get("read_only").and_then(|x| x.as_bool()).unwrap_or(true),
+            size_mb: get_u32("size_mb"),
+        }),
+        "kvm_capture_camera" => Ok(GuiAction::KvmCaptureCamera {
+            lens: v
+                .get("lens")
+                .and_then(|x| x.as_str())
+                .unwrap_or("back")
+                .to_string(),
+            reason: v
+                .get("reason")
+                .and_then(|x| x.as_str())
+                .unwrap_or("observe external screen")
+                .to_string(),
+            quality: v
+                .get("quality")
+                .and_then(|x| x.as_u64())
+                .map(|n| n.clamp(50, 95) as u8),
+        }),
+        "kvm_hid_key" => Ok(GuiAction::KvmHidKey {
+            keys: get_str("keys")?,
+            repeat: get_u32("repeat"),
+            interval_ms: v.get("interval_ms").and_then(|x| x.as_u64()),
+            hold_ms: v.get("hold_ms").and_then(|x| x.as_u64()),
+        }),
+        "kvm_hid_type" => Ok(GuiAction::KvmHidType {
+            text: get_str("text")?,
+            press_enter: v
+                .get("press_enter")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            char_delay_ms: v.get("char_delay_ms").and_then(|x| x.as_u64()),
+        }),
+        "kvm_hid_mouse" => Ok(GuiAction::KvmHidMouse {
+            operation: get_str("operation")?,
+            dx: v.get("dx").and_then(|x| x.as_i64()).map(|n| n.clamp(-127, 127) as i16),
+            dy: v.get("dy").and_then(|x| x.as_i64()).map(|n| n.clamp(-127, 127) as i16),
+            x: get_u16("x"),
+            y: get_u16("y"),
+            wheel: v.get("wheel").and_then(|x| x.as_i64()).map(|n| n.clamp(-127, 127) as i8),
+            button: v.get("button").and_then(|x| x.as_str()).map(String::from),
+            repeat: get_u32("repeat"),
+            interval_ms: v.get("interval_ms").and_then(|x| x.as_u64()),
+        }),
+        "pilot_status" => Ok(GuiAction::PilotStatus),
+        "pilot_analyze_apk" => Ok(GuiAction::PilotAnalyzeApk {
+            package_name: get_str("package_name")?,
+            mode: v
+                .get("mode")
+                .and_then(|x| x.as_str())
+                .unwrap_or("summary")
+                .to_string(),
+            query: v.get("query").and_then(|x| x.as_str()).map(String::from),
+            class_name: v.get("class_name").and_then(|x| x.as_str()).map(String::from),
+            method_name: v.get("method_name").and_then(|x| x.as_str()).map(String::from),
+            limit: v.get("limit").and_then(|x| x.as_u64()).map(|n| n as usize),
+        }),
+        "pilot_rules" => Ok(GuiAction::PilotRules {
+            operation: get_str("operation")?,
+            package_name: get_str("package_name")?,
+            rule_json: v.get("rule_json").and_then(|x| x.as_str()).map(String::from),
+            rule_id: v.get("rule_id").and_then(|x| x.as_str()).map(String::from),
+            enabled: v.get("enabled").and_then(|x| x.as_bool()),
+            restart_target: v
+                .get("restart_target")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+        }),
+        "pilot_scripts" => Ok(GuiAction::PilotScripts {
+            operation: get_str("operation")?,
+            package_name: get_str("package_name")?,
+            script_id: v.get("script_id").and_then(|x| x.as_str()).map(String::from),
+            restart_target: v
+                .get("restart_target")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+        }),
+        "pilot_deploy_script" => Ok(GuiAction::PilotDeployScript {
+            package_name: get_str("package_name")?,
+            script_id: get_str("script_id")?,
+            class_name: v.get("class_name").and_then(|x| x.as_str()).map(String::from),
+            java_source: get_str("java_source")?,
+            restart_target: v
+                .get("restart_target")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+        }),
+        "pilot_read_logs" => Ok(GuiAction::PilotReadLogs {
+            package_name: get_str("package_name")?,
+            lines: get_u32("lines"),
         }),
         other => Err(anyhow!("unknown tool '{}'", other)),
     }

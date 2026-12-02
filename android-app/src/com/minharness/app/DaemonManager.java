@@ -1,6 +1,7 @@
 package com.minharness.app;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.File;
@@ -11,11 +12,142 @@ import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public final class DaemonManager {
-    public static final String BIND_ADDR = "127.0.0.1:18080";
-    public static final String BASE_URL = "http://" + BIND_ADDR;
+    public static final String DEFAULT_HOST = "127.0.0.1";
+    public static final int DEFAULT_PORT = 18080;
+    public static final int MIN_PORT = 1024;
+    public static final int MAX_PORT = 65535;
+    private static final String PREFS_NAME = "minharness_prefs";
+    private static final String KEY_BIND_HOST = "daemon_bind_host";
+    private static final String KEY_PORT = "daemon_port";
     private static final long MAX_LOG_BYTES = 2 * 1024 * 1024; // 2MB log rotation cap
+
+    private static volatile String currentHost = DEFAULT_HOST;
+    private static volatile int currentPort = DEFAULT_PORT;
+    private static volatile boolean initialized = false;
+    private static volatile Boolean mountMasterSupported = null;
+
+    public static synchronized void init(Context ctx) {
+        if (ctx == null) return;
+        SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        if (sp.contains(KEY_PORT) || sp.contains(KEY_BIND_HOST)) {
+            String host = normalizeHost(sp.getString(KEY_BIND_HOST, DEFAULT_HOST));
+            int port = sp.getInt(KEY_PORT, DEFAULT_PORT);
+            if (port < MIN_PORT || port > MAX_PORT) port = DEFAULT_PORT;
+            currentHost = host;
+            currentPort = port;
+            initialized = true;
+            return;
+        }
+        // Fallback: migrate existing bind = "host:port" from minharness.toml if present
+        File cfg = getConfigFile(ctx);
+        if (cfg.exists() && cfg.length() > 0 && cfg.length() < 256 * 1024) {
+            try (FileInputStream fis = new FileInputStream(cfg)) {
+                byte[] data = new byte[(int) cfg.length()];
+                int n = fis.read(data);
+                if (n > 0) {
+                    String toml = new String(data, 0, n, StandardCharsets.UTF_8);
+                    Matcher m = Pattern.compile("(?m)^\\s*bind\\s*=\\s*\"([^\"]+)\"").matcher(toml);
+                    if (m.find()) {
+                        String raw = m.group(1).trim();
+                        int colon = raw.lastIndexOf(':');
+                        if (colon > 0 && colon < raw.length() - 1) {
+                            String h = normalizeHost(raw.substring(0, colon));
+                            int p = Integer.parseInt(raw.substring(colon + 1).trim());
+                            if (p >= MIN_PORT && p <= MAX_PORT) {
+                                currentHost = h;
+                                currentPort = p;
+                                sp.edit().putString(KEY_BIND_HOST, h).putInt(KEY_PORT, p).apply();
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        initialized = true;
+    }
+
+    private static String normalizeHost(String raw) {
+        if (raw == null) return DEFAULT_HOST;
+        String t = raw.trim().replace("[", "").replace("]", "");
+        if ("0.0.0.0".equals(t)) return "0.0.0.0";
+        return DEFAULT_HOST;
+    }
+
+    public static String getBindHost() {
+        return currentHost;
+    }
+
+    public static String getBindHost(Context ctx) {
+        if (!initialized && ctx != null) init(ctx);
+        return currentHost;
+    }
+
+    public static int getPort() {
+        return currentPort;
+    }
+
+    public static int getPort(Context ctx) {
+        if (!initialized && ctx != null) init(ctx);
+        return currentPort;
+    }
+
+    public static String getBindAddr() {
+        return currentHost + ":" + currentPort;
+    }
+
+    public static String getBindAddr(Context ctx) {
+        if (!initialized && ctx != null) init(ctx);
+        return currentHost + ":" + currentPort;
+    }
+
+    /** Always connect locally via loopback even when daemon binds 0.0.0.0 for LAN/ADB access. */
+    public static String getClientBaseUrl() {
+        return "http://127.0.0.1:" + currentPort;
+    }
+
+    public static synchronized void setServerBind(Context ctx, String host, int port) throws Exception {
+        if (port < MIN_PORT || port > MAX_PORT) {
+            throw new IllegalArgumentException("端口必须在 " + MIN_PORT + " ~ " + MAX_PORT + " 之间");
+        }
+        String cleanHost = normalizeHost(host);
+        if (ctx != null) {
+            SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            sp.edit().putString(KEY_BIND_HOST, cleanHost).putInt(KEY_PORT, port).apply();
+            updateBindInToml(ctx, cleanHost + ":" + port);
+        }
+        currentHost = cleanHost;
+        currentPort = port;
+        initialized = true;
+    }
+
+    private static void updateBindInToml(Context ctx, String bindAddr) {
+        File cfg = getConfigFile(ctx);
+        if (!cfg.exists() || cfg.length() > 512 * 1024) return;
+        try (FileInputStream fis = new FileInputStream(cfg)) {
+            byte[] buf = new byte[(int) cfg.length()];
+            int n = fis.read(buf);
+            if (n <= 0) return;
+            String text = new String(buf, 0, n, StandardCharsets.UTF_8);
+            String updated;
+            Matcher m = Pattern.compile("(?m)^(\\s*bind\\s*=\\s*)\"[^\"]*\"").matcher(text);
+            if (m.find()) {
+                updated = m.replaceFirst("$1\"" + Matcher.quoteReplacement(bindAddr) + "\"");
+            } else if (text.contains("[server]")) {
+                updated = text.replace("[server]", "[server]\nbind = \"" + bindAddr + "\"");
+            } else {
+                updated = text + "\n[server]\nbind = \"" + bindAddr + "\"\n";
+            }
+            try (FileOutputStream fos = new FileOutputStream(cfg)) {
+                fos.write(updated.getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception ignored) {
+        }
+    }
 
     public static File getConfigFile(Context ctx) {
         return new File(ctx.getFilesDir(), "minharness.toml");
@@ -119,6 +251,7 @@ public final class DaemonManager {
     }
 
     public static void ensureDefaultConfig(Context ctx) throws Exception {
+        init(ctx);
         File cfg = getConfigFile(ctx);
         if (cfg.exists() && cfg.length() > 10) {
             return;
@@ -158,7 +291,7 @@ public final class DaemonManager {
             "full_auto_protect_payments = true\n" +
             "extra_sensitive_keywords = []\n\n" +
             "[server]\n" +
-            "bind = \"" + BIND_ADDR + "\"\n\n" +
+            "bind = \"" + getBindAddr(ctx) + "\"\n\n" +
             "[dev]\n" +
             "enabled = true\n" +
             "sdk_dir = \"/data/local/tmp/mh-sdk\"\n" +
@@ -204,7 +337,8 @@ public final class DaemonManager {
             log.renameTo(oldLog);
         }
 
-        // Stop any previous instance cleanly (including KSU module `minharness` binary if conflicting on port 18080)
+        // Stop any previous instance cleanly (including KSU module `minharness` binary if conflicting on port)
+        String bindAddr = getBindAddr(ctx);
         String cmd =
             "if [ -f " + q(pid.getAbsolutePath()) + " ]; then kill $(cat " + q(pid.getAbsolutePath()) + ") 2>/dev/null || true; fi; " +
             "killall libminharness.so 2>/dev/null || true; " +
@@ -215,7 +349,7 @@ public final class DaemonManager {
             "echo '=== MinHarness daemon launch ===' >> " + q(log.getAbsolutePath()) + "; " +
             "MH_TRANSPORT=local MH_DATA_DIR=" + q(traj.getAbsolutePath()) + " " +
             "nohup " + q(bin.getAbsolutePath()) + " --config " + q(cfg.getAbsolutePath()) +
-            " --transport local serve --bind " + BIND_ADDR +
+            " --transport local serve --bind " + q(bindAddr) +
             " --auth-token-file " + q(tokFile.getAbsolutePath()) +
             " >> " + q(log.getAbsolutePath()) + " 2>&1 </dev/null & " +
             "PID=$!; echo $PID > " + q(pid.getAbsolutePath()) + "; " +
@@ -263,8 +397,28 @@ public final class DaemonManager {
         }
     }
 
+    private static synchronized boolean supportsMountMaster() {
+        if (mountMasterSupported != null) {
+            return mountMasterSupported;
+        }
+        try {
+            String out = execSuArgs(new String[]{"su", "-M", "-c", "id -u"}, 5).trim();
+            mountMasterSupported = "0".equals(out);
+        } catch (Exception e) {
+            mountMasterSupported = false;
+        }
+        return mountMasterSupported;
+    }
+
     public static String execSu(String command) throws Exception {
-        Process proc = new ProcessBuilder("su", "-c", command)
+        String[] args = supportsMountMaster()
+            ? new String[]{"su", "-M", "-c", command}
+            : new String[]{"su", "-c", command};
+        return execSuArgs(args, 15);
+    }
+
+    private static String execSuArgs(String[] args, int timeoutSecs) throws Exception {
+        Process proc = new ProcessBuilder(args)
             .redirectErrorStream(true)
             .start();
         StringBuilder sb = new StringBuilder();
@@ -278,10 +432,10 @@ public final class DaemonManager {
             }
         });
         reader.start();
-        boolean finished = proc.waitFor(15, TimeUnit.SECONDS);
+        boolean finished = proc.waitFor(timeoutSecs, TimeUnit.SECONDS);
         if (!finished) {
             proc.destroyForcibly();
-            throw new IllegalStateException("su 命令执行超时（15秒），请检查 KernelSU 超级用户授权");
+            throw new IllegalStateException("su 命令执行超时（" + timeoutSecs + "秒），请检查 KernelSU 超级用户授权");
         }
         reader.join(1000);
         int code = proc.exitValue();

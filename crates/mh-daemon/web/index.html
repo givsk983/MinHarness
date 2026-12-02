@@ -156,6 +156,8 @@
     <button class="secondary" onclick="openProvidersModal()">🤖 AI 接入</button>
     <button class="purple" onclick="openSkillsModal()">🌱 Skill 工坊 <span id="skill-count-badge"></span></button>
     <button class="secondary" onclick="openVDisplayModal()">🖥️ 虚拟屏</button>
+    <button class="secondary" onclick="openKvmModal()">⌨️ 物理KVM</button>
+    <button class="secondary" onclick="openPilotModal()">🧬 LSPilot</button>
     <button class="secondary" onclick="openForensicsModal()">⚡ 功耗帧率</button>
     <button class="secondary" onclick="openMcpModal()">🔌 MCP</button>
     <button class="secondary" onclick="observeNow()">👁️ 观察屏幕</button>
@@ -420,6 +422,10 @@
 <div class="modal-backdrop" id="settings-modal">
   <div class="modal">
     <h3 style="margin-top:0;">⚙️ MinHarness 系统配置</h3>
+    <div class="split-2">
+      <div class="field"><label>自定义服务端口（1024–65535，保存后重启引擎生效）</label><input id="cfg-port" type="number" min="1024" max="65535" placeholder="18080" /></div>
+      <div class="field"><label>监听地址（127.0.0.1 仅本机 / 0.0.0.0 局域网）</label><input id="cfg-bind" placeholder="127.0.0.1:18080" /></div>
+    </div>
     <div class="field"><label>GitHub 下载镜像前缀（可选，如 https://gh-proxy.com）</label><input id="cfg-gh-proxy" placeholder="留空直连 GitHub" /></div>
     <div class="field">
       <label>单次任务最大步数（填 0 或留空 = 无限制，不设上限）</label>
@@ -512,6 +518,109 @@
     </div>
     <div class="row" style="justify-content:flex-end;">
       <button class="success sm" onclick="copyMcpConfig()">📋 复制 MCP 配置</button>
+    </div>
+  </div>
+</div>
+
+<!-- L3 Physical AI KVM Modal -->
+<div class="modal-backdrop" id="kvm-modal">
+  <div class="modal wide">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h3 style="margin:0;">⌨️ L3 物理 AI KVM（相机视觉 · USB HID · ISO 镜像库）</h3>
+      <button class="secondary sm" onclick="closeKvmModal()">关闭</button>
+    </div>
+    <div class="muted" id="kvm-status-line" style="margin-bottom:10px;">正在探测 USB Gadget 与内核 HID/Mass Storage 能力...</div>
+    <div class="row" style="margin-bottom:10px;">
+      <button class="sm" onclick="startKvmDemoChat()">👋 让 AI 带我做 30 秒新手体验</button>
+      <button class="success sm" onclick="kvmGadget('hid')">启用 HID 键鼠</button>
+      <button class="sm" onclick="kvmGadget('hid_storage')">启用 HID + ISO 光驱</button>
+      <button class="secondary sm" onclick="kvmGadget('storage')">仅 ISO 光驱</button>
+      <button class="danger sm" onclick="kvmGadget('restore')">恢复正常 USB</button>
+      <button class="secondary sm" onclick="refreshKvmStatus()">🔄 刷新状态</button>
+    </div>
+    <div class="row" style="margin-bottom:10px;">
+      <input id="kvm-iso-path" style="flex:1;min-width:220px;" placeholder="/sdcard/Download/MinHarness/isos/ubuntu.iso" />
+      <button class="secondary sm" onclick="kvmIsoOp('mount')">💿 挂载 ISO</button>
+      <button class="secondary sm" onclick="kvmIsoOp('eject')">⏏️ 弹出</button>
+      <button class="secondary sm" onclick="kvmIsoOp('create_img')">💾 新建 256MB U盘镜像</button>
+    </div>
+    <div class="row" style="margin-bottom:10px;">
+      <button class="secondary sm" onclick="kvmSendKey('F12', 1)">F12</button>
+      <button class="secondary sm" onclick="kvmSendKey('DEL', 1)">Del</button>
+      <button class="secondary sm" onclick="kvmSendKey('ESC', 1)">Esc</button>
+      <button class="secondary sm" onclick="kvmSendKey('ENTER', 1)">Enter</button>
+      <button class="secondary sm" onclick="kvmSendKey('TAB', 1)">Tab</button>
+      <button class="secondary sm" onclick="kvmSendKey('CTRL+ALT+DEL', 1)">Ctrl+Alt+Del</button>
+      <button class="sm" onclick="captureKvmCamera()">📷 抓拍目标屏幕</button>
+    </div>
+    <div class="row" style="margin-bottom:10px;">
+      <input id="kvm-type-input" style="flex:1;" placeholder="输入 ASCII 命令发送到目标主机..." />
+      <button class="sm" onclick="kvmTypeCmd(true)">发送 + 回车</button>
+    </div>
+    <div id="kvm-camera-wrap" style="text-align:center;">
+      <img id="kvm-camera-img" class="thumb" style="display:none;max-width:460px;margin:8px auto;" />
+    </div>
+    <pre id="kvm-raw-out" style="max-height:220px;"></pre>
+  </div>
+</div>
+
+<!-- LSPilot Root AI Co-Pilot & Dynamic Hook Modal -->
+<div class="modal-backdrop" id="pilot-modal">
+  <div class="modal wide">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <h3 style="margin:0;">🧬 LSPilot · Root AI 逆向与动态 Hook 副驾</h3>
+      <button class="secondary sm" onclick="closePilotModal()">关闭</button>
+    </div>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;padding:8px 10px;border-radius:8px;background:var(--panel-2);border:1px solid var(--border);">
+      <div class="muted" id="pilot-status-line" style="flex:1;">正在探测 Root / LSPosed / 端上 DEX SDK 与已挂载 Hook...</div>
+      <button class="secondary sm" onclick="refreshPilotStatus()">🔄 刷新状态</button>
+    </div>
+
+    <div class="row" style="margin-top:0;">
+      <input id="pilot-pkg" list="pilot-app-list" style="flex:1;min-width:210px;" placeholder="目标应用包名，如 com.android.settings" />
+      <datalist id="pilot-app-list"></datalist>
+    </div>
+    <div class="chip-row" id="pilot-quick-pkgs" style="margin-bottom:10px;"></div>
+
+    <div class="muted" style="font-size:12px;margin-bottom:4px;">🤖 让 AI 领航 LSPilot（点击直接开聊）</div>
+    <div class="row" style="margin-top:0;margin-bottom:8px;">
+      <button class="sm" onclick="startPilotAiScenario('check')">🚀 LSPosed 体检 &amp; 验通</button>
+      <button class="sm" onclick="startPilotAiScenario('trace')">🎯 活体界面溯源 &amp; Trace</button>
+      <button class="sm" onclick="startPilotAiScenario('hook')">✨ 对话式动态 Hook 调教</button>
+      <button class="secondary sm" onclick="startPilotAiScenario('doctor')">🩺 日志排障 / 打包独立模块</button>
+    </div>
+
+    <div class="row" style="margin-top:0;margin-bottom:10px;">
+      <button class="danger sm" onclick="pilotCleanupPackage()">🛡️ 一键彻底清空规则与脚本</button>
+      <span class="muted" style="font-size:11px;">同步清除当前应用的全部规则与 .dex 脚本并强停恢复纯净</span>
+    </div>
+
+    <details id="pilot-adv-details">
+      <summary>⚙️ 高级手动分析与 Hook 调试（点击展开）</summary>
+      <div class="row" style="margin-top:8px;">
+        <select id="pilot-mode" style="max-width:170px;">
+          <option value="summary">APK 架构摘要</option>
+          <option value="search_strings">字符串交叉引用</option>
+          <option value="search_classes">搜索类 (classes)</option>
+          <option value="search_methods">搜索方法 (methods)</option>
+          <option value="inspect_class">检视类成员</option>
+          <option value="disassemble_method">反汇编 Dalvik</option>
+          <option value="resources">搜索资源 (ARSC)</option>
+        </select>
+        <input id="pilot-query" style="flex:1;min-width:160px;" placeholder="关键词 / 类名 / 类名#方法名" />
+        <button class="sm" onclick="runPilotAnalyze()">🔍 分析 APK</button>
+      </div>
+      <div class="row" style="margin-bottom:8px;">
+        <button class="secondary sm" onclick="loadPilotRules()">📜 查看规则与脚本</button>
+        <button class="secondary sm" onclick="loadPilotLogs()">📋 查看 Hook 日志</button>
+        <span class="muted" style="font-size:11px;">动态 Hook 需在 LSPosed 管理器中勾选 MinHarness 模块及目标应用作用域</span>
+      </div>
+    </details>
+
+    <pre id="pilot-output" style="max-height:42vh;margin-top:8px;">选择上方包名或点击 AI 领航场景即可开聊；展开高级手动区可运行纯 Rust 离线解析与字节码反汇编。</pre>
+    <div class="row" style="margin-top:8px;">
+      <button class="success sm" onclick="pilotSendOutputToAi('explain')">🤖 让 AI 解读上方结果</button>
+      <button class="secondary sm" onclick="pilotSendOutputToAi('draft_hook')">⚡ 让 AI 基于上方结果生成 Hook</button>
     </div>
   </div>
 </div>
@@ -1486,6 +1595,12 @@ async function openSettings() {
   const r = await apiFetch('/api/config').then(x => x.json());
   if (r.ok && r.config) {
     const c = r.config;
+    if (document.getElementById('cfg-port')) {
+      document.getElementById('cfg-port').value = c.server_port || c.running_port || 18080;
+    }
+    if (document.getElementById('cfg-bind')) {
+      document.getElementById('cfg-bind').value = c.server_bind || c.running_bind || '127.0.0.1:18080';
+    }
     document.getElementById('cfg-gh-proxy').value = c.github_proxy || '';
     const ms = (typeof c.max_steps === 'number' && c.max_steps >= 0) ? c.max_steps : 40;
     const stepsInp = document.getElementById('cfg-steps');
@@ -1521,6 +1636,8 @@ async function saveSettings() {
       parsedSteps = (Number.isFinite(n) && n >= 0) ? n : 0;
     }
   }
+  const portVal = parseInt((document.getElementById('cfg-port')?.value || '').trim(), 10);
+  const bindVal = (document.getElementById('cfg-bind')?.value || '').trim();
   const body = {
     github_proxy: document.getElementById('cfg-gh-proxy').value.trim(),
     max_steps: parsedSteps,
@@ -1530,6 +1647,8 @@ async function saveSettings() {
     capture_screenshots: document.getElementById('cfg-ss').checked,
     enable_volume_killswitch: document.getElementById('cfg-ks').checked,
   };
+  if (bindVal) body.server_bind = bindVal;
+  if (Number.isFinite(portVal) && portVal >= 1024 && portVal <= 65535) body.server_port = portVal;
   const r = await apiFetch('/api/config', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1538,7 +1657,11 @@ async function saveSettings() {
   if (r.ok) {
     closeSettings();
     fetchStatus();
-    alert('配置已保存并立即生效');
+    if (r.restart_required) {
+      alert(`配置已保存（新端口/地址 ${r.server_bind} 将在重启引擎后生效，当前运行于 ${r.running_bind}）`);
+    } else {
+      alert('配置已保存并立即生效');
+    }
   } else {
     alert('保存失败: ' + r.error);
   }
@@ -1659,6 +1782,242 @@ async function copyMcpConfig() {
   if (!txt) return;
   await navigator.clipboard?.writeText(txt);
   alert('已复制 MCP 客户端 JSON 配置到剪贴板');
+}
+
+function openKvmModal() {
+  document.getElementById('kvm-modal').classList.add('open');
+  refreshKvmStatus();
+}
+function closeKvmModal() { document.getElementById('kvm-modal').classList.remove('open'); }
+async function refreshKvmStatus() {
+  const stEl = document.getElementById('kvm-status-line');
+  const outEl = document.getElementById('kvm-raw-out');
+  try {
+    const r = await apiFetch('/api/kvm/status').then(x => x.json());
+    if (r.ok) {
+      stEl.textContent = `f_hid: ${r.f_hid_supported ? '✅支持' : '⚠️未内置'} · f_mass_storage: ${r.f_mass_storage_supported ? '✅支持' : '⚠️未内置'} · KVM: ${r.kvm_active ? '🟡已接管' : '🟢正常默认'} · UDC: ${r.udc_state || '-'} · HID节点: ${(r.hid_devices || []).join(', ') || '未激活'} · ISO: ${r.active_iso || '无'}`;
+      outEl.textContent = r.raw_report || '';
+    } else {
+      stEl.textContent = '探测失败: ' + (r.error || 'unknown');
+    }
+  } catch (e) {
+    stEl.textContent = '探测失败: ' + (e?.message || e);
+  }
+}
+function startKvmDemoChat() {
+  closeKvmModal();
+  const prompt = '我们一起做一个 30 秒 L3 物理 AI KVM 新手体验：先调用 kvm_status 体检并告诉我是否支持 HID、当前 UDC 连接状态；然后用 ask_user 引导我打开空白编辑器并确认光标，经我确认后启用 HID 并以打字机节奏输入一句英文问候，最后自动安全恢复默认 USB 模式并汇报核验后的 UDC 状态。';
+  startTask(prompt);
+}
+async function kvmGadget(profile) {
+  const isoPath = document.getElementById('kvm-iso-path').value.trim();
+  const r = await apiFetch('/api/kvm/gadget', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ profile, keep_adb: false, iso_path: isoPath || null })
+  }).then(x => x.json());
+  document.getElementById('kvm-raw-out').textContent = r.ok ? (r.output || 'OK') : ('失败: ' + r.error);
+  refreshKvmStatus();
+}
+async function kvmIsoOp(operation) {
+  const path = document.getElementById('kvm-iso-path').value.trim();
+  const r = await apiFetch('/api/kvm/iso', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ operation, path: path || null, size_mb: 256 })
+  }).then(x => x.json());
+  document.getElementById('kvm-raw-out').textContent = r.ok ? (r.output || 'OK') : ('失败: ' + r.error);
+  refreshKvmStatus();
+}
+async function kvmSendKey(keys, repeat) {
+  const r = await apiFetch('/api/kvm/hid', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind: 'key', keys, repeat: repeat || 1 })
+  }).then(x => x.json());
+  document.getElementById('kvm-raw-out').textContent = r.ok ? r.output : ('HID失败: ' + r.error);
+}
+async function kvmTypeCmd(pressEnter) {
+  const txt = document.getElementById('kvm-type-input').value;
+  if (!txt) return;
+  const r = await apiFetch('/api/kvm/hid', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind: 'type', text: txt, press_enter: !!pressEnter })
+  }).then(x => x.json());
+  document.getElementById('kvm-raw-out').textContent = r.ok ? r.output : ('HID失败: ' + r.error);
+}
+function captureKvmCamera() {
+  const img = document.getElementById('kvm-camera-img');
+  const tokQ = authToken ? `&token=${encodeURIComponent(authToken)}` : '';
+  img.src = `/api/kvm/camera?lens=back&t=${Date.now()}${tokQ}`;
+  img.onload = () => { img.style.display = 'block'; };
+  img.onerror = () => { img.style.display = 'none'; alert('相机抓拍失败，请检查相机权限与 DeviceBridge'); };
+}
+
+let pilotLastKind = 'raw';
+
+function openPilotModal() {
+  document.getElementById('pilot-modal').classList.add('open');
+  refreshPilotStatus();
+}
+function closePilotModal() { document.getElementById('pilot-modal').classList.remove('open'); }
+function setPilotPkg(pkg) {
+  if (!pkg) return;
+  document.getElementById('pilot-pkg').value = pkg;
+}
+async function refreshPilotStatus() {
+  const stEl = document.getElementById('pilot-status-line');
+  const chipsEl = document.getElementById('pilot-quick-pkgs');
+  const dlEl = document.getElementById('pilot-app-list');
+  const pkgInput = document.getElementById('pilot-pkg');
+  stEl.textContent = '正在探测 Root / LSPosed / 端上 DEX SDK 与已挂载 Hook...';
+  try {
+    const r = await apiFetch('/api/pilot/status').then(x => x.json());
+    if (!r.ok) {
+      stEl.textContent = '探测失败: ' + (r.error || 'unknown');
+      return;
+    }
+    const lspText = (r.lsposed_active && r.minharness_module_seen)
+      ? '✅已激活(模块已加载)'
+      : (r.lsposed_active ? '🟡运行中(需勾作用域)' : (r.lsposed_installed ? '🟡已安装(待激活)' : '⚠️未检测到'));
+    const cfgList = r.configured_packages || [];
+    const apps = r.installed_apps || [];
+    stEl.textContent = `Root: ${r.root_ready ? '✅' : '⚠️'}(${r.root_manager || '-'}) · Zygisk: ${r.zygisk_detected ? '✅' : '⚠️'} · LSPosed: ${lspText} · SDK: ${r.sdk_ready ? '✅就绪' : '⚠️未安装'} · 已挂Hook: ${cfgList.length}个`;
+
+    dlEl.innerHTML = '';
+    const seen = new Set();
+    const addOpt = (pkg, label) => {
+      if (!pkg || seen.has(pkg)) return;
+      seen.add(pkg);
+      const opt = document.createElement('option');
+      opt.value = pkg;
+      opt.label = label && label !== pkg ? `${label} (${pkg})` : pkg;
+      dlEl.appendChild(opt);
+    };
+    cfgList.forEach(c => addOpt(c.package_name, c.package_name));
+    if (r.foreground_package && r.foreground_package !== 'com.minharness.app') {
+      addOpt(r.foreground_package, '前台应用');
+    }
+    apps.forEach(a => addOpt(a.package, a.label));
+
+    chipsEl.innerHTML = '';
+    if (r.foreground_package && r.foreground_package !== 'com.minharness.app') {
+      const fgBtn = document.createElement('span');
+      fgBtn.className = 'chip selected';
+      fgBtn.textContent = `📱 前台: ${r.foreground_package}`;
+      fgBtn.onclick = () => setPilotPkg(r.foreground_package);
+      chipsEl.appendChild(fgBtn);
+    }
+    cfgList.forEach(c => {
+      const scCount = (c.scripts || []).length;
+      const chip = document.createElement('span');
+      chip.className = 'chip';
+      chip.textContent = `🧬 ${c.package_name} (${c.rules_total || 0}规/${scCount}脚)`;
+      chip.onclick = () => setPilotPkg(c.package_name);
+      chipsEl.appendChild(chip);
+    });
+
+    if (!pkgInput.value.trim()) {
+      if (cfgList.length > 0 && cfgList[0].package_name) {
+        pkgInput.value = cfgList[0].package_name;
+      } else if (r.foreground_package && r.foreground_package !== 'com.minharness.app') {
+        pkgInput.value = r.foreground_package;
+      } else {
+        pkgInput.value = 'com.android.settings';
+      }
+    }
+  } catch (e) {
+    stEl.textContent = '探测失败: ' + (e?.message || e);
+  }
+}
+function startPilotAiScenario(kind) {
+  const pkg = document.getElementById('pilot-pkg').value.trim();
+  const targetDesc = pkg ? `目标应用包名：\`${pkg}\`` : '（请先通过 ask_user 向我确认目标应用包名）';
+  let prompt = '';
+  if (kind === 'check') {
+    prompt = `请带我做一次 LSPilot Root/LSPosed 体检与通道验通（${targetDesc}）：\n1) 先调用 pilot_status 全面体检 Root 管理器、Zygisk、LSPosed 激活状态、MinHarness 模块加载日志与端上 SDK；\n2) 若缺少 LSPosed 或目标未勾选作用域，用通俗中文指引或通过 ask_user 协助完成；\n3) 通道确认后，如我同意验证目标应用，可下发一条安全的只读 trace 规则并触发一次，读取 pilot_read_logs 确认生效后清理该测试规则。`;
+  } else if (kind === 'trace') {
+    prompt = `请帮我对目标应用进行「活体界面溯源 & 实时 Trace 调试」（${targetDesc}）：\n1) 先调用 pilot_status 检查环境；\n2) 用 ask_user 问我想追踪哪个页面/按钮或逻辑（可结合 dev_inspect_app 或前台界面线索）；\n3) 调用 pilot_analyze_apk 锁定真实类名与方法签名（严禁盲猜），下发只读 trace 规则（include_stack=true）并触发（可按需使用后台 virtual_display），随后读取 pilot_read_logs 翻译成人话。`;
+  } else if (kind === 'hook') {
+    prompt = `我想用 LSPilot 对目标应用做「对话式动态 Hook 调教」（${targetDesc}）：\n1) 先调用 pilot_status 确认环境与 SDK 状态；\n2) 通过 ask_user 了解我想定制的合法 UI/UX 或调试目标；\n3) 先用 pilot_analyze_apk 反汇编核实方法签名并用只读 trace 验通，修改前用通俗中文向我确认后再下发 pilot_rules 或 pilot_deploy_script，并在重启触发后读取 pilot_read_logs 验效。`;
+  } else {
+    prompt = `请帮我进行「LSPilot Hook 排障急救或模块升级」（${targetDesc}）：\n1) 先调用 pilot_status、pilot_rules(operation="list")、pilot_scripts(operation="list") 与 pilot_read_logs(lines=150) 核查现状；\n2) 若失效或闪退则联查 dev_read_logcat 定位根因并询问我修复或回滚；\n3) 若当前 Hook 已稳定，询问我是否需要用 dev_init_project(template="lsposed") + dev_build_apk 将其固化打包为独立 LSPosed 模块 APK。`;
+  }
+  closePilotModal();
+  startTask(prompt);
+}
+async function pilotCleanupPackage() {
+  const pkg = document.getElementById('pilot-pkg').value.trim();
+  if (!pkg) return alert('请输入或选择目标应用包名');
+  const out = document.getElementById('pilot-output');
+  out.textContent = `正在彻底清空 ${pkg} 的全部 Hook 规则与动态 DEX 脚本...`;
+  const r = await apiFetch('/api/pilot/cleanup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ package_name: pkg, force_stop: true })
+  }).then(x => x.json());
+  pilotLastKind = 'cleanup';
+  out.textContent = r.ok ? `✅ 已彻底清空 ${pkg} 并强停目标应用\n${r.output || ''}` : ('清空失败: ' + r.error);
+  refreshPilotStatus();
+}
+async function runPilotAnalyze() {
+  const pkg = document.getElementById('pilot-pkg').value.trim();
+  const mode = document.getElementById('pilot-mode').value;
+  const q = document.getElementById('pilot-query').value.trim();
+  const out = document.getElementById('pilot-output');
+  if (!pkg) return alert('请输入目标应用包名');
+  out.textContent = '正在纯 Rust 离线解析 APK / DEX，请稍候...';
+  const payload = { package_name: pkg, mode, limit: 35 };
+  if (mode === 'inspect_class') payload.class_name = q;
+  else if (mode === 'disassemble_method') {
+    const parts = q.split('#');
+    payload.class_name = (parts[0] || '').trim();
+    payload.method_name = (parts[1] || q).trim();
+  } else if (q) payload.query = q;
+  const r = await apiFetch('/api/pilot/analyze', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  }).then(x => x.json());
+  pilotLastKind = `analyze:${mode}`;
+  out.textContent = r.ok ? (r.report || '') : ('分析失败: ' + r.error);
+}
+async function loadPilotRules() {
+  const pkg = document.getElementById('pilot-pkg').value.trim();
+  if (!pkg) return alert('请输入目标应用包名');
+  const [rulesResp, scriptsResp] = await Promise.all([
+    apiFetch(`/api/pilot/rules/${encodeURIComponent(pkg)}`).then(x => x.json()),
+    apiFetch('/api/pilot/scripts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ operation: 'list', package_name: pkg })
+    }).then(x => x.json()).catch(err => ({ ok: false, error: err?.message || String(err) }))
+  ]);
+  pilotLastKind = 'rules';
+  document.getElementById('pilot-output').textContent =
+    `=== 声明式热 Hook 规则 (rules.json) ===\n${JSON.stringify(rulesResp, null, 2)}\n\n=== 动态单文件 DEX 脚本 (scripts/*.dex) ===\n${JSON.stringify(scriptsResp, null, 2)}`;
+}
+async function loadPilotLogs() {
+  const pkg = document.getElementById('pilot-pkg').value.trim();
+  if (!pkg) return alert('请输入目标应用包名');
+  const r = await apiFetch(`/api/pilot/logs/${encodeURIComponent(pkg)}?lines=120`).then(x => x.json());
+  pilotLastKind = 'logs';
+  document.getElementById('pilot-output').textContent = r.ok ? (r.log || '') : ('读取失败: ' + r.error);
+}
+function pilotSendOutputToAi(intent) {
+  const pkg = document.getElementById('pilot-pkg').value.trim() || '(未指定包名)';
+  const raw = document.getElementById('pilot-output').textContent || '';
+  if (!raw.trim()) return alert('上方暂无可分析的结果内容');
+  const clipped = raw.length > 5000 ? (raw.slice(0, 5000) + '\n...(已截断，其余部分可继续调用工具读取)') : raw;
+  let prompt = '';
+  if (intent === 'explain') {
+    prompt = `请帮我用通俗中文解读下面这段针对 \`${pkg}\` 的 LSPilot 输出（来源：\`${pilotLastKind}\`）；如果是 Dalvik 反汇编结果请还原为等价 Java 伪代码，如果是日志请判断 Hook 是否命中并解释关键参数/报错：\n\n\`\`\`\n${clipped}\n\`\`\``;
+  } else {
+    prompt = `我刚针对 \`${pkg}\` 获取了下面这份 LSPilot 结果（来源：\`${pilotLastKind}\`）。请基于这些线索按需调用 pilot_analyze_apk 继续确认完整签名与真实逻辑，并用 ask_user 向我确认方案后，生成并下发安全的只读 Trace 或动态 Hook：\n\n\`\`\`\n${clipped}\n\`\`\``;
+  }
+  closePilotModal();
+  startTask(prompt);
 }
 
 fetchDevice();

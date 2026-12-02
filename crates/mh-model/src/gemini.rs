@@ -1,8 +1,8 @@
 use crate::types::{
-    parse_data_url, parse_retry_after_ms, pooled_http_client, run_with_retry, truncate_error,
-    AttemptError, ChatMessage, ContentPart, DeltaSink, FunctionCall, MessageContent, ModelConfig,
-    ModelProvider, ModelResponse, ProviderKind, RetrySink, StreamDelta, ThinkingLevel, TokenUsage,
-    ToolCall, ToolDefinition,
+    parse_data_url, parse_retry_after_ms, pooled_http_client, run_with_retry,
+    sanitize_tool_call_history, truncate_error, AttemptError, ChatMessage, ContentPart, DeltaSink,
+    FunctionCall, MessageContent, ModelConfig, ModelProvider, ModelResponse, ProviderKind,
+    RetrySink, StreamDelta, ThinkingLevel, TokenUsage, ToolCall, ToolDefinition,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -57,9 +57,10 @@ impl GeminiProvider {
         messages: &[ChatMessage],
         tools: &[ToolDefinition],
     ) -> Value {
+        let sanitized = sanitize_tool_call_history(messages);
         let mut system_parts = Vec::new();
         let mut call_id_to_name: HashMap<String, String> = HashMap::new();
-        for msg in messages {
+        for msg in &sanitized {
             if let Some(tcs) = &msg.tool_calls {
                 for tc in tcs {
                     call_id_to_name.insert(tc.id.clone(), tc.function.name.clone());
@@ -81,7 +82,7 @@ impl GeminiProvider {
             out.push((role.to_string(), parts));
         };
 
-        for msg in messages {
+        for msg in &sanitized {
             match msg.role.as_str() {
                 "system" => {
                     if let Some(c) = &msg.content {

@@ -1,17 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.minharness.app"
-    android:versionCode="3"
-    android:versionName="0.3.0">
+    android:versionCode="4"
+    android:versionName="0.3.5">
 
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
+
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
         android:label="MinHarness"
@@ -20,6 +23,11 @@
         android:extractNativeLibs="true"
         android:usesCleartextTraffic="true"
         android:theme="@style/MinHarnessTheme">
+
+        <!-- Optional LSPilot built-in LSPosed module metadata (inactive unless user enables in LSPosed Manager) -->
+        <meta-data android:name="xposedmodule" android:value="true" />
+        <meta-data android:name="xposeddescription" android:value="MinHarness LSPilot 动态 Hook 与应用分析运行时" />
+        <meta-data android:name="xposedminversion" android:value="82" />
 
         <activity
             android:name=".MainActivity"

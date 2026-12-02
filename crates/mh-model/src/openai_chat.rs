@@ -1,8 +1,8 @@
 use crate::types::{
-    is_local_url, parse_retry_after_ms, pooled_http_client, run_with_retry, truncate_error,
-    AttemptError, ChatMessage, DeltaSink, FunctionCall, ModelConfig, ModelProvider, ModelResponse,
-    ProviderDialect, ProviderKind, RetrySink, StreamDelta, ThinkingLevel, TokenUsage, ToolCall,
-    ToolDefinition,
+    is_local_url, parse_retry_after_ms, pooled_http_client, run_with_retry,
+    sanitize_tool_call_history, truncate_error, AttemptError, ChatMessage, DeltaSink, FunctionCall,
+    ModelConfig, ModelProvider, ModelResponse, ProviderDialect, ProviderKind, RetrySink,
+    StreamDelta, ThinkingLevel, TokenUsage, ToolCall, ToolDefinition,
 };
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -86,38 +86,23 @@ pub(crate) struct ChatCompletionRequest<'a> {
 
 impl OpenAiCompatProvider {
     fn prepare_messages(&self, messages: &[ChatMessage]) -> Vec<ChatMessage> {
+        let mut sanitized = sanitize_tool_call_history(messages);
         if self.dialect == ProviderDialect::DeepSeek {
-            let last_user_idx = messages
+            let last_user_idx = sanitized
                 .iter()
                 .rposition(|m| m.role == "user")
                 .unwrap_or(0);
-            messages
-                .iter()
-                .enumerate()
-                .map(|(i, m)| {
-                    if i < last_user_idx && m.reasoning_content.is_some() {
-                        let mut cloned = m.clone();
-                        cloned.reasoning_content = None;
-                        cloned
-                    } else {
-                        m.clone()
-                    }
-                })
-                .collect()
+            for (i, m) in sanitized.iter_mut().enumerate() {
+                if i < last_user_idx {
+                    m.reasoning_content = None;
+                }
+            }
         } else {
-            messages
-                .iter()
-                .map(|m| {
-                    if m.reasoning_content.is_some() {
-                        let mut cloned = m.clone();
-                        cloned.reasoning_content = None;
-                        cloned
-                    } else {
-                        m.clone()
-                    }
-                })
-                .collect()
+            for m in &mut sanitized {
+                m.reasoning_content = None;
+            }
         }
+        sanitized
     }
 
     pub(crate) fn build_request<'a>(
@@ -374,10 +359,17 @@ fn parse_json_completion(body_text: &str) -> Result<ModelResponse> {
 
     let usage = parsed.usage.map(convert_usage).unwrap_or_default();
 
+    let mut tool_calls = choice.message.tool_calls.unwrap_or_default();
+    for (idx, tc) in tool_calls.iter_mut().enumerate() {
+        if tc.id.trim().is_empty() {
+            tc.id = format!("call_{}", idx);
+        }
+    }
+
     Ok(ModelResponse {
         content: choice.message.content,
         reasoning_content: choice.message.reasoning_content.or(choice.message.reasoning),
-        tool_calls: choice.message.tool_calls.unwrap_or_default(),
+        tool_calls,
         usage,
     })
 }
@@ -536,6 +528,11 @@ async fn parse_sse_response(
     }
 
     tool_calls_map.retain(|tc| !tc.function.name.is_empty());
+    for (idx, tc) in tool_calls_map.iter_mut().enumerate() {
+        if tc.id.trim().is_empty() {
+            tc.id = format!("call_sse_{}", idx);
+        }
+    }
 
     Ok(ModelResponse {
         content: if content.is_empty() {

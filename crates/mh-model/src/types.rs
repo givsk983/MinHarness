@@ -976,3 +976,108 @@ pub fn truncate_error(s: &str) -> String {
     }
     format!("{}...", &s[..end])
 }
+
+/// Default synthetic result injected when repairing an interrupted or corrupted tool-call history.
+pub const INTERRUPTED_TOOL_RESULT: &str =
+    "Skipped: task was interrupted before this tool call completed.";
+
+/// Repairs `messages` so that every `assistant` message containing `tool_calls` is immediately
+/// followed by one matching `role: "tool"` message per `tool_call_id`, with no interleaved `user`
+/// messages and no orphaned `tool` messages.
+///
+/// Valid histories are returned verbatim (preserving prompt prefix caches). Corrupted histories
+/// (e.g., from legacy checkpoints interrupted mid-turn or interleaved visual fallback messages)
+/// are repaired in-place so all wire protocols (OpenAI Chat, DeepSeek, Responses, Anthropic,
+/// Gemini) accept the conversation without HTTP 400 errors.
+pub fn sanitize_tool_call_history(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut i = 0usize;
+
+    while i < messages.len() {
+        let msg = &messages[i];
+
+        if msg.role == "assistant" {
+            let has_tool_calls = msg
+                .tool_calls
+                .as_ref()
+                .map(|tcs| !tcs.is_empty())
+                .unwrap_or(false);
+
+            if has_tool_calls {
+                let mut assistant_msg = msg.clone();
+                let tcs = assistant_msg.tool_calls.as_ref().unwrap();
+                let expected_ids: Vec<String> = tcs.iter().map(|tc| tc.id.clone()).collect();
+                let expected_set: std::collections::HashSet<&str> =
+                    expected_ids.iter().map(|s| s.as_str()).collect();
+
+                let mut matched_tools: HashMap<String, ChatMessage> =
+                    HashMap::with_capacity(expected_ids.len());
+                let mut deferred_users: Vec<ChatMessage> = Vec::new();
+
+                let mut j = i + 1;
+                while j < messages.len() {
+                    let next = &messages[j];
+                    if next.role == "assistant" || next.role == "system" {
+                        break;
+                    }
+                    if next.role == "tool" {
+                        if let Some(ref tid) = next.tool_call_id {
+                            if expected_set.contains(tid.as_str())
+                                && !matched_tools.contains_key(tid)
+                            {
+                                matched_tools.insert(tid.clone(), next.clone());
+                            }
+                        }
+                    } else {
+                        deferred_users.push(next.clone());
+                    }
+                    j += 1;
+                }
+
+                // Normalize any empty `tool_calls` vec just in case (already checked non-empty).
+                if assistant_msg.tool_calls.as_ref().is_some_and(|v| v.is_empty()) {
+                    assistant_msg.tool_calls = None;
+                }
+                out.push(assistant_msg);
+
+                let mut emitted_ids = std::collections::HashSet::with_capacity(expected_ids.len());
+                for tid in &expected_ids {
+                    if !emitted_ids.insert(tid.as_str()) {
+                        continue;
+                    }
+                    if let Some(tool_msg) = matched_tools.remove(tid) {
+                        out.push(tool_msg);
+                    } else {
+                        out.push(ChatMessage::tool_result(
+                            tid.clone(),
+                            INTERRUPTED_TOOL_RESULT,
+                        ));
+                    }
+                }
+
+                out.extend(deferred_users);
+                i = j;
+                continue;
+            }
+
+            let mut cloned = msg.clone();
+            if cloned.tool_calls.as_ref().is_some_and(|v| v.is_empty()) {
+                cloned.tool_calls = None;
+            }
+            out.push(cloned);
+            i += 1;
+            continue;
+        }
+
+        if msg.role == "tool" {
+            // Orphaned tool message with no preceding `assistant(tool_calls)` — drop it.
+            i += 1;
+            continue;
+        }
+
+        out.push(msg.clone());
+        i += 1;
+    }
+
+    out
+}

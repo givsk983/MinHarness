@@ -68,9 +68,16 @@ public class MainActivity extends Activity {
     private TextView modeChip;
     private TextView thinkingChip;
     private TextView skillChip;
+    private TextView kvmChip;
     private TextView overlayChip;
     private FrameLayout sendBtnCircle;
     private ImageView sendBtnIcon;
+
+    // Persistent top USB-C KVM safety banner
+    private LinearLayout kvmActiveBanner;
+    private TextView kvmBannerText;
+    private boolean kvmActive = false;
+    private String kvmProfileSummary = "";
 
     // Slide-over drawer (conversation-focused + unified Settings entry)
     private View drawerScrim;
@@ -123,6 +130,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         Theme.applyActivityTheme(this);
         super.onCreate(savedInstanceState);
+        DaemonManager.init(this);
         HarnessApi.setAuthToken(DaemonManager.getOrCreateAuthToken(this));
         if (savedInstanceState != null) {
             currentProviderId = savedInstanceState.getString("currentProviderId", currentProviderId);
@@ -238,6 +246,9 @@ public class MainActivity extends Activity {
         });
 
         mainCol.addView(buildTopBar());
+
+        kvmActiveBanner = buildKvmActiveBanner();
+        mainCol.addView(kvmActiveBanner);
 
         // Center content area (Welcome state OR Chat thread)
         FrameLayout centerFrame = new FrameLayout(this);
@@ -361,6 +372,86 @@ public class MainActivity extends Activity {
         ));
 
         return bar;
+    }
+
+    private LinearLayout buildKvmActiveBanner() {
+        LinearLayout banner = new LinearLayout(this);
+        banner.setOrientation(LinearLayout.HORIZONTAL);
+        banner.setGravity(Gravity.CENTER_VERTICAL);
+        banner.setBackground(Theme.rounded(this, Theme.AMBER_BG, Theme.AMBER, 12));
+        banner.setPadding(Theme.dp(this, 12), Theme.dp(this, 7), Theme.dp(this, 10), Theme.dp(this, 7));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        lp.leftMargin = Theme.dp(this, 14);
+        lp.rightMargin = Theme.dp(this, 14);
+        lp.bottomMargin = Theme.dp(this, 6);
+        banner.setLayoutParams(lp);
+        banner.setVisibility(View.GONE);
+
+        kvmBannerText = new TextView(this);
+        kvmBannerText.setText("⌨️ 物理 KVM 已接管 USB-C");
+        kvmBannerText.setTextColor(Theme.AMBER);
+        kvmBannerText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        kvmBannerText.setTypeface(Typeface.DEFAULT_BOLD);
+        kvmBannerText.setSingleLine(true);
+        kvmBannerText.setEllipsize(TextUtils.TruncateAt.END);
+        banner.addView(kvmBannerText, new LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ));
+
+        TextView restorePill = Theme.pillChip(this, "恢复默认 USB", Theme.AMBER, 0, Theme.PRIMARY_BTN_TEXT);
+        restorePill.setOnClickListener(v -> restoreKvmUsbSafely());
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        rLp.leftMargin = Theme.dp(this, 8);
+        banner.addView(restorePill, rLp);
+
+        return banner;
+    }
+
+    private void updateKvmIndicators() {
+        if (kvmActiveBanner != null) {
+            kvmActiveBanner.setVisibility(kvmActive ? View.VISIBLE : View.GONE);
+            if (kvmActive && kvmBannerText != null) {
+                String desc = (kvmProfileSummary != null && !kvmProfileSummary.isEmpty())
+                    ? kvmProfileSummary
+                    : "KVM 已激活";
+                kvmBannerText.setText("⌨️ 物理 KVM 已接管 USB-C · " + desc);
+            }
+        }
+        if (kvmChip != null) {
+            kvmChip.setText(kvmActive ? "⌨️ KVM·已接管" : "⌨️ 物理KVM");
+            kvmChip.setTextColor(kvmActive ? Theme.AMBER : Theme.TEXT_SOFT);
+            kvmChip.setBackground(Theme.rounded(
+                this,
+                kvmActive ? Theme.AMBER_BG : Theme.SURFACE_2,
+                kvmActive ? Theme.AMBER : 0,
+                99
+            ));
+        }
+    }
+
+    private void restoreKvmUsbSafely() {
+        toast("正在安全释放按键并恢复默认 USB…");
+        io.execute(() -> {
+            try {
+                JSONObject r = HarnessApi.controlKvmGadget("restore", true, "rel", null, true, true);
+                boolean ok = r.optBoolean("ok", false);
+                String out = ok ? r.optString("output", "OK") : r.optString("error", "恢复失败");
+                syncDaemonState();
+                runOnUiThread(() -> {
+                    if (ok) {
+                        toast("✅ 已安全恢复手机默认 USB（UDC 已重绑）");
+                    } else {
+                        UiSheets.showTextSheet(MainActivity.this, "恢复默认 USB 失败", out);
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> UiSheets.showTextSheet(MainActivity.this, "恢复默认 USB 失败", e.getMessage()));
+            }
+        });
     }
 
     private LinearLayout buildWelcomeLayer() {
@@ -542,6 +633,14 @@ public class MainActivity extends Activity {
         );
         skLp.leftMargin = Theme.dp(this, 6);
         chipRow.addView(skillChip, skLp);
+
+        kvmChip = Theme.pillChip(this, "⌨️ 物理KVM", Theme.SURFACE_2, 0, Theme.TEXT_SOFT);
+        kvmChip.setOnClickListener(v -> openKvmSheet(false));
+        LinearLayout.LayoutParams kvLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        kvLp.leftMargin = Theme.dp(this, 6);
+        chipRow.addView(kvmChip, kvLp);
 
         overlayChip = Theme.pillChip(
             this,
@@ -859,6 +958,8 @@ public class MainActivity extends Activity {
             currentModel = status.optString("model", "deepseek-flash");
             currentThinking = status.optString("reasoning_effort", "high");
             currentMode = status.optString("mode", "safe_gui");
+            kvmActive = status.optBoolean("kvm_active", false);
+            kvmProfileSummary = status.optString("kvm_profile_summary", "");
             boolean hasKey = status.optBoolean("has_api_key", false);
             boolean running = status.optBoolean("running", false);
             String runningSid = status.optString("active_session_id", "");
@@ -1083,6 +1184,7 @@ public class MainActivity extends Activity {
                 99
             ));
         }
+        updateKvmIndicators();
     }
 
     private void updateSendButtonState() {
@@ -1792,6 +1894,7 @@ public class MainActivity extends Activity {
                 st.visionEnabled = cfg.optBoolean("enable_vision", false);
                 st.volumeKillswitchEnabled = cfg.optBoolean("enable_volume_killswitch", true);
                 st.virtualDisplayMode = isVirtualDisplayMode();
+                st.serverBindAddr = DaemonManager.getBindAddr(this);
 
                 UiSheets.showSettingsHub(this, st, new UiSheets.SettingsHubCallback() {
                     @Override
@@ -1884,6 +1987,21 @@ public class MainActivity extends Activity {
                     }
 
                     @Override
+                    public void onOpenServerPortSettings() {
+                        openServerPortSheet();
+                    }
+
+                    @Override
+                    public void onOpenKvm() {
+                        openKvmSheet(false);
+                    }
+
+                    @Override
+                    public void onOpenPilot() {
+                        openPilotSheet();
+                    }
+
+                    @Override
                     public void onThemeSelected(String themeMode) {
                         switchThemeMode(themeMode);
                     }
@@ -1962,7 +2080,7 @@ public class MainActivity extends Activity {
                 long verCode = Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
                 info.appVersion = pi.versionName + " (" + verCode + ")";
             } catch (Exception e) {
-                info.appVersion = "0.3.0";
+                info.appVersion = "0.3.5";
             }
 
             String manufacturer = Build.MANUFACTURER != null ? Build.MANUFACTURER : "";
@@ -1977,7 +2095,8 @@ public class MainActivity extends Activity {
             android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
             info.screenResolution = dm.widthPixels + " × " + dm.heightPixels;
             info.kernelVersion = System.getProperty("os.version", "unknown");
-            info.daemonStatus = daemonAlive ? "在线 (127.0.0.1:18080)" : "离线";
+            String bindAddr = DaemonManager.getBindAddr(this);
+            info.daemonStatus = daemonAlive ? ("在线 (" + bindAddr + ")") : "离线";
             info.rootStatus = "检测中 / 未连接引擎";
             info.bridgeStatus = "按需启动（Shell 自动回退）";
 
@@ -2002,7 +2121,7 @@ public class MainActivity extends Activity {
                     info.bridgeStatus = dev.optBoolean("dex_bridge_active", false)
                         ? "常驻 DEX 高速桥接已连接"
                         : "按需启动（Shell 自动回退）";
-                    info.daemonStatus = "在线 (" + dev.optString("transport", "local") + " · 127.0.0.1:18080)";
+                    info.daemonStatus = "在线 (" + dev.optString("transport", "local") + " · " + bindAddr + ")";
                 }
             } catch (Exception ignored) {
             }
@@ -2143,6 +2262,330 @@ public class MainActivity extends Activity {
             }
             final String out = sb.toString();
             runOnUiThread(() -> UiSheets.showTextSheet(this, "MCP Server & LSPosed SDK", out));
+        });
+    }
+
+    private void openServerPortSheet() {
+        DaemonManager.init(this);
+        UiSheets.showServerPortSheet(
+            this,
+            DaemonManager.getBindHost(this),
+            DaemonManager.getPort(this),
+            (host, port) -> io.execute(() -> {
+                try {
+                    DaemonManager.setServerBind(this, host, port);
+                    updateEngineStatus(false, "正在切换端口至 " + DaemonManager.getBindAddr(this) + " 并重启引擎…");
+                    String msg = DaemonManager.startDaemon(this);
+                    HarnessEventHub.forceReconnect();
+                    if (FloatingControlService.isRunning) {
+                        Intent i = new Intent(MainActivity.this, FloatingControlService.class);
+                        i.setAction(FloatingControlService.ACTION_REFRESH_CONFIG);
+                        startService(i);
+                    }
+                    syncDaemonState();
+                    runOnUiThread(() -> toast("已切换端口为 " + DaemonManager.getBindAddr(this) + " · " + msg));
+                } catch (Exception e) {
+                    runOnUiThread(() -> UiSheets.showTextSheet(this, "端口切换失败", e.getMessage()));
+                }
+            })
+        );
+    }
+
+    private void openKvmSheet(boolean withCamera) {
+        io.execute(() -> {
+            try {
+                JSONObject st = HarnessApi.getKvmStatus();
+                Bitmap camBmp = withCamera ? HarnessApi.fetchKvmCameraFrame("back") : null;
+                runOnUiThread(() -> UiSheets.showKvmSheet(this, st, camBmp, new UiSheets.KvmActionCallback() {
+                    @Override
+                    public void onRefresh(boolean cam) {
+                        openKvmSheet(cam);
+                    }
+
+                    @Override
+                    public void onStartAiPrompt(String prompt) {
+                        sendTask(prompt);
+                    }
+
+                    @Override
+                    public void onGadgetProfile(String profile, String isoPath) {
+                        io.execute(() -> {
+                            try {
+                                JSONObject r = HarnessApi.controlKvmGadget(profile, false, "rel", isoPath, true, true);
+                                boolean ok = r.optBoolean("ok", false);
+                                String out = ok ? r.optString("output", "OK") : ("失败: " + r.optString("error"));
+                                syncDaemonState();
+                                runOnUiThread(() -> {
+                                    if (ok && "restore".equalsIgnoreCase(profile)) {
+                                        toast("✅ 已安全恢复手机默认 USB（UDC 已重绑）");
+                                    } else if (ok) {
+                                        toast("USB Gadget 已更新");
+                                        UiSheets.showTextSheet(MainActivity.this, "USB Gadget (" + profile + ")", out);
+                                    } else {
+                                        toast("操作失败");
+                                        UiSheets.showTextSheet(MainActivity.this, "USB Gadget (" + profile + ") 失败", out);
+                                    }
+                                });
+                            } catch (Exception e) {
+                                runOnUiThread(() -> UiSheets.showTextSheet(MainActivity.this, "USB Gadget 失败", e.getMessage()));
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onIsoOp(String operation, String isoPath) {
+                        io.execute(() -> {
+                            try {
+                                JSONObject r = HarnessApi.controlKvmIso(operation, isoPath, true, true, 256);
+                                String out = r.optBoolean("ok", false) ? r.optString("output", "OK") : ("失败: " + r.optString("error"));
+                                syncDaemonState();
+                                runOnUiThread(() -> UiSheets.showTextSheet(MainActivity.this, "ISO 管理 (" + operation + ")", out));
+                            } catch (Exception e) {
+                                runOnUiThread(() -> UiSheets.showTextSheet(MainActivity.this, "ISO 操作失败", e.getMessage()));
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onSendKey(String keys, int repeat) {
+                        io.execute(() -> {
+                            try {
+                                JSONObject r = HarnessApi.sendKvmHidKey(keys, repeat);
+                                runOnUiThread(() -> toast(r.optBoolean("ok", false) ? ("已发送: " + keys) : ("失败: " + r.optString("error"))));
+                            } catch (Exception e) {
+                                runOnUiThread(() -> toast("HID 失败: " + e.getMessage()));
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onTypeText(String text, boolean pressEnter) {
+                        io.execute(() -> {
+                            try {
+                                JSONObject r = HarnessApi.sendKvmHidType(text, pressEnter);
+                                runOnUiThread(() -> toast(r.optBoolean("ok", false) ? "已物理输入命令" : ("失败: " + r.optString("error"))));
+                            } catch (Exception e) {
+                                runOnUiThread(() -> toast("HID 输入失败: " + e.getMessage()));
+                            }
+                        });
+                    }
+                }));
+            } catch (Exception e) {
+                runOnUiThread(() -> toast("查询 KVM 状态失败: " + e.getMessage()));
+            }
+        });
+    }
+
+    private static String clipForAiPrompt(String text, int maxChars) {
+        if (text == null) return "";
+        String t = text.trim();
+        if (t.length() <= maxChars) return t;
+        return t.substring(0, maxChars) + "\n...(已截断，其余部分可按需继续调用工具查询)";
+    }
+
+    private void openPilotSheet() {
+        io.execute(() -> {
+            JSONObject st;
+            try {
+                st = HarnessApi.pilotStatus();
+            } catch (Exception e) {
+                st = new JSONObject();
+            }
+            final JSONObject finalSt = st;
+            runOnUiThread(() -> UiSheets.showPilotSheet(this, finalSt, new UiSheets.PilotActionCallback() {
+                @Override
+                public void onRefresh() {
+                    openPilotSheet();
+                }
+
+                @Override
+                public void onStartAiPrompt(String prompt) {
+                    sendTask(prompt);
+                }
+
+                @Override
+                public void onAnalyze(String pkg, String mode, String query) {
+                    toast("正在纯 Rust 离线解析 " + pkg + "…");
+                    io.execute(() -> {
+                        try {
+                            String cls = null;
+                            String mth = null;
+                            String q = query;
+                            if ("inspect_class".equals(mode)) {
+                                cls = query;
+                                q = null;
+                            } else if ("disassemble_method".equals(mode)) {
+                                int hash = query.indexOf('#');
+                                if (hash > 0) {
+                                    cls = query.substring(0, hash).trim();
+                                    mth = query.substring(hash + 1).trim();
+                                } else {
+                                    cls = query;
+                                    mth = "";
+                                }
+                                q = null;
+                            }
+                            JSONObject r = HarnessApi.pilotAnalyzeApk(pkg, mode, q, cls, mth, 35);
+                            boolean ok = r.optBoolean("ok", false);
+                            String out = ok ? r.optString("report", "") : ("分析失败: " + r.optString("error"));
+                            runOnUiThread(() -> {
+                                if (!ok) {
+                                    UiSheets.showTextSheet(MainActivity.this, "LSPilot 分析失败: " + pkg, out);
+                                    return;
+                                }
+                                String clipped = clipForAiPrompt(out, 5000);
+                                UiSheets.showTextSheetWithActions(
+                                    MainActivity.this,
+                                    "LSPilot 分析: " + pkg,
+                                    out,
+                                    "🤖 AI 解读/翻译",
+                                    () -> sendTask(
+                                        "请帮我用通俗易懂的中文解读下面这段针对 `" + pkg + "`（模式 `" + mode + "`）的 LSPilot 纯 Rust 静态分析/反汇编结果；如果是 Dalvik 字节码，请还原为等价 Java 伪代码并说明关键分支、参数和返回值：\n\n```\n"
+                                            + clipped + "\n```"
+                                    ),
+                                    "⚡ AI 起草 Hook",
+                                    () -> sendTask(
+                                        "我刚对 `" + pkg + "` 运行了 LSPilot 静态分析（模式 `" + mode + "`），结果如下。请基于这些线索按需进一步调用 pilot_analyze_apk 查清完整类名、参数签名与真实逻辑，并用 ask_user 向我确认方案后，起草并部署安全的只读 Trace 或动态 Hook：\n\n```\n"
+                                            + clipped + "\n```"
+                                    )
+                                );
+                            });
+                        } catch (Exception e) {
+                            runOnUiThread(() -> UiSheets.showTextSheet(MainActivity.this, "LSPilot 分析失败", e.getMessage()));
+                        }
+                    });
+                }
+
+                @Override
+                public void onListRulesAndScripts(String pkg) {
+                    io.execute(() -> {
+                        try {
+                            JSONObject rulesResp = HarnessApi.pilotGetRules(pkg);
+                            JSONObject scriptsResp;
+                            try {
+                                scriptsResp = HarnessApi.pilotManageScripts("list", pkg, null, false);
+                            } catch (Exception ex) {
+                                scriptsResp = new JSONObject().put("error", ex.getMessage());
+                            }
+                            JSONArray rulesArr = rulesResp.optJSONArray("rules");
+                            JSONArray scriptsArr = scriptsResp.optJSONArray("scripts");
+                            int rCnt = rulesArr != null ? rulesArr.length() : 0;
+                            int sCnt = scriptsArr != null ? scriptsArr.length() : 0;
+
+                            StringBuilder sb = new StringBuilder();
+                            sb.append("应用包名: ").append(pkg)
+                              .append("\n声明式热规则: ").append(rCnt).append(" 条 · 动态 DEX 脚本: ").append(sCnt).append(" 个\n\n");
+                            sb.append("=== 声明式热 Hook 规则 (rules.json) ===\n");
+                            sb.append(rulesResp.toString(2)).append("\n\n");
+                            sb.append("=== 动态单文件 DEX 脚本 (scripts/*.dex) ===\n");
+                            sb.append(scriptsResp.toString(2));
+                            final String text = sb.toString();
+                            final String clipped = clipForAiPrompt(text, 5000);
+                            runOnUiThread(() -> UiSheets.showTextSheetWithActions(
+                                MainActivity.this,
+                                "Hook 规则与脚本: " + pkg,
+                                text,
+                                "🤖 AI 审查规则与脚本",
+                                () -> sendTask(
+                                    "请帮我审查目标应用 `" + pkg + "` 当前挂载的 LSPilot 规则与动态脚本，用通俗中文解释每条规则/脚本的作用、是否存在失效或冲突风险，并在需要时协助我调整或清理：\n\n```json\n"
+                                        + clipped + "\n```"
+                                ),
+                                "🛡️ AI 协助调优/清理",
+                                () -> sendTask(
+                                    "请结合 `" + pkg + "` 当前的 LSPilot 规则、脚本和最近日志（可先调用 pilot_read_logs），帮我检查是否需要启停、修改或清理某条 Hook，并在动手前通过 ask_user 与我确认。"
+                                )
+                            ));
+                        } catch (Exception e) {
+                            runOnUiThread(() -> UiSheets.showTextSheet(MainActivity.this, "读取规则与脚本失败", e.getMessage()));
+                        }
+                    });
+                }
+
+                @Override
+                public void onAddTraceRule(String pkg, String className, String methodName, boolean restart) {
+                    io.execute(() -> {
+                        try {
+                            JSONObject rule = new JSONObject();
+                            rule.put("id", "trace_" + (System.currentTimeMillis() % 100000));
+                            rule.put("enabled", true);
+                            rule.put("class_name", className);
+                            rule.put("method_name", methodName);
+                            rule.put("action", "trace");
+                            rule.put("include_stack", true);
+                            JSONObject r = HarnessApi.pilotManageRules("upsert", pkg, rule.toString(), null, null, restart);
+                            final String text = r.toString(2);
+                            runOnUiThread(() -> UiSheets.showTextSheetWithActions(
+                                MainActivity.this,
+                                "LSPilot 规则已同步",
+                                text,
+                                "📋 让 AI 查看并解读日志",
+                                () -> sendTask(
+                                    "我刚对 `" + pkg + "` 的 `" + className + "." + methodName + "` 下发了一条只读 Trace 规则。请调用 pilot_read_logs 读取运行日志，告诉我 Hook 是否已经成功触发并解释打印出的参数与调用栈。"
+                                ),
+                                null,
+                                null
+                            ));
+                        } catch (Exception e) {
+                            runOnUiThread(() -> UiSheets.showTextSheet(MainActivity.this, "同步规则失败", e.getMessage()));
+                        }
+                    });
+                }
+
+                @Override
+                public void onReadLogs(String pkg) {
+                    io.execute(() -> {
+                        try {
+                            JSONObject r = HarnessApi.pilotReadLogs(pkg, 120);
+                            boolean ok = r.optBoolean("ok", false);
+                            String out = ok ? r.optString("log", "") : ("读取失败: " + r.optString("error"));
+                            runOnUiThread(() -> {
+                                if (!ok) {
+                                    UiSheets.showTextSheet(MainActivity.this, "LSPilot 日志读取失败", out);
+                                    return;
+                                }
+                                String clipped = clipForAiPrompt(out, 5000);
+                                UiSheets.showTextSheetWithActions(
+                                    MainActivity.this,
+                                    "LSPilot 日志: " + pkg,
+                                    out,
+                                    "🩺 AI 诊断日志",
+                                    () -> sendTask(
+                                        "请帮我诊断下面这段 `" + pkg + "` 的 LSPilot 运行日志（必要时联查 pilot_status / pilot_rules / dev_read_logcat），判断 Hook 是否已加载命中、有没有报错或未勾作用域，并用大白话解读输出的参数/返回值：\n\n```\n"
+                                            + clipped + "\n```"
+                                    ),
+                                    "🛡️ AI 协助修复/回滚",
+                                    () -> sendTask(
+                                        "下面是我读取到的 `" + pkg + "` LSPilot 日志，似乎存在异常或未生效情况。请调用 pilot_status / pilot_rules / pilot_scripts / dev_read_logcat 定位根因，并通过 ask_user 询问我是自动修复还是清空回滚：\n\n```\n"
+                                            + clipped + "\n```"
+                                    )
+                                );
+                            });
+                        } catch (Exception e) {
+                            runOnUiThread(() -> UiSheets.showTextSheet(MainActivity.this, "读取日志失败", e.getMessage()));
+                        }
+                    });
+                }
+
+                @Override
+                public void onCleanupPackage(String pkg) {
+                    toast("正在清空 " + pkg + " 的 Hook 规则与动态脚本…");
+                    io.execute(() -> {
+                        try {
+                            JSONObject r = HarnessApi.pilotCleanupPackage(pkg, true);
+                            boolean ok = r.optBoolean("ok", false);
+                            runOnUiThread(() -> {
+                                if (ok) {
+                                    toast("✅ 已彻底清空 " + pkg + " 的全部规则与动态脚本");
+                                } else {
+                                    UiSheets.showTextSheet(MainActivity.this, "清空失败", r.optString("error", "unknown"));
+                                }
+                            });
+                        } catch (Exception e) {
+                            runOnUiThread(() -> UiSheets.showTextSheet(MainActivity.this, "清空失败", e.getMessage()));
+                        }
+                    });
+                }
+            }));
         });
     }
 
@@ -2451,11 +2894,37 @@ public class MainActivity extends Activity {
                 || "read_notifications".equals(actKind)
                 || "clipboard".equals(actKind)
                 || "shell".equals(actKind)
-                || actKind.startsWith("dev_");
+                || actKind.startsWith("dev_")
+                || actKind.startsWith("kvm_");
             if (!ok) {
                 activeTurn.addStepRow("动作异常 #" + ev.optInt("step"), ev.optLong("duration_ms") + "ms", out);
             } else if (isSystemAct && !out.isEmpty()) {
                 activeTurn.addStepRow("系统回执 #" + ev.optInt("step") + "（点击查看原始输出）", ev.optLong("duration_ms") + "ms", out);
+            }
+            if (!isReplay && "kvm_usb_gadget".equals(actKind)) {
+                io.execute(this::syncDaemonState);
+            }
+            if (ok && "kvm_capture_camera".equals(actKind) && sessionId != null && !sessionId.isEmpty() && activeTurn.canAddScreenshot()) {
+                int fIdx = out.indexOf("[frame=");
+                if (fIdx >= 0) {
+                    int fEnd = out.indexOf(']', fIdx + 7);
+                    if (fEnd > fIdx + 7) {
+                        final String fname = out.substring(fIdx + 7, fEnd).trim();
+                        final String sid = sessionId;
+                        final AssistantTurnView targetTurn = activeTurn;
+                        if (!fname.isEmpty()) {
+                            io.execute(() -> {
+                                Bitmap bmp = HarnessApi.fetchScreenshot(sid, fname);
+                                if (bmp != null) {
+                                    runOnUiThread(() -> {
+                                        trackedBitmaps.add(bmp);
+                                        targetTurn.addScreenshot(bmp);
+                                    });
+                                }
+                            });
+                        }
+                    }
+                }
             }
         } else if ("approval_requested".equals(type)) {
             if (activeTurn == null) {
@@ -3152,16 +3621,23 @@ public class MainActivity extends Activity {
             return "[已取消] " + s;
         }
         if ("failed".equals(status)) {
+            String base;
             if (s.startsWith("model call error:")) {
-                return "[执行失败] 模型调用失败：" + s.substring("model call error:".length()).trim();
-            }
-            if (s.startsWith("initial screen observation failed:")) {
-                return "[执行失败] 初始屏幕观察失败：" + s.substring("initial screen observation failed:".length()).trim();
-            }
-            if (s.startsWith("stopped: exceeded max_prompt_tokens budget")) {
+                base = "[执行失败] 模型调用失败：" + s.substring("model call error:".length()).trim();
+            } else if (s.startsWith("initial screen observation failed:")) {
+                base = "[执行失败] 初始屏幕观察失败：" + s.substring("initial screen observation failed:".length()).trim();
+            } else if (s.startsWith("stopped: exceeded max_prompt_tokens budget")) {
                 return "[已停止] 超出单次任务 Prompt Token 预算";
+            } else {
+                base = s.isEmpty() ? "[执行失败] 任务未能完成" : ("[执行失败] " + s);
             }
-            return s.isEmpty() ? "[执行失败] 任务未能完成" : ("[执行失败] " + s);
+            String lower = s.toLowerCase();
+            if (lower.contains("tool_call_id")
+                || lower.contains("insufficient tool messages")
+                || (lower.contains("tool_use") && lower.contains("tool_result"))) {
+                return base + "\n\n提示：当前会话的工具调用上下文不完整，建议点击右上角「新建对话」后重试。";
+            }
+            return base;
         }
         if ("max_steps_reached".equals(status)) {
             return formatMaxStepsNotice(s, 0);
@@ -3306,6 +3782,24 @@ public class MainActivity extends Activity {
                     return "虚拟屏控制 (" + a.optString("operation") + ")";
                 case "probe_forensics":
                     return "功耗/唤醒/帧率采样 (" + a.optString("focus", "all") + ")";
+                case "kvm_status":
+                    return "探测 L3 物理 KVM 与 USB 状态";
+                case "kvm_usb_gadget":
+                    return "restore".equalsIgnoreCase(a.optString("profile"))
+                        ? "安全恢复手机默认 USB 模式"
+                        : "切换 USB Gadget 模式 (" + a.optString("profile") + ")";
+                case "kvm_iso":
+                    return "USB 虚拟光驱 (" + a.optString("operation") + ")";
+                case "kvm_capture_camera":
+                    return "拍照观察外接电脑屏幕";
+                case "kvm_hid_key":
+                    return "物理键盘按键 (" + a.optString("keys") + ")";
+                case "kvm_hid_type":
+                    return "物理键盘输入 ASCII 文本";
+                case "kvm_hid_mouse":
+                    return "jiggle".equalsIgnoreCase(a.optString("operation"))
+                        ? "物理鼠标防锁屏轻晃"
+                        : "物理鼠标 (" + a.optString("operation") + ")";
                 case "ask_user": return "请求人工接管";
                 case "done": return "整理结果并完成";
                 case "fail": return "中止任务";

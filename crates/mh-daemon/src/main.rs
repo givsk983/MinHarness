@@ -107,9 +107,12 @@ enum Commands {
     },
     /// Start HTTP + WebSocket daemon with embedded Trajectory Web UI
     Serve {
-        /// Listen address (e.g. 127.0.0.1:18080 or 0.0.0.0:18080)
+        /// Listen address (e.g. 127.0.0.1:18080 or 0.0.0.0:28080)
         #[arg(long)]
         bind: Option<String>,
+        /// Override TCP listen port (1024..=65535), preserving bind IP
+        #[arg(long)]
+        port: Option<u16>,
         /// Path to a 0600 file containing the shared auth bearer token (recommended on Android)
         #[arg(long)]
         auth_token_file: Option<PathBuf>,
@@ -784,12 +787,18 @@ async fn main() -> Result<()> {
         }
         Commands::Serve {
             bind,
+            port,
             auth_token_file,
         } => {
-            let bind_str = bind.unwrap_or_else(|| cfg.server.bind.clone());
+            let bind_str = config::validate_server_bind(
+                bind.as_deref(),
+                port,
+                &cfg.server.bind,
+            )?;
             let addr: SocketAddr = bind_str
                 .parse()
                 .with_context(|| format!("invalid bind address '{}'", bind_str))?;
+            cfg.server.bind = addr.to_string();
 
             let auth_token = resolve_or_create_auth_token(auth_token_file.as_deref(), &cfg)?;
             let state = web::WebState::new(cfg, cfg_path, auth_token.clone(), device, store, skills);

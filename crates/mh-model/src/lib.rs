@@ -17,10 +17,11 @@ pub use openai_responses::OpenAiResponsesProvider;
 pub use types::{
     default_provider_profiles, is_legacy_default_model_list, is_local_url,
     is_openai_reasoning_family, legacy_default_provider_models, normalize_provider_dialect,
-    normalize_reasoning_effort, truncate_error, ChatMessage, ContentPart, DeltaSink, FunctionCall,
-    FunctionDefinition, ImageUrlPart, MessageContent, ModelConfig, ModelProvider, ModelResponse,
-    ProviderDialect, ProviderKind, ProviderProfile, RetryInfo, RetrySink, StreamDelta, TokenUsage,
-    ToolCall, ToolDefinition,
+    normalize_reasoning_effort, sanitize_tool_call_history, truncate_error, ChatMessage,
+    ContentPart, DeltaSink, FunctionCall, FunctionDefinition, ImageUrlPart, MessageContent,
+    ModelConfig, ModelProvider, ModelResponse, ProviderDialect, ProviderKind, ProviderProfile,
+    RetryInfo, RetrySink, StreamDelta, TokenUsage, ToolCall, ToolDefinition,
+    INTERRUPTED_TOOL_RESULT,
 };
 
 use anyhow::Result;
@@ -536,5 +537,79 @@ mod tests {
             extract_codex_model_ids(&codex_json),
             vec!["gpt-6.2-sol", "gpt-6.2-astra"]
         );
+    }
+
+    #[test]
+    fn sanitizes_dangling_and_interleaved_tool_call_histories() {
+        let tc1 = ToolCall {
+            id: "call_1".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "inspect_screen_visual".into(),
+                arguments: r#"{"reason":"check"}"#.into(),
+            },
+        };
+        let tc2 = ToolCall {
+            id: "call_2".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "tap".into(),
+                arguments: r#"{"element_id":1}"#.into(),
+            },
+        };
+        let tc3 = ToolCall {
+            id: "call_3".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "shell".into(),
+                arguments: r#"{"command":"ls"}"#.into(),
+            },
+        };
+
+        let corrupted = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::tool_result("orphan_0", "should be dropped"),
+            ChatMessage::user("goal"),
+            // Interleaved user_with_image between tool(call_1) and tool(call_2)
+            ChatMessage::assistant(None, None, Some(vec![tc1, tc2])),
+            ChatMessage::tool_result("call_1", "vis ok"),
+            ChatMessage::user_with_image("screenshot", "image/jpeg", "AAAA"),
+            ChatMessage::tool_result("call_2", "tap ok"),
+            // Dangling assistant(tool_calls) interrupted before tool_result, followed by user "?"
+            ChatMessage::assistant(None, None, Some(vec![tc3])),
+            ChatMessage::user("?"),
+        ];
+
+        let fixed = sanitize_tool_call_history(&corrupted);
+        let roles: Vec<&str> = fixed.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(
+            roles,
+            vec![
+                "system",
+                "user",
+                "assistant",
+                "tool",
+                "tool",
+                "user",
+                "assistant",
+                "tool",
+                "user"
+            ]
+        );
+        assert_eq!(fixed[3].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(fixed[4].tool_call_id.as_deref(), Some("call_2"));
+        assert_eq!(fixed[7].tool_call_id.as_deref(), Some("call_3"));
+        assert_eq!(
+            fixed[7].content.as_ref().and_then(|c| c.as_text()),
+            Some(INTERRUPTED_TOOL_RESULT)
+        );
+        assert_eq!(fixed[8].content.as_ref().and_then(|c| c.as_text()), Some("?"));
+
+        // Verify OpenAiCompatProvider also applies sanitization on build_request
+        let provider = OpenAiCompatProvider::new(ModelConfig::default()).unwrap();
+        let req = provider.build_request(&corrupted, &[], false);
+        assert_eq!(req.messages.len(), fixed.len());
+        assert_eq!(req.messages[7].role, "tool");
+        assert_eq!(req.messages[7].tool_call_id.as_deref(), Some("call_3"));
     }
 }

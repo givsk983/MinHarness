@@ -35,8 +35,14 @@ fi
 export MH_TRANSPORT=local
 export MH_DATA_DIR="$DATA_DIR/trajectories"
 
-# Launch daemon directly under KernelSU root; Web UI bound to localhost:18080 with auto-generated 0600 auth token
-nohup "$BIN" --config "$CONFIG" serve --bind 127.0.0.1:18080 >> "$LOG" 2>&1 </dev/null &
+# Launch daemon directly under KernelSU root; respects [server].bind in minharness.toml (default 127.0.0.1:18080) or MH_BIND/MH_PORT
+BIND_ARG=""
+if [ -n "${MH_BIND:-}" ]; then
+  BIND_ARG="--bind $MH_BIND"
+elif [ ! -f "$CONFIG" ]; then
+  BIND_ARG="--bind 127.0.0.1:18080"
+fi
+nohup "$BIN" --config "$CONFIG" serve $BIND_ARG >> "$LOG" 2>&1 </dev/null &
 PID=$!
 echo "$PID" > "$PIDFILE"
 
