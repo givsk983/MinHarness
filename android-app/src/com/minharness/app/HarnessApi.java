@@ -525,13 +525,96 @@ public final class HarnessApi {
     }
 
     public static JSONObject resolveApproval(String requestId, boolean approved, String note) throws Exception {
+        return resolveApproval(requestId, approved, note, false);
+    }
+
+    public static JSONObject resolveApproval(
+        String requestId,
+        boolean approved,
+        String note,
+        boolean allowSessionScope
+    ) throws Exception {
         JSONObject body = new JSONObject();
         body.put("approved", approved);
         if (note != null && !note.trim().isEmpty()) {
             body.put("note", note.trim());
         }
+        if (allowSessionScope) {
+            body.put("allow_session_scope", true);
+        }
         String enc = URLEncoder.encode(requestId, "UTF-8");
         return postJson("/api/approvals/" + enc, body, 5000);
+    }
+
+    // === Phase 1-3: Memories, Fork/Compact, Jobs & External MCP Clients ===
+
+    public static JSONArray listMemories(String category, String query) throws Exception {
+        StringBuilder path = new StringBuilder("/api/memories");
+        String sep = "?";
+        if (category != null && !category.trim().isEmpty()) {
+            path.append(sep).append("category=").append(URLEncoder.encode(category.trim(), "UTF-8"));
+            sep = "&";
+        }
+        if (query != null && !query.trim().isEmpty()) {
+            path.append(sep).append("q=").append(URLEncoder.encode(query.trim(), "UTF-8"));
+        }
+        JSONObject obj = getJson(path.toString(), 5000);
+        return obj.optJSONArray("memories") != null ? obj.getJSONArray("memories") : new JSONArray();
+    }
+
+    public static JSONObject saveMemory(String category, String key, String content, String tagsCsv) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("category", (category == null || category.trim().isEmpty()) ? "note" : category.trim());
+        body.put("key", key == null ? "" : key.trim());
+        body.put("content", content == null ? "" : content.trim());
+        JSONArray tags = new JSONArray();
+        if (tagsCsv != null && !tagsCsv.trim().isEmpty()) {
+            for (String part : tagsCsv.split(",")) {
+                String t = part.trim();
+                if (!t.isEmpty()) tags.put(t);
+            }
+        }
+        body.put("tags", tags);
+        return postJson("/api/memories", body, 5000);
+    }
+
+    public static JSONObject deleteMemory(String id) throws Exception {
+        String enc = URLEncoder.encode(id, "UTF-8");
+        return deleteJson("/api/memories/" + enc, 5000);
+    }
+
+    public static JSONObject forkSession(String sessionId, Integer step) throws Exception {
+        JSONObject body = new JSONObject();
+        if (step != null && step > 0) {
+            body.put("step", step);
+        }
+        String enc = URLEncoder.encode(sessionId, "UTF-8");
+        return postJson("/api/sessions/" + enc + "/fork", body, 8000);
+    }
+
+    public static JSONObject compactSession(String sessionId) throws Exception {
+        String enc = URLEncoder.encode(sessionId, "UTF-8");
+        return postJson("/api/sessions/" + enc + "/compact", new JSONObject(), 20000);
+    }
+
+    public static JSONArray listJobs() throws Exception {
+        JSONObject obj = getJson("/api/jobs", 5000);
+        return obj.optJSONArray("jobs") != null ? obj.getJSONArray("jobs") : new JSONArray();
+    }
+
+    public static JSONObject cancelJob(String jobId) throws Exception {
+        String enc = URLEncoder.encode(jobId, "UTF-8");
+        return postJson("/api/jobs/" + enc + "/cancel", new JSONObject(), 5000);
+    }
+
+    public static JSONArray listMcpClients() throws Exception {
+        JSONObject obj = getJson("/api/mcp/clients", 5000);
+        return obj.optJSONArray("clients") != null ? obj.getJSONArray("clients") : new JSONArray();
+    }
+
+    public static JSONObject probeMcpClient(String id) throws Exception {
+        String enc = URLEncoder.encode(id, "UTF-8");
+        return postJson("/api/mcp/clients/" + enc + "/probe", new JSONObject(), 15000);
     }
 
     public static JSONArray listSessions() throws Exception {

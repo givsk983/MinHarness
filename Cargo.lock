@@ -860,7 +860,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mh-android"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -877,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "mh-core"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -886,6 +886,7 @@ dependencies = [
  "mh-android",
  "mh-model",
  "mh-policy",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
@@ -896,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "mh-daemon"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -922,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "mh-model"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -937,7 +938,7 @@ dependencies = [
 
 [[package]]
 name = "mh-policy"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "mh-android",
  "serde",

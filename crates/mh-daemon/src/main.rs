@@ -7,8 +7,9 @@ use clap::{Parser, Subcommand};
 use config::AppConfig;
 use mh_android::{spawn_volume_killswitch, DeviceBackend, ShellDeviceBackend, TransportMode};
 use mh_core::{
-    events::HarnessEvent, AgentRunner, ApprovalBroker, ApprovalOutcome, RunOptions,
-    SkillCultivator, SkillStore, TrajectoryStore,
+    compact_session_state, events::HarnessEvent, AgentRunner, ApprovalBroker, ApprovalOutcome,
+    HarnessProfile, JobManager, McpClientStore, McpServerConfig, MemoryCategory, MemoryStore,
+    RunOptions, SaveMemoryInput, SkillCultivator, SkillStore, TrajectoryStore,
 };
 use mh_model::{build_provider, fetch_provider_models, load_codex_auth_from_path};
 use mh_policy::{PolicyEngine, PolicyMode};
@@ -80,6 +81,9 @@ enum Commands {
         /// Run headlessly inside a background VirtualDisplay without touching main screen
         #[arg(long)]
         virtual_display: bool,
+        /// Scenario profile: full | gui_minimal | lspilot | kvm | dev
+        #[arg(long)]
+        profile: Option<String>,
     },
     /// Run as a standard JSON-RPC 2.0 MCP Server over stdio (for Claude Code / Cursor / Antigravity)
     Mcp,
@@ -105,6 +109,16 @@ enum Commands {
         #[command(subcommand)]
         action: SkillCommands,
     },
+    /// Manage persistent device & app notebook memories ("手机小本本")
+    Memory {
+        #[command(subcommand)]
+        action: MemoryCommands,
+    },
+    /// Manage registered external HTTP/SSE MCP servers
+    McpClients {
+        #[command(subcommand)]
+        action: McpClientCommands,
+    },
     /// Start HTTP + WebSocket daemon with embedded Trajectory Web UI
     Serve {
         /// Listen address (e.g. 127.0.0.1:18080 or 0.0.0.0:28080)
@@ -117,14 +131,71 @@ enum Commands {
         #[arg(long)]
         auth_token_file: Option<PathBuf>,
     },
-    /// List recorded trajectory sessions
+    /// List recorded trajectory sessions, fork checkpoints, or compact history
     Sessions {
         /// Prune old sessions keeping only the newest N sessions
         #[arg(long)]
         prune: Option<usize>,
+        #[command(subcommand)]
+        action: Option<SessionCommands>,
     },
     /// Audit / evaluate metrics for a recorded trajectory session
     Eval { session_id: String },
+}
+
+#[derive(Subcommand)]
+enum SessionCommands {
+    /// Fork an existing session from a recorded step checkpoint (or latest state)
+    Fork {
+        session_id: String,
+        #[arg(long)]
+        step: Option<u32>,
+    },
+    /// Compact a session's conversation checkpoint to reduce context size
+    Compact { session_id: String },
+}
+
+#[derive(Subcommand)]
+enum MemoryCommands {
+    /// List stored device/app/preference memories
+    List {
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+    },
+    /// Save or update a persistent memory entry
+    Add {
+        #[arg(long, default_value = "note")]
+        category: String,
+        key: String,
+        content: String,
+        #[arg(long)]
+        tag: Vec<String>,
+    },
+    /// Delete a memory entry by ID or exact key
+    Delete { id: String },
+}
+
+#[derive(Subcommand)]
+enum McpClientCommands {
+    /// List registered external MCP servers and probe their exposed tools
+    List,
+    /// Register or update an external HTTP/SSE MCP server
+    Add {
+        id: String,
+        endpoint: String,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long, default_value = "")]
+        bearer_token: String,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Probe a registered external MCP server and list its remote tools
+    Probe { id: String },
+    /// Delete a registered external MCP server
+    Delete { id: String },
 }
 
 #[derive(Subcommand)]
@@ -503,7 +574,173 @@ async fn main() -> Result<()> {
                 );
             }
         },
-        Commands::Sessions { prune } => {
+        Commands::Memory { action } => {
+            let mem_store = MemoryStore::new(cfg.memory_dir_path());
+            match action {
+                MemoryCommands::List { category, query } => {
+                    let cat = category.as_deref().map(MemoryCategory::parse);
+                    let entries = mem_store.list(cat, query.as_deref()).await?;
+                    if entries.is_empty() {
+                        println!("No memories stored yet.");
+                    } else {
+                        for e in entries {
+                            println!(
+                                "{} | [{}] {} : {} (tags=[{}])",
+                                e.id,
+                                e.category.as_str(),
+                                e.key,
+                                e.content,
+                                e.tags.join(", ")
+                            );
+                        }
+                    }
+                }
+                MemoryCommands::Add {
+                    category,
+                    key,
+                    content,
+                    tag,
+                } => {
+                    if let Some(violation) = mh_policy::audit_persisted_text(&content)
+                        .or_else(|| mh_policy::audit_persisted_text(&key))
+                    {
+                        anyhow::bail!("{}", violation);
+                    }
+                    let saved = mem_store
+                        .upsert(SaveMemoryInput {
+                            category: MemoryCategory::parse(&category),
+                            key,
+                            content,
+                            tags: tag,
+                            source_session_id: None,
+                        })
+                        .await?;
+                    println!(
+                        "Saved memory {} ([{}] {})",
+                        saved.id,
+                        saved.category.as_str(),
+                        saved.key
+                    );
+                }
+                MemoryCommands::Delete { id } => {
+                    let deleted = mem_store.delete(&id).await?;
+                    println!(
+                        "{}",
+                        if deleted {
+                            format!("Deleted memory '{}'", id)
+                        } else {
+                            format!("Memory '{}' not found", id)
+                        }
+                    );
+                }
+            }
+        }
+        Commands::McpClients { action } => {
+            let mcp_clients = McpClientStore::new(cfg.mcp_clients_dir_path());
+            match action {
+                McpClientCommands::List => {
+                    let servers = mcp_clients.list_servers().await?;
+                    if servers.is_empty() {
+                        println!("No external MCP servers registered yet.");
+                    } else {
+                        for s in &servers {
+                            println!(
+                                "{} | {} | {} | enabled={} | desc={}",
+                                s.id, s.name, s.endpoint, s.enabled, s.description
+                            );
+                        }
+                        let (tools, errs) = mcp_clients.list_tools(None).await?;
+                        if !tools.is_empty() {
+                            println!("\nRemote tools ({}):", tools.len());
+                            for t in tools {
+                                println!("  [{}] {} — {}", t.server_id, t.name, t.description);
+                            }
+                        }
+                        for e in errs {
+                            eprintln!("  [warn] {}", e);
+                        }
+                    }
+                }
+                McpClientCommands::Add {
+                    id,
+                    endpoint,
+                    name,
+                    bearer_token,
+                    description,
+                } => {
+                    let saved = mcp_clients
+                        .upsert_server(McpServerConfig {
+                            id: id.clone(),
+                            name: if name.trim().is_empty() { id } else { name },
+                            endpoint,
+                            bearer_token,
+                            headers: std::collections::HashMap::new(),
+                            enabled: true,
+                            timeout_secs: 20,
+                            description,
+                        })
+                        .await?;
+                    println!("Saved external MCP server '{}' -> {}", saved.id, saved.endpoint);
+                }
+                McpClientCommands::Probe { id } => {
+                    let srv = mcp_clients.get_server(&id).await?;
+                    let tools = mcp_clients.probe_server(&srv).await?;
+                    println!("Server '{}' exposes {} tools:", id, tools.len());
+                    for t in tools {
+                        println!("  - {} : {}", t.name, t.description);
+                    }
+                }
+                McpClientCommands::Delete { id } => {
+                    let deleted = mcp_clients.delete_server(&id).await?;
+                    println!(
+                        "{}",
+                        if deleted {
+                            format!("Deleted external MCP server '{}'", id)
+                        } else {
+                            format!("External MCP server '{}' not found", id)
+                        }
+                    );
+                }
+            }
+        }
+        Commands::Sessions { prune, action } => {
+            if let Some(sub) = action {
+                match sub {
+                    SessionCommands::Fork { session_id, step } => {
+                        let forked = store.fork_session(&session_id, step).await?;
+                        println!(
+                            "Forked session {} -> {} (from step {:?})",
+                            session_id, forked.session_id, forked.forked_from_step
+                        );
+                    }
+                    SessionCommands::Compact { session_id } => {
+                        let model_opt = if cfg.active_provider().is_some_and(|p| p.has_credentials()) {
+                            build_provider(cfg.to_model_config()).ok()
+                        } else {
+                            None
+                        };
+                        match compact_session_state(&store, model_opt.as_deref(), &session_id).await? {
+                            Some(outcome) => {
+                                println!(
+                                    "Compacted session {} ({}, id={}, compacted={} messages, saved {} chars)",
+                                    session_id,
+                                    outcome.strategy,
+                                    outcome.compaction_id,
+                                    outcome.compacted_messages,
+                                    outcome.saved_chars
+                                );
+                            }
+                            None => {
+                                println!(
+                                    "Session {} does not have enough history to compact yet.",
+                                    session_id
+                                );
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
             if let Some(keep) = prune {
                 let (deleted, freed) = store.prune_sessions(keep, 0).await?;
                 println!(
@@ -523,9 +760,10 @@ async fn main() -> Result<()> {
             } else {
                 for s in sessions {
                     println!(
-                        "{} | {:?} | turns={} steps={} | cache_hit={}/{} | {} | {}",
+                        "{} | {:?} | profile={} | turns={} steps={} | cache_hit={}/{} | {} | {}",
                         s.session_id,
                         s.status,
+                        s.profile.as_str(),
                         s.turns,
                         s.total_steps,
                         s.total_cache_hit_tokens,
@@ -546,13 +784,27 @@ async fn main() -> Result<()> {
             session,
             skill,
             virtual_display,
+            profile,
         } => {
+            let parsed_profile = match profile.as_deref() {
+                Some(raw) => Some(HarnessProfile::parse(raw).with_context(|| {
+                    format!(
+                        "invalid profile '{}', expected full | gui_minimal | lspilot | kvm | dev",
+                        raw
+                    )
+                })?),
+                None => None,
+            };
             let model = build_provider(cfg.to_model_config())?;
             let policy = Arc::new(PolicyEngine::new(cfg.to_policy_config()));
             let mut agent_cfg = cfg.to_agent_config();
             if let Some(ms) = max_steps {
                 agent_cfg.max_steps = ms;
             }
+            let memory_store = MemoryStore::new(cfg.memory_dir_path());
+            let jobs = Arc::new(JobManager::new());
+            let mcp_clients = McpClientStore::new(cfg.mcp_clients_dir_path());
+            let model_factory = web::build_model_factory(cfg.clone());
             let approvals = Arc::new(ApprovalBroker::new());
             let (tx, mut rx) = broadcast::channel::<mh_core::events::TimestampedEvent>(256);
             let cancel = CancellationToken::new();
@@ -632,10 +884,49 @@ async fn main() -> Result<()> {
                             step,
                             compacted_messages,
                             saved_chars,
+                            compaction_id,
+                            strategy,
                         } => {
                             println!(
-                                "[Step {}] Compacted {} old observations (saved {} chars)",
-                                step, compacted_messages, saved_chars
+                                "[Step {}] Compacted {} msgs ({}, id={}, saved {} chars)",
+                                step,
+                                compacted_messages,
+                                strategy.as_deref().unwrap_or("checkpoint"),
+                                compaction_id.as_deref().unwrap_or("-"),
+                                saved_chars
+                            );
+                        }
+                        HarnessEvent::OutputSpilled {
+                            step,
+                            tool_name,
+                            spill_id,
+                            total_chars,
+                            total_lines,
+                            inline_chars,
+                        } => {
+                            println!(
+                                "[Step {}] Spilled {} ({} lines / {} chars -> {} inline, id={})",
+                                step, tool_name, total_lines, total_chars, inline_chars, spill_id
+                            );
+                        }
+                        HarnessEvent::MemoryUpdated {
+                            action,
+                            memory_id,
+                            category,
+                            key,
+                        } => {
+                            println!(
+                                "[Memory] {} [{}] '{}' ({})",
+                                action, category, key, memory_id
+                            );
+                        }
+                        HarnessEvent::SessionForked {
+                            parent_session_id,
+                            forked_from_step,
+                        } => {
+                            println!(
+                                "[Fork] branched from {} @ step {}",
+                                parent_session_id, forked_from_step
                             );
                         }
                         HarnessEvent::ModelResponded {
@@ -671,32 +962,138 @@ async fn main() -> Result<()> {
                             action,
                             reason,
                             risk,
+                            options,
+                            scope_key,
                         } => {
                             println!(
                                 "\n>>> [HITL Step {} ({}, risk={:?})] {}",
                                 step, kind, risk, reason
                             );
-                            println!(
-                                ">>> Action: {}",
-                                serde_json::to_string(&action).unwrap_or_default()
-                            );
+                            if !options.is_empty() {
+                                println!(">>> Options:");
+                                for (idx, opt) in options.iter().enumerate() {
+                                    println!("    {}. {}", idx + 1, opt);
+                                }
+                            } else {
+                                println!(
+                                    ">>> Action: {}",
+                                    serde_json::to_string(&action).unwrap_or_default()
+                                );
+                            }
                             let appr = approvals_cli.clone();
+                            let options_owned = options.clone();
+                            let has_scope = scope_key.is_some();
                             tokio::task::spawn_blocking(move || {
-                                print!("Approve/Continue? [y/N] (optional note after space): ");
+                                if !options_owned.is_empty() {
+                                    print!("Pick option [1-{}] or reply text [N]: ", options_owned.len());
+                                } else if has_scope {
+                                    print!(
+                                        "Approve? [y / a(allow same category this session) / N] (optional note after space): "
+                                    );
+                                } else {
+                                    print!("Approve/Continue? [y/N] (optional note after space): ");
+                                }
                                 let _ = io::stdout().flush();
                                 let mut line = String::new();
                                 let _ = io::stdin().read_line(&mut line);
                                 let trimmed = line.trim();
-                                let approved = trimmed.to_lowercase().starts_with('y');
-                                let note = trimmed
-                                    .split_once(' ')
-                                    .map(|(_, rest)| rest.trim().to_string())
-                                    .filter(|s| !s.is_empty());
+                                let lower = trimmed.to_ascii_lowercase();
+                                let (approved, allow_session_scope, note) = if !options_owned.is_empty() {
+                                    let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+                                    if let Ok(idx) = first_tok.parse::<usize>() {
+                                        if idx >= 1 && idx <= options_owned.len() {
+                                            let chosen = &options_owned[idx - 1];
+                                            let rest = trimmed[first_tok.len()..].trim();
+                                            let full_note = if rest.is_empty() {
+                                                chosen.clone()
+                                            } else {
+                                                format!("{} ({})", chosen, rest)
+                                            };
+                                            (true, false, Some(full_note))
+                                        } else {
+                                            (false, false, None)
+                                        }
+                                    } else if !trimmed.is_empty()
+                                        && lower != "n"
+                                        && lower != "no"
+                                    {
+                                        (true, false, Some(trimmed.to_string()))
+                                    } else {
+                                        (false, false, None)
+                                    }
+                                } else {
+                                    let is_scope = lower == "a" || lower.starts_with("a ");
+                                    let is_yes = lower.starts_with('y') || is_scope;
+                                    let n = trimmed
+                                        .split_once(' ')
+                                        .map(|(_, rest)| rest.trim().to_string())
+                                        .filter(|s| !s.is_empty());
+                                    (is_yes, has_scope && is_scope, n)
+                                };
                                 tokio::runtime::Handle::current().block_on(appr.resolve(
                                     &request_id,
-                                    ApprovalOutcome { approved, note },
+                                    ApprovalOutcome {
+                                        approved,
+                                        note,
+                                        allow_session_scope,
+                                    },
                                 ));
                             });
+                        }
+                        HarnessEvent::TodoUpdated {
+                            step,
+                            items,
+                            completed,
+                            total,
+                            active_title,
+                        } => {
+                            let active = active_title.as_deref().unwrap_or("-");
+                            let titles: Vec<String> = items
+                                .iter()
+                                .map(|i| format!("[{:?}] {}", i.status, i.title))
+                                .collect();
+                            println!(
+                                "[Step {}] Todo {}/{} (active={}): {}",
+                                step,
+                                completed,
+                                total,
+                                active,
+                                titles.join(" | ")
+                            );
+                        }
+                        HarnessEvent::JobUpdated {
+                            job_id,
+                            kind,
+                            label,
+                            status,
+                            output_preview,
+                        } => {
+                            let preview = if output_preview.trim().is_empty() {
+                                String::new()
+                            } else {
+                                format!(" -> {}", output_preview.trim())
+                            };
+                            println!("[Job {}] {} '{}' {:?}{}", job_id, kind, label, status, preview);
+                        }
+                        HarnessEvent::SubagentEvent {
+                            step,
+                            subagent_session_id,
+                            status,
+                            model,
+                            profile,
+                            virtual_display,
+                            summary,
+                        } => {
+                            println!(
+                                "[Step {}] Subagent {} ({}, profile={}, vdisplay={}) [{}]: {}",
+                                step,
+                                subagent_session_id,
+                                status,
+                                profile,
+                                virtual_display,
+                                model,
+                                summary
+                            );
                         }
                         HarnessEvent::ActionExecuted {
                             step,
@@ -729,9 +1126,21 @@ async fn main() -> Result<()> {
                             total_prompt_tokens,
                             total_cache_hit_tokens,
                             total_completion_tokens,
+                            action_cards,
                         } => {
                             println!("\n=== Finished: {:?} (steps={}) ===", status, total_steps);
                             println!("Summary: {}", summary);
+                            if !action_cards.is_empty() {
+                                println!("Action Cards:");
+                                for c in action_cards {
+                                    println!(
+                                        "  - [{} ({})]: {}",
+                                        c.label,
+                                        c.kind.as_deref().unwrap_or("followup"),
+                                        c.prompt
+                                    );
+                                }
+                            }
                             println!(
                                 "Tokens: prompt={} (cache_hit={}), completion={}",
                                 total_prompt_tokens,
@@ -753,7 +1162,11 @@ async fn main() -> Result<()> {
                 approvals,
                 tx,
             )
-            .with_skills(skills);
+            .with_skills(skills)
+            .with_memory(memory_store)
+            .with_jobs(jobs)
+            .with_mcp_clients(mcp_clients)
+            .with_model_factory(model_factory);
             let res = runner
                 .run_with_options(
                     &task,
@@ -762,6 +1175,7 @@ async fn main() -> Result<()> {
                         skill_ids: skill,
                         practice_skill_id: None,
                         virtual_display,
+                        profile: parsed_profile,
                     },
                     cancel,
                 )

@@ -1,5 +1,6 @@
+use crate::profile::HarnessProfile;
 use anyhow::{anyhow, Context, Result};
-use mh_android::{AndroidKey, GuiAction};
+use mh_android::{ActionCard, AndroidKey, GuiAction, TodoItem};
 use mh_model::{FunctionDefinition, ToolDefinition};
 use serde_json::{json, Value};
 
@@ -33,13 +34,69 @@ pub fn build_gui_tools_full(
     build_gui_tools_with_dev(include_shell, enable_vision, enable_skills, false)
 }
 
-/// Build the full tool definitions including optional Vision, Root/KernelSU, Skill, and on-device Dev tools.
+/// Build the full tool definitions under `HarnessProfile::Full` (without new spill/memory toggles for backwards compatibility).
 pub fn build_gui_tools_with_dev(
     include_shell: bool,
     enable_vision: bool,
     enable_skills: bool,
     enable_dev_tools: bool,
 ) -> Vec<ToolDefinition> {
+    build_tools_for_profile(
+        HarnessProfile::Full,
+        include_shell,
+        enable_vision,
+        enable_skills,
+        enable_dev_tools,
+        false,
+        false,
+    )
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ToolBuildFlags {
+    pub profile: HarnessProfile,
+    pub include_shell: bool,
+    pub enable_vision: bool,
+    pub enable_skills: bool,
+    pub enable_dev_tools: bool,
+    pub enable_memory: bool,
+    pub enable_spill: bool,
+    pub enable_subagent: bool,
+    pub enable_mcp_clients: bool,
+}
+
+/// Build the profile-scoped tool definitions passed to the LLM (`dsh-official-bundles` style).
+pub fn build_tools_for_profile(
+    profile: HarnessProfile,
+    include_shell: bool,
+    enable_vision: bool,
+    enable_skills: bool,
+    enable_dev_tools: bool,
+    enable_memory: bool,
+    enable_spill: bool,
+) -> Vec<ToolDefinition> {
+    build_tools_with_flags(ToolBuildFlags {
+        profile,
+        include_shell,
+        enable_vision,
+        enable_skills,
+        enable_dev_tools,
+        enable_memory,
+        enable_spill,
+        enable_subagent: false,
+        enable_mcp_clients: false,
+    })
+}
+
+/// Full tool schema builder including background jobs, one-shot subagent delegation, and external MCP clients.
+pub fn build_tools_with_flags(flags: ToolBuildFlags) -> Vec<ToolDefinition> {
+    let profile = flags.profile;
+    let include_shell = flags.include_shell;
+    let enable_vision = flags.enable_vision;
+    let enable_skills = flags.enable_skills;
+    let enable_dev_tools = flags.enable_dev_tools;
+    let enable_memory = flags.enable_memory;
+    let enable_spill = flags.enable_spill;
     let mut tools = vec![
         tool(
             "launch_app",
@@ -176,22 +233,40 @@ pub fn build_gui_tools_with_dev(
         ),
         tool(
             "ask_user",
-            "Pause and ask the human user to take over or clarify (REQUIRED for login, SMS OTP, CAPTCHA, payment confirmation, passwords, lock screen unlock, or ambiguous personal choices).",
+            "Pause and ask the human user to take over or clarify (REQUIRED for login, SMS OTP, CAPTCHA, payment confirmation, passwords, lock screen unlock, or choices). Optionally pass 2-5 short clickable `options` for mobile tap buttons.",
             json!({
                 "type": "object",
                 "properties": {
-                    "reason": { "type": "string", "description": "Clear explanation of what the user needs to do or confirm." }
+                    "reason": { "type": "string", "description": "Clear explanation of what the user needs to do or confirm." },
+                    "options": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional 2-5 short quick-reply button labels shown on mobile/Web UI."
+                    }
                 },
                 "required": ["reason"]
             }),
         ),
         tool(
             "done",
-            "Finish the task and report the final answer or result summary to the user.",
+            "Finish the task and report the final answer or result summary to the user. Optionally attach `action_cards` for 1-tap follow-up buttons.",
             json!({
                 "type": "object",
                 "properties": {
-                    "summary": { "type": "string", "description": "Concise final summary or extracted information." }
+                    "summary": { "type": "string", "description": "Concise final summary or extracted information." },
+                    "action_cards": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "label": { "type": "string", "description": "Short button label (2-10 words)." },
+                                "prompt": { "type": "string", "description": "Follow-up task prompt sent when clicked." },
+                                "kind": { "type": "string", "enum": ["primary", "secondary", "warning"] }
+                            },
+                            "required": ["label", "prompt"]
+                        },
+                        "description": "Optional quick follow-up action buttons displayed below the final answer."
+                    }
                 },
                 "required": ["summary"]
             }),
@@ -224,7 +299,46 @@ pub fn build_gui_tools_with_dev(
                 "required": ["operation"]
             }),
         ),
+        tool(
+            "update_todo",
+            "Update the visible multi-step task checklist shown in Android 16 Live Update capsule, floating overlay, and Web UI. Use for 3+ step tasks so the user sees exact progress.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "title": { "type": "string", "description": "Short step label (2-12 words)." },
+                                "status": { "type": "string", "enum": ["pending", "in_progress", "done", "skipped", "failed"] }
+                            },
+                            "required": ["id", "title", "status"]
+                        }
+                    }
+                },
+                "required": ["items"]
+            }),
+        ),
     ];
+
+    if enable_spill {
+        tools.push(tool(
+            "read_spilled_output",
+            "Read a line slice or search by keyword inside an oversized tool output that was spilled to session storage (referenced by spill_id).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "spill_id": { "type": "string", "description": "Spill handle ID (e.g. 'spill_s004_00')." },
+                    "query": { "type": "string", "description": "Optional case-insensitive keyword to search within the spilled output." },
+                    "start_line": { "type": "integer", "minimum": 1, "default": 1, "description": "1-based start line when browsing sequentially." },
+                    "max_lines": { "type": "integer", "minimum": 1, "maximum": 400, "default": 120 }
+                },
+                "required": ["spill_id"]
+            }),
+        ));
+    }
 
     if enable_vision {
         tools.push(tool(
@@ -240,7 +354,7 @@ pub fn build_gui_tools_with_dev(
         ));
     }
 
-    if include_shell {
+    if profile.include_notifications(include_shell) {
         tools.push(tool(
             "read_notifications",
             "Read active Android notification summaries (titles & texts) without switching apps. Requires human confirmation in safe_gui mode.",
@@ -251,6 +365,9 @@ pub fn build_gui_tools_with_dev(
                 }
             }),
         ));
+    }
+
+    if profile.include_clipboard(include_shell) {
         tools.push(tool(
             "clipboard",
             "Read ('get') or write ('set') the Android system clipboard. Reading requires confirmation in safe_gui mode.",
@@ -263,6 +380,9 @@ pub fn build_gui_tools_with_dev(
                 "required": ["operation"]
             }),
         ));
+    }
+
+    if profile.include_root_shell(include_shell) {
         tools.push(tool(
             "probe_system",
             "Read-only root kernel/hardware/KernelSU probe (auto-allowed, zero UI clicks). Use scope='battery' for true fuel-gauge battery health (charge_full, charge_full_design, cycle_count, qcom-battery soh/resistance), 'hardware' for SoC/CPU cluster freq tables/WALT/cpu_boost/GPU devfreq & KGSL power levels/IO scheduler/thermal policy/uclamp, 'ksu' for KernelSU version, installed modules, Zygisk/LSPosed and Download zips, or 'all'.",
@@ -293,6 +413,9 @@ pub fn build_gui_tools_with_dev(
                 }
             }),
         ));
+    }
+
+    if profile.include_ksu(include_shell) {
         tools.push(tool(
             "create_ksu_module",
             "Generate and package a standard flashable Magisk/KernelSU/APatch module .zip natively in Rust and save it to /sdcard/Download/MinHarness/<id>.zip. Always run probe_system(scope='hardware') first when creating performance/scheduler modules so CPU policies, frequencies, and GPU paths match this exact device. Scripts are statically audited; service.sh should wait for sys.boot_completed=1 and guard every sysfs write with [ -w ... ].",
@@ -346,6 +469,9 @@ pub fn build_gui_tools_with_dev(
                 "required": ["repo"]
             }),
         ));
+    }
+
+    if profile.include_root_shell(include_shell) {
         tools.push(tool(
             "shell",
             "Run a custom Android shell command when specialized tools above do not cover the query (root commands require human approval; destructive commands & bypasses are hard-blocked). ALWAYS provide a concise Chinese `purpose` explaining what this command reads or modifies so the user can review and approve it.",
@@ -362,6 +488,9 @@ pub fn build_gui_tools_with_dev(
                 "required": ["command", "purpose"]
             }),
         ));
+    }
+
+    if profile.include_kvm(include_shell) {
         tools.push(tool(
             "kvm_status",
             "Probe L3 Physical AI KVM hardware capabilities (kernel CONFIG_USB_CONFIGFS_F_HID & F_MASS_STORAGE, /config/usb_gadget/g1, active /dev/hidg* devices, ISO directory, and Camera2 lenses). Always auto-allowed.",
@@ -460,6 +589,9 @@ pub fn build_gui_tools_with_dev(
                 "required": ["operation"]
             }),
         ));
+    }
+
+    if profile.include_lspilot(include_shell) {
         tools.push(tool(
             "pilot_status",
             "Probe Root/Zygisk/LSPosed activation status, MinHarness module activity, on-device DEX compiler SDK readiness, foreground package, and all apps with active LSPilot rules or dynamic .dex scripts.",
@@ -528,7 +660,7 @@ pub fn build_gui_tools_with_dev(
         ));
     }
 
-    if include_shell || enable_dev_tools {
+    if profile.include_pilot_deploy(include_shell, enable_dev_tools) {
         tools.push(tool(
             "pilot_deploy_script",
             "Compile a single Java hook class on-device via ecj+d8 directly to a standalone .dex (zero APK rebuild/reinstall) and deploy it to /data/data/<pkg>/cache/mh_pilot/scripts/ for InMemoryDexClassLoader execution. Class must have public void init(XC_LoadPackage.LoadPackageParam, java.util.function.Consumer<String>).",
@@ -600,7 +732,47 @@ pub fn build_gui_tools_with_dev(
         ));
     }
 
-    if enable_dev_tools {
+    if enable_memory {
+        tools.push(tool(
+            "memory_save",
+            "Save or update a persistent fact in the device notebook ('手机小本本'): SoC/Root/LSPosed environment ('device'), reverse-engineered class/method names for an app ('app'), user preference ('preference'), or general note ('note').",
+            json!({
+                "type": "object",
+                "properties": {
+                    "category": { "type": "string", "enum": ["device", "app", "preference", "note"], "default": "note" },
+                    "key": { "type": "string", "description": "Short unique label or package name (e.g. 'soc_hardware' or 'com.example.shop')." },
+                    "content": { "type": "string", "description": "Concise factual details worth remembering across sessions." },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["key", "content"]
+            }),
+        ));
+        tools.push(tool(
+            "memory_search",
+            "Search or list saved device/app memories in the persistent notebook.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "category": { "type": "string", "enum": ["device", "app", "preference", "note"] },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 15 }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "memory_delete",
+            "Delete an obsolete or inaccurate memory entry by id or exact key.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" }
+                },
+                "required": ["id"]
+            }),
+        ));
+    }
+
+    if profile.include_dev_studio(enable_dev_tools) {
         tools.push(tool(
             "dev_sdk_status",
             "Check whether the on-device Method A native Android build SDK (aapt2, ecj-art.jar, d8-art.jar, apksigner-art.jar, android.jar, debug.keystore, ART runtime) is installed and list existing projects.",
@@ -705,6 +877,9 @@ pub fn build_gui_tools_with_dev(
                 "required": ["project_id"]
             }),
         ));
+    }
+
+    if profile.include_dev_inspect_and_logcat(include_shell, enable_dev_tools) {
         tools.push(tool(
             "dev_read_logcat",
             "Read recent Android logcat lines filtered by package name, tag, or errors_only (*:E) to debug runtime crashes.",
@@ -727,6 +902,97 @@ pub fn build_gui_tools_with_dev(
                     "package_name": { "type": "string", "description": "Optional target package name (defaults to foreground app)." },
                     "mode": { "type": "string", "enum": ["all", "ui", "package", "lsposed"], "default": "all" }
                 }
+            }),
+        ));
+    }
+
+    if profile.include_root_shell(include_shell) || profile.include_dev_studio(enable_dev_tools) {
+        tools.push(tool(
+            "job_start",
+            "Start a long-running system operation asynchronously in the background (shell, dev_build_apk, forensics, or logcat) without blocking the conversation loop. Returns job_id.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["shell", "dev_build_apk", "forensics", "logcat"] },
+                    "label": { "type": "string", "description": "Short human-readable job label." },
+                    "command": { "type": "string", "description": "Required when kind='shell'." },
+                    "as_root": { "type": "boolean", "default": false },
+                    "purpose": { "type": "string", "description": "Chinese/plain explanation when kind='shell'." },
+                    "project_id": { "type": "string", "description": "Required when kind='dev_build_apk'." },
+                    "install": { "type": "boolean", "default": false },
+                    "clean": { "type": "boolean", "default": false },
+                    "focus": { "type": "string", "enum": ["all", "power", "fps", "thermal", "wakelocks"] },
+                    "package_name": { "type": "string" },
+                    "sample_secs": { "type": "integer", "minimum": 1, "maximum": 8 },
+                    "lines": { "type": "integer", "minimum": 10, "maximum": 500 }
+                },
+                "required": ["kind"]
+            }),
+        ));
+        tools.push(tool(
+            "job_status",
+            "Check background job status and retrieve output (optionally wait up to 30s for a specific job_id to finish).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "Optional job_id; omit to list all jobs." },
+                    "wait_secs": { "type": "integer", "minimum": 0, "maximum": 30, "default": 0 }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "job_cancel",
+            "Cancel a running background job by job_id.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string" }
+                },
+                "required": ["job_id"]
+            }),
+        ));
+    }
+
+    if flags.enable_subagent {
+        tools.push(tool(
+            "delegate_subagent",
+            "Delegate a focused, self-contained child task to a one-shot subagent (optionally running in a background VirtualDisplay or on a faster child model/profile) and return its summary.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "goal": { "type": "string", "description": "Clear, self-contained objective for the subagent." },
+                    "profile": { "type": "string", "enum": ["full", "gui_minimal", "lspilot", "kvm", "dev"] },
+                    "model": { "type": "string", "description": "Optional child model ID override (defaults to configured subagent_model or parent model)." },
+                    "virtual_display": { "type": "boolean", "default": false, "description": "Run the subagent inside a headless VirtualDisplay." },
+                    "max_steps": { "type": "integer", "minimum": 1, "maximum": 25, "default": 12 }
+                },
+                "required": ["goal"]
+            }),
+        ));
+    }
+
+    if flags.enable_mcp_clients {
+        tools.push(tool(
+            "mcp_list_tools",
+            "Discover tools exposed by external MCP servers registered in MinHarness (e.g. remote PC tools, DeepSeek-OCR-2 service, HomeAssistant).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "server_id": { "type": "string", "description": "Optional server_id filter; omit to probe all enabled external MCP servers." }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "mcp_call_tool",
+            "Invoke a tool on a registered external MCP server (subject to safety policy approval in safe_gui mode).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "server_id": { "type": "string" },
+                    "tool_name": { "type": "string" },
+                    "arguments_json": { "type": "string", "default": "{}", "description": "JSON object string of arguments for the remote MCP tool." }
+                },
+                "required": ["server_id", "tool_name"]
             }),
         ));
     }
@@ -863,12 +1129,55 @@ pub fn parse_tool_call(name: &str, raw_args: &str) -> Result<GuiAction> {
         "wait" => Ok(GuiAction::Wait {
             seconds: v.get("seconds").and_then(|x| x.as_f64()).unwrap_or(2.0) as f32,
         }),
-        "ask_user" => Ok(GuiAction::AskUser {
-            reason: get_str("reason")?,
-        }),
-        "done" => Ok(GuiAction::Done {
-            summary: get_str("summary")?,
-        }),
+        "ask_user" => {
+            let options = v
+                .get("options")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .take(5)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(GuiAction::AskUser {
+                reason: get_str("reason")?,
+                options,
+            })
+        }
+        "done" => {
+            let action_cards = v
+                .get("action_cards")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let label = item.get("label")?.as_str()?.trim().to_string();
+                            let prompt = item.get("prompt")?.as_str()?.trim().to_string();
+                            if label.is_empty() || prompt.is_empty() {
+                                return None;
+                            }
+                            let kind = item
+                                .get("kind")
+                                .and_then(|k| k.as_str())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            Some(ActionCard {
+                                label,
+                                prompt,
+                                kind,
+                            })
+                        })
+                        .take(4)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(GuiAction::Done {
+                summary: get_str("summary")?,
+                action_cards,
+            })
+        }
         "fail" => Ok(GuiAction::Fail {
             reason: get_str("reason")?,
         }),
@@ -1210,6 +1519,241 @@ pub fn parse_tool_call(name: &str, raw_args: &str) -> Result<GuiAction> {
             package_name: get_str("package_name")?,
             lines: get_u32("lines"),
         }),
+        "read_spilled_output" => Ok(GuiAction::ReadSpilledOutput {
+            spill_id: get_str("spill_id")?,
+            query: v.get("query").and_then(|x| x.as_str()).map(String::from),
+            start_line: v
+                .get("start_line")
+                .and_then(|x| x.as_u64())
+                .map(|n| n as usize),
+            max_lines: v
+                .get("max_lines")
+                .and_then(|x| x.as_u64())
+                .map(|n| n as usize),
+        }),
+        "memory_save" => {
+            let tags = v
+                .get("tags")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(GuiAction::MemorySave {
+                category: v
+                    .get("category")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("note")
+                    .to_string(),
+                key: get_str("key")?,
+                content: get_str("content")?,
+                tags,
+            })
+        }
+        "memory_search" => Ok(GuiAction::MemorySearch {
+            query: v.get("query").and_then(|x| x.as_str()).map(String::from),
+            category: v.get("category").and_then(|x| x.as_str()).map(String::from),
+            limit: v.get("limit").and_then(|x| x.as_u64()).map(|n| n as usize),
+        }),
+        "memory_delete" => Ok(GuiAction::MemoryDelete {
+            id: get_str("id")?,
+        }),
+        "update_todo" => {
+            let arr = v
+                .get("items")
+                .and_then(|x| x.as_array())
+                .ok_or_else(|| anyhow!("update_todo missing 'items' array"))?;
+            let items = arr
+                .iter()
+                .filter_map(|item| {
+                    let id = item.get("id")?.as_str()?.trim().to_string();
+                    let title = item.get("title")?.as_str()?.trim().to_string();
+                    let status = item
+                        .get("status")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("pending")
+                        .trim()
+                        .to_string();
+                    if id.is_empty() || title.is_empty() {
+                        None
+                    } else {
+                        Some(TodoItem { id, title, status })
+                    }
+                })
+                .take(16)
+                .collect();
+            Ok(GuiAction::UpdateTodo { items })
+        }
+        "job_start" => Ok(GuiAction::JobStart {
+            kind: get_str("kind")?,
+            label: v.get("label").and_then(|x| x.as_str()).map(String::from),
+            command: v.get("command").and_then(|x| x.as_str()).map(String::from),
+            as_root: v.get("as_root").and_then(|x| x.as_bool()).unwrap_or(false),
+            purpose: v
+                .get("purpose")
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            project_id: v
+                .get("project_id")
+                .and_then(|x| x.as_str())
+                .map(String::from),
+            install: v.get("install").and_then(|x| x.as_bool()).unwrap_or(false),
+            clean: v.get("clean").and_then(|x| x.as_bool()).unwrap_or(false),
+            focus: v.get("focus").and_then(|x| x.as_str()).map(String::from),
+            package_name: v
+                .get("package_name")
+                .and_then(|x| x.as_str())
+                .map(String::from),
+            sample_secs: get_u32("sample_secs"),
+            lines: get_u32("lines"),
+        }),
+        "job_status" => Ok(GuiAction::JobStatus {
+            job_id: v.get("job_id").and_then(|x| x.as_str()).map(String::from),
+            wait_secs: v.get("wait_secs").and_then(|x| x.as_u64()),
+        }),
+        "job_cancel" => Ok(GuiAction::JobCancel {
+            job_id: get_str("job_id")?,
+        }),
+        "delegate_subagent" => Ok(GuiAction::DelegateSubagent {
+            goal: get_str("goal")?,
+            profile: v.get("profile").and_then(|x| x.as_str()).map(String::from),
+            model: v.get("model").and_then(|x| x.as_str()).map(String::from),
+            virtual_display: v
+                .get("virtual_display")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            max_steps: get_u32("max_steps"),
+        }),
+        "mcp_list_tools" => Ok(GuiAction::McpListTools {
+            server_id: v
+                .get("server_id")
+                .and_then(|x| x.as_str())
+                .map(String::from),
+        }),
+        "mcp_call_tool" => {
+            let arguments_json = match v.get("arguments_json") {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) if !other.is_null() => other.to_string(),
+                _ => match v.get("arguments") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(obj) if !obj.is_null() => obj.to_string(),
+                    _ => "{}".to_string(),
+                },
+            };
+            Ok(GuiAction::McpCallTool {
+                server_id: get_str("server_id")?,
+                tool_name: get_str("tool_name")?,
+                arguments_json,
+            })
+        }
         other => Err(anyhow!("unknown tool '{}'", other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_tool_filtering_reduces_schema_surface_dramatically() {
+        let full = build_tools_for_profile(HarnessProfile::Full, true, true, true, true, true, true);
+        let gui = build_tools_for_profile(
+            HarnessProfile::GuiMinimal,
+            true,
+            false,
+            true,
+            true,
+            true,
+            true,
+        );
+        let pilot = build_tools_for_profile(
+            HarnessProfile::Lspilot,
+            true,
+            false,
+            false,
+            true,
+            true,
+            true,
+        );
+        let kvm = build_tools_for_profile(HarnessProfile::Kvm, true, false, false, true, true, true);
+
+        assert!(full.len() > gui.len() + 20);
+        assert!(!gui.iter().any(|t| t.function.name.starts_with("kvm_")));
+        assert!(!gui.iter().any(|t| t.function.name.starts_with("pilot_")));
+        assert!(!gui.iter().any(|t| t.function.name.starts_with("dev_")));
+        assert!(gui.iter().any(|t| t.function.name == "read_spilled_output"));
+        assert!(gui.iter().any(|t| t.function.name == "memory_save"));
+
+        assert!(pilot.iter().any(|t| t.function.name == "pilot_analyze_apk"));
+        assert!(pilot.iter().any(|t| t.function.name == "pilot_deploy_script"));
+        assert!(pilot.iter().any(|t| t.function.name == "dev_inspect_app"));
+        assert!(!pilot.iter().any(|t| t.function.name == "dev_build_apk"));
+
+        assert!(kvm.iter().any(|t| t.function.name == "kvm_capture_camera"));
+        assert!(kvm.iter().any(|t| t.function.name == "clipboard"));
+        assert!(!kvm.iter().any(|t| t.function.name == "pilot_status"));
+    }
+
+    #[test]
+    fn parses_spill_and_memory_tool_calls() {
+        let spill = parse_tool_call(
+            "read_spilled_output",
+            r#"{"spill_id":"spill_s002_00","query":"Token","max_lines":50}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            spill,
+            GuiAction::ReadSpilledOutput {
+                max_lines: Some(50),
+                ..
+            }
+        ));
+
+        let mem = parse_tool_call(
+            "memory_save",
+            r#"{"category":"device","key":"SoC","content":"SM8650","tags":["hw"]}"#,
+        )
+        .unwrap();
+        assert!(matches!(mem, GuiAction::MemorySave { .. }));
+
+        let ask = parse_tool_call(
+            "ask_user",
+            r#"{"reason":"选择方案","options":["方案A","方案B"]}"#,
+        )
+        .unwrap();
+        assert!(matches!(ask, GuiAction::AskUser { options, .. } if options.len() == 2));
+
+        let done = parse_tool_call(
+            "done",
+            r#"{"summary":"完成","action_cards":[{"label":"恢复USB","prompt":"恢复默认USB","kind":"primary"}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(done, GuiAction::Done { action_cards, .. } if action_cards.len() == 1));
+
+        let todo = parse_tool_call(
+            "update_todo",
+            r#"{"items":[{"id":"1","title":"检查环境","status":"done"}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(todo, GuiAction::UpdateTodo { items } if items.len() == 1));
+
+        let mcp = parse_tool_call(
+            "mcp_call_tool",
+            r#"{"server_id":"ocr","tool_name":"extract","arguments":{"lang":"zh"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(mcp, GuiAction::McpCallTool { .. }));
+
+        let child_tools = build_tools_with_flags(ToolBuildFlags {
+            enable_subagent: false,
+            enable_mcp_clients: true,
+            ..Default::default()
+        });
+        assert!(!child_tools.iter().any(|t| t.function.name == "delegate_subagent"));
+        assert!(child_tools.iter().any(|t| t.function.name == "update_todo"));
+        assert!(child_tools.iter().any(|t| t.function.name == "mcp_list_tools"));
     }
 }

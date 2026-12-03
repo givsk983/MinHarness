@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use mh_android::GuiAction;
+use mh_android::{ActionCard, GuiAction, TodoItem};
 use mh_model::{TokenUsage, ToolCall};
 use mh_policy::{PolicyMode, RiskLevel};
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,28 @@ pub enum HarnessEvent {
         step: u32,
         compacted_messages: usize,
         saved_chars: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compaction_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strategy: Option<String>,
+    },
+    OutputSpilled {
+        step: u32,
+        tool_name: String,
+        spill_id: String,
+        total_chars: usize,
+        total_lines: usize,
+        inline_chars: usize,
+    },
+    MemoryUpdated {
+        action: String, // "saved" | "deleted"
+        memory_id: String,
+        category: String,
+        key: String,
+    },
+    SessionForked {
+        parent_session_id: String,
+        forked_from_step: u32,
     },
     ApprovalRequested {
         request_id: String,
@@ -78,11 +100,17 @@ pub enum HarnessEvent {
         action: GuiAction,
         reason: String,
         risk: Option<RiskLevel>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope_key: Option<String>,
     },
     ApprovalResolved {
         request_id: String,
         approved: bool,
         note: Option<String>,
+        #[serde(default)]
+        allow_session_scope: bool,
     },
     /// Emitted immediately before a physical screen touch action so overlays can dodge/ghost out of the way.
     ActionStarting {
@@ -112,6 +140,30 @@ pub enum HarnessEvent {
         version: u32,
         action: String, // "created" | "evolved" | "lesson_added"
     },
+    TodoUpdated {
+        step: u32,
+        items: Vec<TodoItem>,
+        completed: usize,
+        total: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_title: Option<String>,
+    },
+    JobUpdated {
+        job_id: String,
+        kind: String,
+        label: String,
+        status: String,
+        output_preview: String,
+    },
+    SubagentEvent {
+        step: u32,
+        subagent_session_id: String,
+        status: String,
+        model: String,
+        profile: String,
+        virtual_display: bool,
+        summary: String,
+    },
     SessionFinished {
         status: SessionStatus,
         summary: String,
@@ -119,6 +171,8 @@ pub enum HarnessEvent {
         total_prompt_tokens: u64,
         total_cache_hit_tokens: u64,
         total_completion_tokens: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        action_cards: Vec<ActionCard>,
     },
 }
 

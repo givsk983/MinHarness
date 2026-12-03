@@ -155,6 +155,7 @@
     <span class="pill" id="run-pill">空闲</span>
     <button class="secondary" onclick="openProvidersModal()">🤖 AI 接入</button>
     <button class="purple" onclick="openSkillsModal()">🌱 Skill 工坊 <span id="skill-count-badge"></span></button>
+    <button class="secondary" onclick="openMemoryModal()">🧠 记忆本</button>
     <button class="secondary" onclick="openVDisplayModal()">🖥️ 虚拟屏</button>
     <button class="secondary" onclick="openKvmModal()">⌨️ 物理KVM</button>
     <button class="secondary" onclick="openPilotModal()">🧬 LSPilot</button>
@@ -171,12 +172,14 @@
       <h3 style="color:var(--warn);margin-top:0;">⚠️ 需要人工确认 / 接管 (HITL)</h3>
       <div id="approval-reason" style="margin-bottom:8px;"></div>
       <pre id="approval-action"></pre>
+      <div id="approval-options" class="chip-row" style="margin-bottom:8px;display:none;"></div>
       <div class="row">
         <input id="approval-note" placeholder="可选：给 AI 的补充说明（例如：已完成登录，请继续）" />
       </div>
       <div class="row">
-        <button class="success" onclick="sendApproval(true)">✅ 批准 / 继续</button>
-        <button class="danger" onclick="sendApproval(false)">🛑 拒绝 / 取消</button>
+        <button class="success" onclick="sendApproval(true, false)">✅ 批准 / 继续</button>
+        <button id="btn-approve-scope" class="secondary" style="display:none;" onclick="sendApproval(true, true)">✅ 本轮同类免确认</button>
+        <button class="danger" onclick="sendApproval(false, false)">🛑 拒绝 / 取消</button>
       </div>
     </div>
 
@@ -213,6 +216,14 @@
         <div style="display:flex;gap:8px;align-items:center;flex:1;min-width:200px;flex-wrap:wrap;">
           <select id="skill-select" style="max-width:240px;">
             <option value="">🌱 自动匹配 Skill（默认）</option>
+          </select>
+          <select id="profile-select" style="max-width:165px;" title="按场景按需裁剪工具集省 Token">
+            <option value="">场景：默认配置</option>
+            <option value="full">全能极客 (full)</option>
+            <option value="gui_minimal">精简操作 (gui_minimal)</option>
+            <option value="lspilot">LSPilot 逆向 (lspilot)</option>
+            <option value="kvm">物理 KVM (kvm)</option>
+            <option value="dev">端上开发 (dev)</option>
           </select>
           <button class="secondary sm" onclick="openSkillsModal('cultivate')">+ 培养 Skill</button>
           <label class="chk" style="margin:0;font-size:12px;" title="在不可见虚拟副屏中运行任务，不抢占手机当前前台屏幕"><input type="checkbox" id="chk-vdisplay" /> 🖥️ 后台虚拟屏执行</label>
@@ -427,11 +438,26 @@
       <div class="field"><label>监听地址（127.0.0.1 仅本机 / 0.0.0.0 局域网）</label><input id="cfg-bind" placeholder="127.0.0.1:18080" /></div>
     </div>
     <div class="field"><label>GitHub 下载镜像前缀（可选，如 https://gh-proxy.com）</label><input id="cfg-gh-proxy" placeholder="留空直连 GitHub" /></div>
+    <div class="split-2">
+      <div class="field">
+        <label>默认工具场景 Profile（省 Token）</label>
+        <select id="cfg-profile">
+          <option value="full">全能极客 (full)</option>
+          <option value="gui_minimal">精简操作 (gui_minimal)</option>
+          <option value="lspilot">LSPilot 逆向 (lspilot)</option>
+          <option value="kvm">物理 KVM (kvm)</option>
+          <option value="dev">端上开发 (dev)</option>
+        </select>
+      </div>
+      <div class="field"><label>子 Agent 专用模型（留空则沿用主模型）</label><input id="cfg-subagent-model" placeholder="如 deepseek-chat 或 provider:model" /></div>
+    </div>
+    <div class="field"><label>超长输出磁盘溢写阈值（字符数，0 = 禁用溢写）</label><input id="cfg-spill-chars" type="number" min="0" max="200000" placeholder="12000" /></div>
     <div class="field">
       <label>单次任务最大步数（填 0 或留空 = 无限制，不设上限）</label>
       <input id="cfg-steps" type="number" min="0" placeholder="0 = 无限制" />
       <label class="chk" style="margin-top:6px;"><input type="checkbox" id="cfg-steps-unlimited" onchange="onUnlimitedStepsToggle()" /> 不限制单次任务步数（无上限）</label>
     </div>
+    <label class="chk"><input type="checkbox" id="cfg-memory" /> 启用「手机小本本」持久记忆（Device / App / 偏好）</label>
     <label class="chk"><input type="checkbox" id="cfg-skills" /> 启用 Skill 技能库与自主培养工具</label>
     <label class="chk"><input type="checkbox" id="cfg-shell" /> 启用 Root / KernelSU 极客工具链</label>
     <label class="chk"><input type="checkbox" id="cfg-vision" /> 启用按需多模态视觉兜底（需多模态模型）</label>
@@ -440,6 +466,48 @@
     <div class="row" style="justify-content:flex-end;margin-top:14px;">
       <button class="secondary" onclick="closeSettings()">取消</button>
       <button onclick="saveSettings()">保存配置</button>
+    </div>
+  </div>
+</div>
+
+<!-- Persistent Device & App Memory Modal -->
+<div class="modal-backdrop" id="memory-modal">
+  <div class="modal wide">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h3 style="margin:0;">🧠 手机小本本（跨会话持久记忆）</h3>
+      <button class="secondary sm" onclick="closeMemoryModal()">关闭</button>
+    </div>
+    <div class="row" style="margin-bottom:10px;">
+      <select id="mem-filter-cat" style="max-width:150px;" onchange="loadMemories()">
+        <option value="">全部分类</option>
+        <option value="device">device · 设备硬件</option>
+        <option value="app">app · 应用偏好</option>
+        <option value="preference">preference · 用户习惯</option>
+        <option value="note">note · 通用笔记</option>
+      </select>
+      <input id="mem-filter-q" style="flex:1;min-width:140px;" placeholder="按关键词检索记忆..." onkeydown="if(event.key==='Enter')loadMemories()" />
+      <button class="secondary sm" onclick="loadMemories()">🔍 搜索</button>
+    </div>
+    <div id="memory-list" style="max-height:240px;overflow-y:auto;margin-bottom:12px;">加载中...</div>
+    <div class="card" style="padding:12px;margin-bottom:0;">
+      <div style="font-size:13px;font-weight:700;margin-bottom:8px;">+ 新增或更新一条持久记忆</div>
+      <div class="split-2">
+        <div class="field">
+          <label>分类 Category</label>
+          <select id="mem-cat">
+            <option value="device">device（设备/SoC/KernelSU/串口等）</option>
+            <option value="app">app（App 包名/页面规律/避坑）</option>
+            <option value="preference">preference（交互偏好/常用账户名）</option>
+            <option value="note">note（其他备注）</option>
+          </select>
+        </div>
+        <div class="field"><label>记忆标题 Key（同名自动更新）</label><input id="mem-key" placeholder="例如：测试机 SoC 与 Android 版本" /></div>
+      </div>
+      <div class="field"><label>记忆内容 Content（禁止保存密码/私钥等高敏密钥）</label><textarea id="mem-content" style="min-height:56px;" placeholder="例如：SM8650 / Android 16 / KernelSU v1.0 已挂载 f_hid"></textarea></div>
+      <div class="row" style="justify-content:space-between;">
+        <input id="mem-tags" style="flex:1;min-width:160px;" placeholder="标签（逗号分隔，可选）" />
+        <button class="success sm" onclick="saveMemoryForm()">💾 保存记忆</button>
+      </div>
     </div>
   </div>
 </div>
@@ -518,6 +586,23 @@
     </div>
     <div class="row" style="justify-content:flex-end;">
       <button class="success sm" onclick="copyMcpConfig()">📋 复制 MCP 配置</button>
+    </div>
+    <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;">
+    <div style="font-weight:700;font-size:13px;margin-bottom:8px;">🌐 外部 HTTP/SSE MCP 客户端（挂载远程工具）</div>
+    <div id="mcp-clients-list" style="max-height:180px;overflow-y:auto;margin-bottom:10px;">加载中...</div>
+    <div class="card" style="padding:10px;margin-bottom:0;">
+      <div class="split-2">
+        <div class="field"><label>Server ID（英文/下划线）</label><input id="mcp-c-id" placeholder="如 deepseek_ocr" /></div>
+        <div class="field"><label>显示名称</label><input id="mcp-c-name" placeholder="如 DeepSeek-OCR-2 服务" /></div>
+      </div>
+      <div class="split-2">
+        <div class="field"><label>Endpoint URL</label><input id="mcp-c-endpoint" placeholder="https://host:port/mcp" /></div>
+        <div class="field"><label>Bearer Token（留空保持不变）</label><input id="mcp-c-token" type="password" placeholder="可选鉴权令牌" /></div>
+      </div>
+      <div class="row" style="justify-content:space-between;">
+        <input id="mcp-c-desc" style="flex:1;min-width:160px;" placeholder="用途说明（帮助模型按需挑选）" />
+        <button class="success sm" onclick="saveMcpClient()">+ 保存并接入</button>
+      </div>
     </div>
   </div>
 </div>
@@ -839,6 +924,7 @@ async function startTask(overrideTask, practiceSkillId, overrideMaxSteps) {
     document.getElementById('timeline').innerHTML = '';
   }
   const chosenSkill = document.getElementById('skill-select').value;
+  const chosenProfile = document.getElementById('profile-select')?.value || '';
   const payload = {
     task,
     provider_id: document.getElementById('provider-select').value,
@@ -848,6 +934,7 @@ async function startTask(overrideTask, practiceSkillId, overrideMaxSteps) {
     skill_ids: chosenSkill ? [chosenSkill] : [],
     virtual_display: !!document.getElementById('chk-vdisplay')?.checked
   };
+  if (chosenProfile) payload.profile = chosenProfile;
   if (practiceSkillId) payload.practice_skill_id = practiceSkillId;
   if (continueSessionId) payload.session_id = continueSessionId;
   if (overrideMaxSteps !== undefined && overrideMaxSteps !== null) payload.max_steps = overrideMaxSteps;
@@ -919,17 +1006,40 @@ function showApproval(req) {
   } else {
     document.getElementById('approval-action').textContent = JSON.stringify(act, null, 2);
   }
+  const optBox = document.getElementById('approval-options');
+  if (optBox) {
+    optBox.innerHTML = '';
+    const opts = Array.isArray(req.options) ? req.options.filter(Boolean) : [];
+    if (opts.length > 0) {
+      optBox.style.display = 'flex';
+      for (const opt of opts) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'chip';
+        chip.textContent = String(opt);
+        chip.addEventListener('click', () => sendApproval(true, false, String(opt)));
+        optBox.appendChild(chip);
+      }
+    } else {
+      optBox.style.display = 'none';
+    }
+  }
+  const scopeBtn = document.getElementById('btn-approve-scope');
+  if (scopeBtn) {
+    scopeBtn.style.display = req.scope_key ? 'inline-block' : 'none';
+  }
   document.getElementById('approval-note').value = '';
   document.getElementById('approval-box').classList.add('visible');
 }
 
-async function sendApproval(approved) {
+async function sendApproval(approved, allowSessionScope = false, overrideNote = null) {
   if (!currentApprovalId) return;
-  const note = document.getElementById('approval-note').value.trim() || null;
+  const inputVal = document.getElementById('approval-note').value.trim();
+  const note = overrideNote !== null ? overrideNote : (inputVal || null);
   await apiFetch('/api/approvals/' + encodeURIComponent(currentApprovalId), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ approved, note })
+    body: JSON.stringify({ approved, note, allow_session_scope: !!allowSessionScope })
   });
   currentApprovalId = null;
   document.getElementById('approval-box').classList.remove('visible');
@@ -1007,7 +1117,59 @@ function renderEvent(ev, sessionId, isReplay) {
   } else if (t === 'retry_notice') {
     div.innerHTML = `<div class="event-head"><span class="badge warn">RETRY #${ev.attempt}</span></div><div>${esc(ev.reason)}（${ev.wait_ms}ms 后重试）</div>`;
   } else if (t === 'context_compacted') {
-    div.innerHTML = `<div class="event-head"><span class="badge">COMPACT #${ev.step}</span></div><div>已压缩 ${ev.compacted_messages} 条历史屏幕树，释放 ${ev.saved_chars} 字符</div>`;
+    const meta = [ev.strategy, ev.compaction_id].filter(Boolean).join(' · ');
+    div.innerHTML = `<div class="event-head"><span class="badge">COMPACT #${ev.step}</span><span class="muted">${esc(meta)}</span></div><div>已压缩 ${ev.compacted_messages} 条历史消息，释放 ${ev.saved_chars} 字符（保留前缀 KV 缓存兼容边界）</div>`;
+  } else if (t === 'output_spilled') {
+    div.innerHTML = `<div class="event-head"><span class="badge">SPILL #${ev.step}</span><span class="muted">${esc(ev.tool_name)} · id=${esc(ev.spill_id)}</span></div><div>长输出已溢写至磁盘（${ev.total_lines} 行 / ${ev.total_chars} 字 -> 内联 ${ev.inline_chars} 字），模型可按需分段检索</div>`;
+  } else if (t === 'memory_updated') {
+    div.innerHTML = `<div class="event-head"><span class="badge purple">MEMORY ${esc(ev.action).toUpperCase()}</span><span class="muted">[${esc(ev.category)}] ${esc(ev.memory_id)}</span></div><div>🧠 小本本记忆 <b>${esc(ev.key)}</b></div>`;
+  } else if (t === 'session_forked') {
+    div.innerHTML = `<div class="event-head"><span class="badge ok">FORK</span><span class="muted">from ${esc(ev.parent_session_id)} @ step ${ev.forked_from_step}</span></div><div>🔀 已从父会话第 ${ev.forked_from_step} 步检查点分叉</div>`;
+  } else if (t === 'todo_updated') {
+    const total = Number(ev.total || 0);
+    const completed = Number(ev.completed || 0);
+    const pct = total > 0 ? Math.min(100, Math.round((completed * 100) / total)) : 0;
+    const rows = (Array.isArray(ev.items) ? ev.items : []).map(it => {
+      const st = String(it.status || 'pending').toLowerCase();
+      const icon = st === 'completed' ? '✅' : (st === 'in_progress' ? '🔄' : (st === 'failed' || st === 'cancelled' ? '❌' : '⬜'));
+      return `<div style="font-size:12px;margin:2px 0;">${icon} ${esc(it.title)}</div>`;
+    }).join('');
+    div.innerHTML = `
+      <div class="event-head">
+        <span class="badge ok">TODO ${completed}/${total}</span>
+        <span class="muted">${esc(ev.active_title || ('step #' + ev.step))}</span>
+      </div>
+      <div class="xp-bar" style="margin-bottom:6px;"><div class="xp-fill" style="width:${pct}%"></div></div>
+      ${rows}`;
+  } else if (t === 'job_updated') {
+    const st = String(ev.status || '').toLowerCase();
+    const cls = st === 'completed' ? 'ok' : (st === 'failed' || st === 'cancelled' ? 'fail' : 'warn');
+    div.innerHTML = `
+      <div class="event-head">
+        <span class="badge ${cls}">JOB · ${esc(st.toUpperCase())}</span>
+        <span class="muted">${esc(ev.kind)} · ${esc(ev.job_id)}</span>
+      </div>
+      <div><b>${esc(ev.label)}</b></div>
+      ${ev.output_preview ? `<pre>${esc(ev.output_preview)}</pre>` : ''}`;
+    if (!isReplay && st === 'running' && ev.job_id) {
+      const row = document.createElement('div');
+      row.className = 'row';
+      row.style.marginTop = '8px';
+      const cancelBtn = document.createElement('button');
+      cancelBtn.className = 'danger sm';
+      cancelBtn.textContent = '⏹ 取消后台任务';
+      cancelBtn.addEventListener('click', () => cancelBackgroundJob(ev.job_id, cancelBtn));
+      row.appendChild(cancelBtn);
+      div.appendChild(row);
+    }
+  } else if (t === 'subagent_event') {
+    const vdTag = ev.virtual_display ? ' · 虚拟屏隔离' : '';
+    div.innerHTML = `
+      <div class="event-head">
+        <span class="badge purple">SUBAGENT #${ev.step}</span>
+        <span class="muted">${esc(ev.model)} · ${esc(ev.profile)}${vdTag} · ${esc(ev.status)}</span>
+      </div>
+      <div style="white-space:pre-wrap;">${esc(ev.summary)}</div>`;
   } else if (t === 'stuck_warning') {
     div.innerHTML = `<div class="event-head"><span class="badge warn">STUCK #${ev.step}</span></div><div>检测到界面停滞/循环（count=${ev.identical_count}），已自动注入策略切换提示</div>`;
   } else if (t === 'session_finished') {
@@ -1039,6 +1201,23 @@ function renderEvent(ev, sessionId, isReplay) {
         ${continueBtns}
         <button class="purple sm" onclick="openCultivateFromSession('${esc(sessionId)}')">🌱 从本次轨迹提炼培养 Skill</button>
       </div>`;
+    const cards = Array.isArray(ev.action_cards) ? ev.action_cards : [];
+    if (cards.length > 0) {
+      const cardRow = document.createElement('div');
+      cardRow.className = 'chip-row';
+      cardRow.style.marginTop = '8px';
+      for (const c of cards) {
+        if (!c || !c.label || !c.prompt) continue;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'chip';
+        btn.textContent = '✨ ' + String(c.label);
+        btn.title = String(c.prompt);
+        btn.addEventListener('click', () => runActionCard(String(c.prompt), sessionId));
+        cardRow.appendChild(btn);
+      }
+      div.appendChild(cardRow);
+    }
   } else {
     div.innerHTML = `<pre>${esc(JSON.stringify(ev, null, 2))}</pre>`;
   }
@@ -1517,12 +1696,26 @@ async function loadSessions() {
       el.className = 'session-item' + (viewingReplayId === s.session_id ? ' active' : '');
       const info = document.createElement('div');
       info.style.flex = '1';
-      info.innerHTML = `<div><b>${esc(s.task)}</b></div><div class="muted">${esc(s.status)} · ${s.turns || 1}轮 ${s.total_steps}步 · ${esc(s.model)}</div>`;
+      const profTag = s.profile ? ` · ${esc(s.profile)}` : '';
+      const forkTag = s.parent_session_id ? ` · 🔀@${s.forked_from_step ?? '?'}` : '';
+      info.innerHTML = `<div><b>${esc(s.task)}</b></div><div class="muted">${esc(s.status)} · ${s.turns || 1}轮 ${s.total_steps}步${profTag}${forkTag} · ${esc(s.model)}</div>`;
       info.onclick = () => replaySession(s.session_id);
 
       const actions = document.createElement('div');
       actions.style.display = 'flex';
       actions.style.gap = '4px';
+      const forkBtn = document.createElement('button');
+      forkBtn.className = 'secondary sm';
+      forkBtn.title = '从某一步检查点分叉新会话';
+      forkBtn.textContent = '🔀';
+      forkBtn.onclick = (e) => { e.stopPropagation(); forkSessionPrompt(s.session_id); };
+
+      const compBtn = document.createElement('button');
+      compBtn.className = 'secondary sm';
+      compBtn.title = '手动压缩上下文省 Token';
+      compBtn.textContent = '🗜️';
+      compBtn.onclick = (e) => { e.stopPropagation(); compactSessionNow(s.session_id); };
+
       const cultBtn = document.createElement('button');
       cultBtn.className = 'purple sm';
       cultBtn.title = '从该轨迹提炼培养 Skill';
@@ -1539,6 +1732,8 @@ async function loadSessions() {
         if (continueSessionId === s.session_id) clearContinue();
         loadSessions();
       };
+      actions.appendChild(forkBtn);
+      actions.appendChild(compBtn);
       actions.appendChild(cultBtn);
       actions.appendChild(delBtn);
       el.appendChild(info);
@@ -1602,6 +1797,9 @@ async function openSettings() {
       document.getElementById('cfg-bind').value = c.server_bind || c.running_bind || '127.0.0.1:18080';
     }
     document.getElementById('cfg-gh-proxy').value = c.github_proxy || '';
+    if (document.getElementById('cfg-profile')) document.getElementById('cfg-profile').value = c.profile || 'full';
+    if (document.getElementById('cfg-subagent-model')) document.getElementById('cfg-subagent-model').value = c.subagent_model || '';
+    if (document.getElementById('cfg-spill-chars')) document.getElementById('cfg-spill-chars').value = typeof c.max_inline_tool_chars === 'number' ? c.max_inline_tool_chars : 12000;
     const ms = (typeof c.max_steps === 'number' && c.max_steps >= 0) ? c.max_steps : 40;
     const stepsInp = document.getElementById('cfg-steps');
     const unlimChk = document.getElementById('cfg-steps-unlimited');
@@ -1615,6 +1813,7 @@ async function openSettings() {
       stepsInp.value = String(ms);
       stepsInp.dataset.prevVal = String(ms);
     }
+    if (document.getElementById('cfg-memory')) document.getElementById('cfg-memory').checked = c.enable_memory !== false;
     document.getElementById('cfg-skills').checked = c.enable_skills !== false;
     document.getElementById('cfg-shell').checked = !!c.include_shell_tool;
     document.getElementById('cfg-vision').checked = !!c.enable_vision;
@@ -1638,8 +1837,13 @@ async function saveSettings() {
   }
   const portVal = parseInt((document.getElementById('cfg-port')?.value || '').trim(), 10);
   const bindVal = (document.getElementById('cfg-bind')?.value || '').trim();
+  const spillVal = parseInt((document.getElementById('cfg-spill-chars')?.value || '12000').trim(), 10);
   const body = {
     github_proxy: document.getElementById('cfg-gh-proxy').value.trim(),
+    profile: document.getElementById('cfg-profile')?.value || 'full',
+    subagent_model: (document.getElementById('cfg-subagent-model')?.value || '').trim(),
+    max_inline_tool_chars: Number.isFinite(spillVal) && spillVal >= 0 ? spillVal : 12000,
+    enable_memory: document.getElementById('cfg-memory')?.checked !== false,
     max_steps: parsedSteps,
     enable_skills: document.getElementById('cfg-skills').checked,
     include_shell_tool: document.getElementById('cfg-shell').checked,
@@ -1754,6 +1958,7 @@ async function runForensics() {
 
 async function openMcpModal() {
   document.getElementById('mcp-modal').classList.add('open');
+  loadMcpClients();
   try {
     const [mcp, dev] = await Promise.all([
       apiFetch('/api/mcp/info').then(x => x.json()),
@@ -1782,6 +1987,190 @@ async function copyMcpConfig() {
   if (!txt) return;
   await navigator.clipboard?.writeText(txt);
   alert('已复制 MCP 客户端 JSON 配置到剪贴板');
+}
+
+// === Phase 1-3: Memory, Fork/Compact, Jobs, ActionCards & External MCP Clients ===
+async function cancelBackgroundJob(jobId, btn) {
+  if (!jobId) return;
+  if (btn) btn.disabled = true;
+  const r = await apiFetch('/api/jobs/' + encodeURIComponent(jobId) + '/cancel', { method: 'POST' }).then(x => x.json());
+  if (!r.ok) alert('取消后台任务失败: ' + (r.error || 'unknown'));
+}
+
+function runActionCard(prompt, sessionId) {
+  if (document.getElementById('btn-start').disabled) return alert('已有任务正在运行，请先停止');
+  if (sessionId) setContinueSession(sessionId);
+  startTask(prompt);
+}
+
+async function forkSessionPrompt(sessionId) {
+  let hint = '';
+  try {
+    const cp = await apiFetch('/api/sessions/' + encodeURIComponent(sessionId) + '/checkpoints').then(x => x.json());
+    if (cp.ok && Array.isArray(cp.steps) && cp.steps.length > 0) {
+      hint = `可用检查点步数：${cp.steps.join(', ')}\n`;
+    }
+  } catch {}
+  const raw = prompt(`${hint}从第几步检查点分叉新会话？（留空则从最新一步分叉）`, '');
+  if (raw === null) return;
+  const body = {};
+  const trimmed = raw.trim();
+  if (trimmed !== '') {
+    const step = parseInt(trimmed, 10);
+    if (!Number.isFinite(step) || step < 1) return alert('请输入有效正整数步数，或留空');
+    body.step = step;
+  }
+  const r = await apiFetch('/api/sessions/' + encodeURIComponent(sessionId) + '/fork', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  }).then(x => x.json());
+  if (!r.ok) return alert('分叉失败: ' + (r.error || 'unknown'));
+  const forkedId = r.session?.session_id;
+  await loadSessions();
+  if (forkedId) replaySession(forkedId);
+}
+
+async function compactSessionNow(sessionId) {
+  const r = await apiFetch('/api/sessions/' + encodeURIComponent(sessionId) + '/compact', { method: 'POST' }).then(x => x.json());
+  if (!r.ok) return alert('压缩失败: ' + (r.error || 'unknown'));
+  if (!r.compacted) return alert(r.reason || '当前历史较短，暂无需压缩');
+  alert(`压缩成功（策略：${r.strategy}）：压缩 ${r.compacted_messages} 条消息，节省 ${r.saved_chars} 字符！`);
+}
+
+function openMemoryModal() {
+  document.getElementById('memory-modal').classList.add('open');
+  loadMemories();
+}
+function closeMemoryModal() {
+  document.getElementById('memory-modal').classList.remove('open');
+}
+
+async function loadMemories() {
+  const box = document.getElementById('memory-list');
+  const cat = document.getElementById('mem-filter-cat')?.value || '';
+  const q = (document.getElementById('mem-filter-q')?.value || '').trim();
+  const qs = new URLSearchParams();
+  if (cat) qs.set('category', cat);
+  if (q) qs.set('q', q);
+  try {
+    const r = await apiFetch('/api/memories' + (qs.toString() ? '?' + qs.toString() : '')).then(x => x.json());
+    if (!r.ok) { box.textContent = '加载失败: ' + (r.error || 'unknown'); return; }
+    const list = r.memories || [];
+    if (!list.length) { box.innerHTML = '<div class="muted">暂无匹配的记忆条目</div>'; return; }
+    box.innerHTML = '';
+    for (const m of list) {
+      const card = document.createElement('div');
+      card.className = 'list-card';
+      const info = document.createElement('div');
+      info.style.flex = '1';
+      const tags = (m.tags || []).length ? ` <span class="muted">(${esc(m.tags.join(', '))})</span>` : '';
+      info.innerHTML = `<div><span class="badge purple">${esc(m.category)}</span> <b>${esc(m.key)}</b>${tags}</div><div style="margin-top:4px;white-space:pre-wrap;">${esc(m.content)}</div>`;
+      const del = document.createElement('button');
+      del.className = 'danger sm';
+      del.textContent = '删';
+      del.addEventListener('click', (e) => { e.stopPropagation(); deleteMemoryItem(m.id); });
+      card.appendChild(info);
+      card.appendChild(del);
+      box.appendChild(card);
+    }
+  } catch (e) {
+    box.textContent = '加载失败: ' + (e?.message || e);
+  }
+}
+
+async function saveMemoryForm() {
+  const category = document.getElementById('mem-cat').value;
+  const key = document.getElementById('mem-key').value.trim();
+  const content = document.getElementById('mem-content').value.trim();
+  const tags = document.getElementById('mem-tags').value.split(',').map(s => s.trim()).filter(Boolean);
+  if (!key || !content) return alert('请填写记忆标题与内容');
+  const r = await apiFetch('/api/memories', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ category, key, content, tags })
+  }).then(x => x.json());
+  if (!r.ok) return alert('保存失败: ' + (r.error || 'unknown'));
+  document.getElementById('mem-key').value = '';
+  document.getElementById('mem-content').value = '';
+  document.getElementById('mem-tags').value = '';
+  loadMemories();
+}
+
+async function deleteMemoryItem(id) {
+  if (!confirm('确认删除该持久记忆？')) return;
+  const r = await apiFetch('/api/memories/' + encodeURIComponent(id), { method: 'DELETE' }).then(x => x.json());
+  if (!r.ok) return alert('删除失败: ' + (r.error || 'unknown'));
+  loadMemories();
+}
+
+async function loadMcpClients() {
+  const box = document.getElementById('mcp-clients-list');
+  if (!box) return;
+  try {
+    const r = await apiFetch('/api/mcp/clients').then(x => x.json());
+    if (!r.ok) { box.textContent = '加载失败: ' + (r.error || 'unknown'); return; }
+    const clients = r.clients || [];
+    if (!clients.length) { box.innerHTML = '<div class="muted">暂未配置外部 MCP 服务</div>'; return; }
+    box.innerHTML = '';
+    for (const c of clients) {
+      const card = document.createElement('div');
+      card.className = 'list-card';
+      const info = document.createElement('div');
+      info.style.flex = '1';
+      const tok = c.has_token ? ` · Token:${esc(c.token_preview)}` : '';
+      info.innerHTML = `<div><b>${esc(c.name || c.id)}</b> <code>${esc(c.id)}</code></div><div class="muted">${esc(c.endpoint)}${tok}</div>${c.description ? `<div class="muted">${esc(c.description)}</div>` : ''}`;
+      const btns = document.createElement('div');
+      btns.style.display = 'flex';
+      btns.style.gap = '4px';
+      const probeBtn = document.createElement('button');
+      probeBtn.className = 'secondary sm';
+      probeBtn.textContent = '🔍 探测';
+      probeBtn.addEventListener('click', (e) => { e.stopPropagation(); probeMcpClient(c.id); });
+      const delBtn = document.createElement('button');
+      delBtn.className = 'danger sm';
+      delBtn.textContent = '删';
+      delBtn.addEventListener('click', (e) => { e.stopPropagation(); deleteMcpClient(c.id); });
+      btns.appendChild(probeBtn);
+      btns.appendChild(delBtn);
+      card.appendChild(info);
+      card.appendChild(btns);
+      box.appendChild(card);
+    }
+  } catch (e) {
+    box.textContent = '加载失败: ' + (e?.message || e);
+  }
+}
+
+async function saveMcpClient() {
+  const id = document.getElementById('mcp-c-id').value.trim();
+  const name = document.getElementById('mcp-c-name').value.trim();
+  const endpoint = document.getElementById('mcp-c-endpoint').value.trim();
+  const bearer_token = document.getElementById('mcp-c-token').value.trim();
+  const description = document.getElementById('mcp-c-desc').value.trim();
+  if (!id || !endpoint) return alert('请填写 Server ID 与 Endpoint URL');
+  const r = await apiFetch('/api/mcp/clients', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, name, endpoint, bearer_token, description })
+  }).then(x => x.json());
+  if (!r.ok) return alert('保存失败: ' + (r.error || 'unknown'));
+  document.getElementById('mcp-c-token').value = '';
+  loadMcpClients();
+}
+
+async function probeMcpClient(id) {
+  const r = await apiFetch('/api/mcp/clients/' + encodeURIComponent(id) + '/probe', { method: 'POST' }).then(x => x.json());
+  if (!r.ok) return alert('探测失败: ' + (r.error || 'unknown'));
+  const tools = (r.tools || []).map(t => `• ${t.name}: ${t.description || '-'}`).join('\n') || '(无暴露工具)';
+  alert(`服务器 ${id} 探测成功，共 ${(r.tools || []).length} 个工具：\n${tools}`);
+}
+
+async function deleteMcpClient(id) {
+  if (!confirm(`确认移除外部 MCP 服务 ${id}？`)) return;
+  const r = await apiFetch('/api/mcp/clients/' + encodeURIComponent(id), { method: 'DELETE' }).then(x => x.json());
+  if (!r.ok) return alert('移除失败: ' + (r.error || 'unknown'));
+  loadMcpClients();
 }
 
 function openKvmModal() {

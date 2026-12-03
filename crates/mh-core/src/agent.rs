@@ -1,13 +1,20 @@
+use crate::compaction::compact_messages_with_model;
 use crate::events::{HarnessEvent, SessionStatus, TimestampedEvent};
+use crate::jobs::JobManager;
+use crate::mcp_client::McpClientStore;
+use crate::memory::{render_for_turn_preamble, MemoryCategory, MemoryStore, SaveMemoryInput};
+use crate::profile::HarnessProfile;
 use crate::skills::{
     render_catalog_for_prompt, render_skill_for_agent, SaveSkillInput, SkillMeta, SkillStore,
 };
-use crate::tools::{build_gui_tools_with_dev, parse_tool_call};
-use crate::trajectory::{ConversationState, SessionMeta, TrajectoryStore};
+use crate::spill::SpillStore;
+use crate::subagent::{build_child_agent_config, ModelFactory, MAX_SUBAGENT_DEPTH};
+use crate::tools::{build_tools_with_flags, parse_tool_call, ToolBuildFlags};
+use crate::trajectory::{ConversationState, SessionMeta, StepCheckpoint, TrajectoryStore};
 use anyhow::Result;
 use base64::Engine as _;
 use chrono::Utc;
-use mh_android::{DeviceBackend, GuiAction, UiSnapshot};
+use mh_android::{ActionCard, DeviceBackend, GuiAction, UiSnapshot};
 use mh_model::{
     sanitize_tool_call_history, ChatMessage, DeltaSink, MessageContent, ModelProvider, RetrySink,
     ToolCall,
@@ -24,9 +31,14 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 fn build_system_prompt(
+    profile: HarnessProfile,
     include_shell: bool,
     enable_vision: bool,
     enable_dev_tools: bool,
+    enable_memory: bool,
+    enable_spill: bool,
+    enable_subagent: bool,
+    enable_mcp_clients: bool,
     skill_catalog: &[SkillMeta],
 ) -> String {
     let mut prompt = String::from(
@@ -41,9 +53,10 @@ Core Operating Rules:
    - Prefer `scroll_element(element_id=..., direction="down"|"up"|"left"|"right")` over blind swipe coordinates.
    - If SCREEN_OFF is reported, call `wake_screen`; if LOCKED with PIN/biometric, call `ask_user`.
    - Do NOT batch multiple GUI taps that depend on changing screens in one turn; wait for the updated screen state first (except `tap(EditText)` + `type_text` on an already visible field).
-4. NEVER guess passwords, SMS verification codes, CAPTCHAs, or execute irreversible financial payments on your own — ALWAYS call `ask_user(reason)`.
+4. NEVER guess passwords, SMS verification codes, CAPTCHAs, or execute irreversible financial payments on your own — ALWAYS call `ask_user(reason)`. When asking the user to choose between 2-5 known alternatives, pass concise `options=[...]` so mobile users can tap instead of typing.
 5. Background VirtualDisplay: If the user asks you to run a task in the background without disturbing their foreground screen (or when already routed to a VirtualDisplay), use `virtual_display(operation="create")` or `virtual_display(operation="use_virtual")`, and when finished call `virtual_display(operation="use_main")` (or `destroy` if asked).
-6. Once the user's goal is achieved, immediately call `done(summary)` with a clear, structured answer matching the user's language (default Chinese)."#,
+6. Progress Tracking (`update_todo`): For 3+ step workflows, call `update_todo(items=[...])` early and update item status (`pending` | `in_progress` | `done` | `skipped` | `failed`) as you advance so the user sees live progress in Android 16 Live Update capsule & UI.
+7. Once the user's goal is achieved, immediately call `done(summary)` with a clear, structured answer matching the user's language (default Chinese). Optionally attach 1-3 `action_cards` for logical one-tap follow-ups."#,
     );
 
     if enable_vision {
@@ -55,20 +68,71 @@ Visual Fallback Rule:
         );
     }
 
-    if include_shell {
+    if enable_spill {
         prompt.push_str(
             r#"
 
-Root & KernelSU Power-User Rules:
-- You ALSO have native Root/KernelSU tools: `probe_system`, `probe_forensics`, `create_ksu_module`, `ksu_module`, `download_github_release`, `read_notifications`, `clipboard`, and `shell`.
+Large Output Spill Rule:
+- Oversized non-GUI tool outputs (APK disassembly, logcat, forensics, shell dumps) are automatically saved to session spill files with a head/tail preview and `spill_id`. Use `read_spilled_output(spill_id=..., query=..., start_line=..., max_lines=...)` whenever you need exact middle lines or keyword matches."#,
+        );
+    }
+
+    if enable_memory {
+        prompt.push_str(
+            r#"
+
+Persistent Device & App Memory Rule:
+- You have a persistent notebook (`memory_save`, `memory_search`, `memory_delete`). Save durable device hardware/Root facts (`category="device"`), reverse-engineered app class/method findings (`category="app"`), or user preferences (`category="preference"`) when discovered so future sessions avoid redundant scans. Never store passwords, tokens, or destructive commands."#,
+        );
+    }
+
+    if enable_subagent {
+        prompt.push_str(
+            r#"
+
+Subagent Delegation (`delegate_subagent`) & Background Jobs (`job_start`/`job_status`):
+- Use `delegate_subagent(goal=..., profile=..., virtual_display=true)` when a self-contained background GUI lookup or scoped sub-task can be isolated cleanly from the main conversation.
+- Use `job_start` + `job_status` for long-running APK builds, forensics sampling, or shell inspections so you can report or run other non-blocking work in parallel."#,
+        );
+    }
+
+    if enable_mcp_clients {
+        prompt.push_str(
+            r#"
+
+External MCP Tools (`mcp_list_tools` / `mcp_call_tool`):
+- External MCP servers configured by the user (e.g., PC tools, remote OCR, knowledge bases) can be discovered via `mcp_list_tools` and invoked via `mcp_call_tool`."#,
+        );
+    }
+
+    if profile.include_root_shell(include_shell) {
+        prompt.push_str(
+            r#"
+
+Root & System Power-User Rules:
+- You have native Root/System tools (`probe_system`, `probe_forensics`, `shell`, etc. as enabled in this profile).
 - For hardware / real battery health / SoC / CPU / GPU / thermal / KernelSU module queries, ALWAYS prefer `probe_system` directly over clicking vendor Settings UI — vendor UIs hide true kernel fuel-gauge metrics (`charge_full`, `charge_full_design`, `cycle_count`, `qcom-battery/soh`, `resistance`). On dual-cell (2S, ~7.6-8.8V) phones, explain both `charge_full / charge_full_design` and fuel-gauge `soh`.
-- For battery drain, idle wakeup sources, wattage/power draw, FPS/frame jank (`gfxinfo`), or thermal CPU clamping diagnostics, call `probe_forensics(focus=...)` directly; when tuning performance/thermals, measure before & after with `probe_forensics` before packaging a `create_ksu_module` ZIP.
+- For battery drain, idle wakeup sources, wattage/power draw, FPS/frame jank (`gfxinfo`), or thermal CPU clamping diagnostics, call `probe_forensics(focus=...)` directly.
+- If you must call `shell` (when `probe_system` does not cover what you need), ALWAYS fill `purpose` with a clear, plain-language explanation in the user's language (default Chinese) stating what the command reads or modifies so the user can decide whether to approve it."#,
+        );
+    }
+
+    if profile.include_ksu(include_shell) {
+        prompt.push_str(
+            r#"
+
+KernelSU Module Rules:
 - When building a custom Magisk/KernelSU performance/battery tuning module:
-  1) First call `probe_system(scope="hardware")` to inspect EXACT real CPU policies, frequency tables, governors, GPU devfreq, uclamp, and thermal zones.
+  1) First call `probe_system(scope="hardware")` to inspect EXACT real CPU policies, frequency tables, governors, GPU devfreq, uclamp, and thermal zones, and measure before & after with `probe_forensics` before packaging `create_ksu_module`.
   2) Generate a conservative, hardware-matched, bootloop-safe module using `create_ksu_module`: `service.sh` MUST wait until `sys.boot_completed=1`, sleep a few seconds, guard every sysfs write with `[ -w <path> ]`, never block inside `post-fs-data.sh`, and never disable critical thermal safety.
   3) Unless explicitly asked to flash immediately, save the ZIP to `/sdcard/Download/MinHarness/<id>.zip` and report what it tunes; if asked to flash, call `ksu_module(operation="install", target=...)` (human-approved) and remind the user to reboot manually.
-- When installing community modules (Zygisk Next, LSPosed, PlayIntegrityFix, Tricky Store): first call `probe_system(scope="ksu")`, then `download_github_release` + `ksu_module(operation="install", target=...)`. Never auto-reboot.
-- If you must call `shell` (when `probe_system` does not cover what you need), ALWAYS fill `purpose` with a clear, plain-language explanation in the user's language (default Chinese) stating what the command reads or modifies so the user can decide whether to approve it.
+- When installing community modules (Zygisk Next, LSPosed, PlayIntegrityFix, Tricky Store): first call `probe_system(scope="ksu")`, then `download_github_release` + `ksu_module(operation="install", target=...)`. Never auto-reboot."#,
+        );
+    }
+
+    if profile.include_kvm(include_shell) {
+        prompt.push_str(
+            r#"
 
 L3 Physical AI KVM Mode (Conversational Physical Co-Pilot — Camera Vision + USB HID + ISO):
 - YOU lead the conversation and step-by-step execution so beginners can safely control an external Mac/PC/BIOS without touching low-level ConfigFS settings:
@@ -81,7 +145,13 @@ L3 Physical AI KVM Mode (Conversational Physical Co-Pilot — Camera Vision + US
      - Cross-device physical typing / clipboard relay: read phone `clipboard(operation="get")` if asked, ensure ASCII-safe content, confirm focus, and type cleanly.
      - Camera screen helper: `kvm_capture_camera(lens="back", reason=...)` to inspect errors/menus/terminals, explain what you see in plain language, and ask before running commands on the host.
      - Keep-awake / light desktop shortcuts: use `kvm_hid_mouse(operation="jiggle")` for zero-drift mouse nudges, or light shortcuts as requested.
-  6) MANDATORY SAFE USB RESTORATION RULE: Whenever you activated HID/storage during a task, you MUST either call `kvm_usb_gadget(profile="restore")` before finishing (if the demo/task is done or restoration was requested) OR explicitly ask the user whether to restore default USB right now, and ALWAYS report the verified `udc` & `udc_state` from the restore output so the phone is never left in an unattached USB state.
+  6) MANDATORY SAFE USB RESTORATION RULE: Whenever you activated HID/storage during a task, you MUST either call `kvm_usb_gadget(profile="restore")` before finishing (if the demo/task is done or restoration was requested) OR explicitly ask the user whether to restore default USB right now, and ALWAYS report the verified `udc` & `udc_state` from the restore output so the phone is never left in an unattached USB state."#,
+        );
+    }
+
+    if profile.include_lspilot(include_shell) {
+        prompt.push_str(
+            r#"
 
 LSPilot Root AI Co-Pilot Mode (Static DEX Analysis + Zero-Recompile Hook + Single-DEX Hot-Load):
 - YOU lead Root / LSPosed users step-by-step from inspection to verified runtime hooks, translating Dalvik bytecode & logs into clear plain Chinese:
@@ -97,7 +167,7 @@ LSPilot Root AI Co-Pilot Mode (Static DEX Analysis + Zero-Recompile Hook + Singl
         );
     }
 
-    if enable_dev_tools {
+    if profile.include_dev_studio(enable_dev_tools) {
         prompt.push_str(
             r#"
 
@@ -112,7 +182,9 @@ On-Device Native Android App & LSPosed Module Development (Method A, Zero-Gradle
     }
 
     if !skill_catalog.is_empty() {
-        prompt.push_str(&render_catalog_for_prompt(skill_catalog));
+        let mut sorted = skill_catalog.to_vec();
+        sorted.sort_by(|a, b| a.id.cmp(&b.id));
+        prompt.push_str(&render_catalog_for_prompt(&sorted));
     }
 
     prompt
@@ -130,8 +202,15 @@ fn default_max_sessions() -> usize {
     60
 }
 
+fn default_max_inline_tool_chars() -> usize {
+    12_000
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
+    /// Scenario profile controlling exposed tools & prompt sections.
+    #[serde(default)]
+    pub profile: HarnessProfile,
     /// Maximum steps per run/turn (0 = unlimited).
     pub max_steps: u32,
     pub settle_delay_ms: u64,
@@ -156,11 +235,24 @@ pub struct AgentConfig {
     /// Enable on-device Method A native Android app development tools (`dev_*`).
     #[serde(default = "default_true")]
     pub enable_dev_tools: bool,
+    /// Enable persistent device & app notebook memory (`memory_*`).
+    #[serde(default = "default_true")]
+    pub enable_memory: bool,
+    /// Character threshold above which non-GUI system tool outputs spill to session disk (0 disables spilling).
+    #[serde(default = "default_max_inline_tool_chars")]
+    pub max_inline_tool_chars: usize,
+    /// Recursion depth for delegated subagents (0 = root runner).
+    #[serde(default)]
+    pub subagent_depth: u8,
+    /// Optional default child model name used when `delegate_subagent` omits `model`.
+    #[serde(default)]
+    pub subagent_model: String,
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
+            profile: HarnessProfile::Full,
             max_steps: 40,
             settle_delay_ms: 650,
             stuck_threshold: 2,
@@ -173,23 +265,30 @@ impl Default for AgentConfig {
             max_sessions: default_max_sessions(),
             enable_skills: true,
             enable_dev_tools: true,
+            enable_memory: true,
+            max_inline_tool_chars: default_max_inline_tool_chars(),
+            subagent_depth: 0,
+            subagent_model: String::new(),
         }
     }
 }
 
-/// Optional per-run overrides (session continuation, preloaded skills, practice mode, or virtual display).
+/// Optional per-run overrides (session continuation, preloaded skills, practice mode, virtual display, or scenario profile).
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     pub continue_session_id: Option<String>,
     pub skill_ids: Vec<String>,
     pub practice_skill_id: Option<String>,
     pub virtual_display: bool,
+    pub profile: Option<HarnessProfile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalOutcome {
     pub approved: bool,
     pub note: Option<String>,
+    #[serde(default)]
+    pub allow_session_scope: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +300,10 @@ pub struct PendingApproval {
     pub action: GuiAction,
     pub reason: String,
     pub risk: Option<RiskLevel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_key: Option<String>,
 }
 
 struct PendingEntry {
@@ -276,6 +379,10 @@ pub struct AgentRunner {
     policy: Arc<PolicyEngine>,
     store: TrajectoryStore,
     skills: Option<SkillStore>,
+    memory: Option<MemoryStore>,
+    jobs: Arc<JobManager>,
+    mcp_clients: Option<McpClientStore>,
+    model_factory: Option<ModelFactory>,
     approvals: Arc<ApprovalBroker>,
     events_tx: broadcast::Sender<TimestampedEvent>,
 }
@@ -297,6 +404,10 @@ impl AgentRunner {
             policy,
             store,
             skills: None,
+            memory: None,
+            jobs: Arc::new(JobManager::new()),
+            mcp_clients: None,
+            model_factory: None,
             approvals,
             events_tx,
         }
@@ -304,6 +415,26 @@ impl AgentRunner {
 
     pub fn with_skills(mut self, skills: SkillStore) -> Self {
         self.skills = Some(skills);
+        self
+    }
+
+    pub fn with_memory(mut self, memory: MemoryStore) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
+    pub fn with_jobs(mut self, jobs: Arc<JobManager>) -> Self {
+        self.jobs = jobs;
+        self
+    }
+
+    pub fn with_mcp_clients(mut self, mcp_clients: McpClientStore) -> Self {
+        self.mcp_clients = Some(mcp_clients);
+        self
+    }
+
+    pub fn with_model_factory(mut self, model_factory: ModelFactory) -> Self {
+        self.model_factory = Some(model_factory);
         self
     }
 
@@ -392,7 +523,12 @@ impl AgentRunner {
             None => None,
         };
 
-        let (session_id, mut meta, mut messages, step_offset) =
+        let spill_enabled = self.cfg.max_inline_tool_chars > 0;
+        let memory_active = self.cfg.enable_memory && self.memory.is_some();
+        let subagent_enabled = self.cfg.subagent_depth < MAX_SUBAGENT_DEPTH;
+        let mcp_clients_enabled = self.mcp_clients.is_some();
+
+        let (session_id, mut meta, mut messages, step_offset, effective_profile) =
             if let Some((mut prev_meta, mut prev_state)) = existing {
                 // Strip old reasoning_content from previous turns (DeepSeek multi-turn protocol)
                 // and repair any legacy corrupted tool-call history before appending the new turn.
@@ -400,6 +536,8 @@ impl AgentRunner {
                     m.reasoning_content = None;
                 }
                 prev_state.messages = sanitize_tool_call_history(&prev_state.messages);
+                let eff_profile = opts.profile.unwrap_or(prev_meta.profile);
+                prev_meta.profile = eff_profile;
                 prev_meta.status = SessionStatus::Running;
                 prev_meta.updated_at = now;
                 prev_meta.turns += 1;
@@ -414,8 +552,15 @@ impl AgentRunner {
                     },
                 )
                 .await;
-                (sid, prev_meta, prev_state.messages, prev_state.total_steps)
+                (
+                    sid,
+                    prev_meta,
+                    prev_state.messages,
+                    prev_state.total_steps,
+                    eff_profile,
+                )
             } else {
+                let eff_profile = opts.profile.unwrap_or(self.cfg.profile);
                 let sid = format!(
                     "{}_{}",
                     now.format("%Y%m%d_%H%M%S"),
@@ -434,6 +579,9 @@ impl AgentRunner {
                     total_prompt_tokens: 0,
                     total_cache_hit_tokens: 0,
                     total_completion_tokens: 0,
+                    profile: eff_profile,
+                    parent_session_id: None,
+                    forked_from_step: None,
                 };
                 self.store.init_session(&m).await?;
                 self.emit(
@@ -446,21 +594,45 @@ impl AgentRunner {
                 )
                 .await;
                 let sys_prompt = build_system_prompt(
+                    eff_profile,
                     self.cfg.include_shell_tool,
                     self.cfg.enable_vision,
                     self.cfg.enable_dev_tools,
+                    memory_active,
+                    spill_enabled,
+                    subagent_enabled,
+                    mcp_clients_enabled,
                     &catalog,
                 );
-                (sid, m, vec![ChatMessage::system(sys_prompt)], 0u32)
+                (
+                    sid,
+                    m,
+                    vec![ChatMessage::system(sys_prompt)],
+                    0u32,
+                    eff_profile,
+                )
             };
 
-        let tools = build_gui_tools_with_dev(
-            self.cfg.include_shell_tool,
-            self.cfg.enable_vision,
-            skills_active,
-            self.cfg.enable_dev_tools,
-        );
+        let tools = build_tools_with_flags(ToolBuildFlags {
+            profile: effective_profile,
+            include_shell: self.cfg.include_shell_tool,
+            enable_vision: self.cfg.enable_vision,
+            enable_skills: skills_active,
+            enable_dev_tools: self.cfg.enable_dev_tools,
+            enable_memory: memory_active,
+            enable_spill: spill_enabled,
+            enable_subagent: subagent_enabled,
+            enable_mcp_clients: mcp_clients_enabled,
+        });
         let mut activated_skill_ids: HashSet<String> = HashSet::new();
+        let spill_store = SpillStore::new(self.store.root_dir());
+
+        let memory_preamble = if let Some(ref mem_store) = self.memory.as_ref().filter(|_| memory_active) {
+            let matched_mem = mem_store.match_for_task(task, 6).await;
+            render_for_turn_preamble(&matched_mem)
+        } else {
+            String::new()
+        };
 
         // Preload explicitly selected or practice-mode skills
         let mut skill_preamble = String::new();
@@ -526,6 +698,7 @@ impl AgentRunner {
                         SessionStatus::Cancelled,
                         "已取消任务（初始化屏幕观察阶段）".to_string(),
                         step_offset,
+                        Vec::new(),
                     )
                     .await;
             }
@@ -548,6 +721,7 @@ impl AgentRunner {
                             SessionStatus::Failed,
                             format!("初始屏幕观察失败：{}", err),
                             step_offset,
+                            Vec::new(),
                         )
                         .await;
                 }
@@ -556,8 +730,8 @@ impl AgentRunner {
 
         let pre_turn_msg_len = messages.len();
         messages.push(ChatMessage::user(format!(
-            "User Goal: {}{}\n\nCurrent Screen State:\n{}",
-            task, skill_preamble, init_obs_text
+            "User Goal: {}{}{}\n\nCurrent Screen State:\n{}",
+            task, memory_preamble, skill_preamble, init_obs_text
         )));
 
         let mut prev_hash = last_snap.state_hash.clone();
@@ -565,8 +739,11 @@ impl AgentRunner {
         let mut recent_history: VecDeque<(String, String)> = VecDeque::with_capacity(12);
         let final_status: SessionStatus;
         let final_summary: String;
+        let mut final_action_cards: Vec<ActionCard> = Vec::new();
+        let mut session_allowed_scopes: HashSet<String> = HashSet::new();
         let mut total_steps: u32 = step_offset;
         let mut local_step: u32 = 0;
+        let mut last_checkpointed_step: u32 = step_offset;
 
         'agent_loop: loop {
             if self.cfg.max_steps > 0 && local_step >= self.cfg.max_steps {
@@ -601,17 +778,25 @@ impl AgentRunner {
             }
             total_steps = step;
 
-            // Prefix-cache-safe context compaction ONLY when history exceeds threshold
+            // Prefix-cache-safe checkpoint compaction ONLY when history exceeds budget
             if self.cfg.max_context_chars > 0 {
-                let (compacted, saved) =
-                    compact_old_screen_observations(&mut messages, self.cfg.max_context_chars);
-                if compacted > 0 {
+                if let Some(outcome) = compact_messages_with_model(
+                    &mut messages,
+                    self.model.as_ref(),
+                    self.cfg.max_context_chars,
+                    8,
+                    false,
+                )
+                .await
+                {
                     self.emit(
                         &session_id,
                         HarnessEvent::ContextCompacted {
                             step,
-                            compacted_messages: compacted,
-                            saved_chars: saved,
+                            compacted_messages: outcome.compacted_messages,
+                            saved_chars: outcome.saved_chars,
+                            compaction_id: Some(outcome.compaction_id),
+                            strategy: Some(outcome.strategy),
                         },
                     )
                     .await;
@@ -726,6 +911,7 @@ impl AgentRunner {
 
             let mut screen_mutated_in_turn = false;
             let mut obs_sub_idx: u32 = 0;
+            let mut spill_seq: u32 = 0;
             let mut responded_tool_ids: HashSet<String> =
                 HashSet::with_capacity(resp.tool_calls.len());
             let mut pending_user_messages: Vec<ChatMessage> = Vec::new();
@@ -769,7 +955,10 @@ impl AgentRunner {
 
                 // Terminal / HITL actions
                 match &action {
-                    GuiAction::Done { summary } => {
+                    GuiAction::Done {
+                        summary,
+                        action_cards,
+                    } => {
                         self.emit(
                             &session_id,
                             HarnessEvent::ActionExecuted {
@@ -797,6 +986,7 @@ impl AgentRunner {
                         );
                         final_status = SessionStatus::Completed;
                         final_summary = summary.clone();
+                        final_action_cards = action_cards.clone();
                         break 'agent_loop;
                     }
                     GuiAction::Fail { reason } => {
@@ -827,7 +1017,7 @@ impl AgentRunner {
                         final_summary = reason.clone();
                         break 'agent_loop;
                     }
-                    GuiAction::AskUser { reason } => {
+                    GuiAction::AskUser { reason, options } => {
                         let req_id = Uuid::new_v4().to_string();
                         self.emit(
                             &session_id,
@@ -838,6 +1028,8 @@ impl AgentRunner {
                                 action: action.clone(),
                                 reason: reason.clone(),
                                 risk: None,
+                                options: options.clone(),
+                                scope_key: None,
                             },
                         )
                         .await;
@@ -853,6 +1045,8 @@ impl AgentRunner {
                                     action: action.clone(),
                                     reason: reason.clone(),
                                     risk: None,
+                                    options: options.clone(),
+                                    scope_key: None,
                                 },
                                 &cancel,
                             )
@@ -876,6 +1070,7 @@ impl AgentRunner {
                                 request_id: req_id,
                                 approved: outcome.approved,
                                 note: outcome.note.clone(),
+                                allow_session_scope: outcome.allow_session_scope,
                             },
                         )
                         .await;
@@ -954,66 +1149,85 @@ impl AgentRunner {
                         continue;
                     }
                     PolicyDecision::RequireApproval { reason, risk } => {
-                        let req_id = Uuid::new_v4().to_string();
-                        self.emit(
-                            &session_id,
-                            HarnessEvent::ApprovalRequested {
-                                request_id: req_id.clone(),
-                                step,
-                                kind: "policy".to_string(),
-                                action: action.clone(),
-                                reason: reason.clone(),
-                                risk: Some(risk),
-                            },
-                        )
-                        .await;
-
-                        let outcome = self
-                            .approvals
-                            .request(
-                                PendingApproval {
+                        let scope_key = compute_approval_scope_key(&action, risk);
+                        if scope_key
+                            .as_ref()
+                            .is_some_and(|k| session_allowed_scopes.contains(k))
+                        {
+                            info!(step, scope = ?scope_key, "auto-allowed by session-scoped approval");
+                        } else {
+                            let req_id = Uuid::new_v4().to_string();
+                            self.emit(
+                                &session_id,
+                                HarnessEvent::ApprovalRequested {
                                     request_id: req_id.clone(),
-                                    session_id: session_id.clone(),
                                     step,
                                     kind: "policy".to_string(),
                                     action: action.clone(),
                                     reason: reason.clone(),
                                     risk: Some(risk),
+                                    options: Vec::new(),
+                                    scope_key: scope_key.clone(),
                                 },
-                                &cancel,
                             )
                             .await;
 
-                        let Some(outcome) = outcome else {
-                            fill_missing_tool_results(
-                                &mut messages,
-                                &resp.tool_calls,
-                                &responded_tool_ids,
-                                "Cancelled by user while waiting for policy approval.",
-                            );
-                            final_status = SessionStatus::Cancelled;
-                            final_summary = "任务已在等待人工确认时取消".to_string();
-                            break 'agent_loop;
-                        };
+                            let outcome = self
+                                .approvals
+                                .request(
+                                    PendingApproval {
+                                        request_id: req_id.clone(),
+                                        session_id: session_id.clone(),
+                                        step,
+                                        kind: "policy".to_string(),
+                                        action: action.clone(),
+                                        reason: reason.clone(),
+                                        risk: Some(risk),
+                                        options: Vec::new(),
+                                        scope_key: scope_key.clone(),
+                                    },
+                                    &cancel,
+                                )
+                                .await;
 
-                        self.emit(
-                            &session_id,
-                            HarnessEvent::ApprovalResolved {
-                                request_id: req_id,
-                                approved: outcome.approved,
-                                note: outcome.note.clone(),
-                            },
-                        )
-                        .await;
+                            let Some(outcome) = outcome else {
+                                fill_missing_tool_results(
+                                    &mut messages,
+                                    &resp.tool_calls,
+                                    &responded_tool_ids,
+                                    "Cancelled by user while waiting for policy approval.",
+                                );
+                                final_status = SessionStatus::Cancelled;
+                                final_summary = "任务已在等待人工确认时取消".to_string();
+                                break 'agent_loop;
+                            };
 
-                        if !outcome.approved {
-                            let msg = format!(
-                                "User REJECTED this sensitive action ({}). {}",
-                                reason,
-                                outcome.note.unwrap_or_default()
-                            );
-                            push_tool_result(&mut messages, &mut responded_tool_ids, &tc.id, msg);
-                            continue;
+                            self.emit(
+                                &session_id,
+                                HarnessEvent::ApprovalResolved {
+                                    request_id: req_id,
+                                    approved: outcome.approved,
+                                    note: outcome.note.clone(),
+                                    allow_session_scope: outcome.allow_session_scope,
+                                },
+                            )
+                            .await;
+
+                            if !outcome.approved {
+                                let msg = format!(
+                                    "User REJECTED this sensitive action ({}). {}",
+                                    reason,
+                                    outcome.note.unwrap_or_default()
+                                );
+                                push_tool_result(&mut messages, &mut responded_tool_ids, &tc.id, msg);
+                                continue;
+                            }
+
+                            if outcome.allow_session_scope {
+                                if let Some(k) = scope_key {
+                                    session_allowed_scopes.insert(k);
+                                }
+                            }
                         }
                     }
                 }
@@ -1243,6 +1457,681 @@ impl AgentRunner {
                         push_tool_result(&mut messages, &mut responded_tool_ids, &tc.id, out);
                         continue;
                     }
+                    GuiAction::ReadSpilledOutput {
+                        spill_id,
+                        query,
+                        start_line,
+                        max_lines,
+                    } => {
+                        let (ok, out) = match spill_store
+                            .read_slice(
+                                &session_id,
+                                spill_id,
+                                query.as_deref(),
+                                *start_line,
+                                *max_lines,
+                            )
+                            .await
+                        {
+                            Ok(txt) => (true, txt),
+                            Err(err) => (false, format!("Failed to read spilled output: {}", err)),
+                        };
+                        self.emit(
+                            &session_id,
+                            HarnessEvent::ActionExecuted {
+                                step,
+                                action: action.clone(),
+                                ok,
+                                output: out.clone(),
+                                duration_ms: 0,
+                            },
+                        )
+                        .await;
+                        push_tool_result(&mut messages, &mut responded_tool_ids, &tc.id, out);
+                        continue;
+                    }
+                    GuiAction::MemorySave {
+                        category,
+                        key,
+                        content,
+                        tags,
+                    } => {
+                        let (ok, out) = if let Some(ref mem_store) =
+                            self.memory.as_ref().filter(|_| memory_active)
+                        {
+                            let cat = MemoryCategory::parse(category);
+                            match mem_store
+                                .upsert(SaveMemoryInput {
+                                    category: cat,
+                                    key: key.clone(),
+                                    content: content.clone(),
+                                    tags: tags.clone(),
+                                    source_session_id: Some(session_id.clone()),
+                                })
+                                .await
+                            {
+                                Ok(saved) => {
+                                    self.emit(
+                                        &session_id,
+                                        HarnessEvent::MemoryUpdated {
+                                            action: "saved".to_string(),
+                                            memory_id: saved.id.clone(),
+                                            category: saved.category.as_str().to_string(),
+                                            key: saved.key.clone(),
+                                        },
+                                    )
+                                    .await;
+                                    (
+                                        true,
+                                        format!(
+                                            "Saved memory [{}] '{}' (id={}).",
+                                            saved.category.as_str(),
+                                            saved.key,
+                                            saved.id
+                                        ),
+                                    )
+                                }
+                                Err(err) => (false, format!("Failed to save memory: {}", err)),
+                            }
+                        } else {
+                            (false, "Memory subsystem is not enabled.".to_string())
+                        };
+                        self.emit(
+                            &session_id,
+                            HarnessEvent::ActionExecuted {
+                                step,
+                                action: action.clone(),
+                                ok,
+                                output: out.clone(),
+                                duration_ms: 0,
+                            },
+                        )
+                        .await;
+                        push_tool_result(&mut messages, &mut responded_tool_ids, &tc.id, out);
+                        continue;
+                    }
+                    GuiAction::MemorySearch {
+                        query,
+                        category,
+                        limit,
+                    } => {
+                        let (ok, out) = if let Some(ref mem_store) =
+                            self.memory.as_ref().filter(|_| memory_active)
+                        {
+                            let cat = category.as_deref().map(MemoryCategory::parse);
+                            match mem_store.list(cat, query.as_deref()).await {
+                                Ok(entries) => {
+                                    let cap = limit.unwrap_or(15).clamp(1, 50);
+                                    let sliced: Vec<_> = entries.into_iter().take(cap).collect();
+                                    if sliced.is_empty() {
+                                        (true, "No matching memories found.".to_string())
+                                    } else {
+                                        let formatted = sliced
+                                            .iter()
+                                            .map(|e| {
+                                                format!(
+                                                    "- [{} | {}] {} (id={}, tags=[{}])",
+                                                    e.category.as_str(),
+                                                    e.key,
+                                                    e.content,
+                                                    e.id,
+                                                    e.tags.join(", ")
+                                                )
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                        (true, formatted)
+                                    }
+                                }
+                                Err(err) => (false, format!("Failed to search memories: {}", err)),
+                            }
+                        } else {
+                            (false, "Memory subsystem is not enabled.".to_string())
+                        };
+                        self.emit(
+                            &session_id,
+                            HarnessEvent::ActionExecuted {
+                                step,
+                                action: action.clone(),
+                                ok,
+                                output: out.clone(),
+                                duration_ms: 0,
+                            },
+                        )
+                        .await;
+                        push_tool_result(&mut messages, &mut responded_tool_ids, &tc.id, out);
+                        continue;
+                    }
+                    GuiAction::MemoryDelete { id } => {
+                        let (ok, out) = if let Some(ref mem_store) =
+                            self.memory.as_ref().filter(|_| memory_active)
+                        {
+                            let existing_meta = mem_store.list(None, None).await.ok().and_then(|v| {
+                                let lower = id.trim().to_lowercase();
+                                v.into_iter()
+                                    .find(|e| e.id == id.trim() || e.key.to_lowercase() == lower)
+                            });
+                            match mem_store.delete(id).await {
+                                Ok(true) => {
+                                    let (cat_str, key_str, mem_id) = match existing_meta {
+                                        Some(e) => (
+                                            e.category.as_str().to_string(),
+                                            e.key,
+                                            e.id,
+                                        ),
+                                        None => (
+                                            "note".to_string(),
+                                            id.clone(),
+                                            id.clone(),
+                                        ),
+                                    };
+                                    self.emit(
+                                        &session_id,
+                                        HarnessEvent::MemoryUpdated {
+                                            action: "deleted".to_string(),
+                                            memory_id: mem_id.clone(),
+                                            category: cat_str,
+                                            key: key_str,
+                                        },
+                                    )
+                                    .await;
+                                    (true, format!("Deleted memory '{}'.", mem_id))
+                                }
+                                Ok(false) => (false, format!("Memory '{}' not found.", id)),
+                                Err(err) => (false, format!("Failed to delete memory: {}", err)),
+                            }
+                        } else {
+                            (false, "Memory subsystem is not enabled.".to_string())
+                        };
+                        self.emit(
+                            &session_id,
+                            HarnessEvent::ActionExecuted {
+                                step,
+                                action: action.clone(),
+                                ok,
+                                output: out.clone(),
+                                duration_ms: 0,
+                            },
+                        )
+                        .await;
+                        push_tool_result(&mut messages, &mut responded_tool_ids, &tc.id, out);
+                        continue;
+                    }
+                    GuiAction::UpdateTodo { items } => {
+                        let total = items.len();
+                        let completed = items
+                            .iter()
+                            .filter(|i| i.status == "done" || i.status == "skipped")
+                            .count();
+                        let active_title = items
+                            .iter()
+                            .find(|i| i.status == "in_progress")
+                            .map(|i| i.title.clone());
+                        self.emit(
+                            &session_id,
+                            HarnessEvent::TodoUpdated {
+                                step,
+                                items: items.clone(),
+                                completed,
+                                total,
+                                active_title: active_title.clone(),
+                            },
+                        )
+                        .await;
+                        let out = format!(
+                            "Updated todo checklist ({}/{} done{}).",
+                            completed,
+                            total,
+                            active_title
+                                .as_deref()
+                                .map(|t| format!(", current: {}", t))
+                                .unwrap_or_default()
+                        );
+                        self.emit(
+                            &session_id,
+                            HarnessEvent::ActionExecuted {
+                                step,
+                                action: action.clone(),
+                                ok: true,
+                                output: out.clone(),
+                                duration_ms: 0,
+                            },
+                        )
+                        .await;
+                        push_tool_result(&mut messages, &mut responded_tool_ids, &tc.id, out);
+                        continue;
+                    }
+                    GuiAction::JobStart {
+                        kind,
+                        label,
+                        ..
+                    } => {
+                        let job_label = label
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(kind.as_str())
+                            .to_string();
+                        let (ok, out) = match action.resolve_job_inner_action() {
+                            Ok(inner) => match self
+                                .jobs
+                                .start_job(
+                                    kind.clone(),
+                                    job_label,
+                                    self.device.clone(),
+                                    inner,
+                                    last_snap.clone(),
+                                    &cancel,
+                                    Some((self.events_tx.clone(), session_id.clone())),
+                                )
+                                .await
+                            {
+                                Ok(j) => (
+                                    true,
+                                    format!(
+                                        "Started background job {} (kind={}, label='{}', status={}). Use `job_status(job_id=\"{}\", wait_secs=10)` when ready.",
+                                        j.job_id,
+                                        j.kind,
+                                        j.label,
+                                        j.status.as_str(),
+                                        j.job_id
+                                    ),
+                                ),
+                                Err(err) => (false, format!("Failed to start job: {}", err)),
+                            },
+                            Err(err) => (false, err),
+                        };
+                        self.emit(
+                            &session_id,
+                            HarnessEvent::ActionExecuted {
+                                step,
+                                action: action.clone(),
+                                ok,
+                                output: out.clone(),
+                                duration_ms: 0,
+                            },
+                        )
+                        .await;
+                        push_tool_result(&mut messages, &mut responded_tool_ids, &tc.id, out);
+                        continue;
+                    }
+                    GuiAction::JobStatus { job_id, wait_secs } => {
+                        let (ok, raw_out) = match self
+                            .jobs
+                            .status(job_id.as_deref(), *wait_secs, &cancel)
+                            .await
+                        {
+                            Ok(list) => {
+                                if list.is_empty() {
+                                    (true, "No background jobs recorded.".to_string())
+                                } else {
+                                    let formatted = list
+                                        .iter()
+                                        .map(|j| {
+                                            if j.output.is_empty() {
+                                                format!(
+                                                    "- {} [{}] '{}' status={}",
+                                                    j.job_id,
+                                                    j.kind,
+                                                    j.label,
+                                                    j.status.as_str()
+                                                )
+                                            } else {
+                                                format!(
+                                                    "- {} [{}] '{}' status={}:\n{}",
+                                                    j.job_id,
+                                                    j.kind,
+                                                    j.label,
+                                                    j.status.as_str(),
+                                                    j.output
+                                                )
+                                            }
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("\n\n");
+                                    (true, formatted)
+                                }
+                            }
+                            Err(err) => (false, format!("Failed to query job status: {}", err)),
+                        };
+                        self.emit(
+                            &session_id,
+                            HarnessEvent::ActionExecuted {
+                                step,
+                                action: action.clone(),
+                                ok,
+                                output: raw_out.clone(),
+                                duration_ms: 0,
+                            },
+                        )
+                        .await;
+                        let final_out = self
+                            .maybe_spill_or_inline(
+                                &spill_store,
+                                &session_id,
+                                step,
+                                &mut spill_seq,
+                                &tc.function.name,
+                                raw_out,
+                                ok,
+                            )
+                            .await;
+                        push_tool_result(&mut messages, &mut responded_tool_ids, &tc.id, final_out);
+                        continue;
+                    }
+                    GuiAction::JobCancel { job_id } => {
+                        let (ok, out) = match self.jobs.cancel(job_id).await {
+                            Ok(true) => (true, format!("Cancelled background job '{}'.", job_id)),
+                            Ok(false) => (
+                                false,
+                                format!("Job '{}' was not running or not found.", job_id),
+                            ),
+                            Err(err) => (false, format!("Failed to cancel job: {}", err)),
+                        };
+                        self.emit(
+                            &session_id,
+                            HarnessEvent::ActionExecuted {
+                                step,
+                                action: action.clone(),
+                                ok,
+                                output: out.clone(),
+                                duration_ms: 0,
+                            },
+                        )
+                        .await;
+                        push_tool_result(&mut messages, &mut responded_tool_ids, &tc.id, out);
+                        continue;
+                    }
+                    GuiAction::DelegateSubagent {
+                        goal,
+                        profile,
+                        model,
+                        virtual_display,
+                        max_steps,
+                    } => {
+                        let t_sub = Instant::now();
+                        let (ok, raw_out) = if self.cfg.subagent_depth >= MAX_SUBAGENT_DEPTH {
+                            (
+                                false,
+                                format!(
+                                    "Subagent delegation denied: max depth ({}) reached.",
+                                    MAX_SUBAGENT_DEPTH
+                                ),
+                            )
+                        } else {
+                            let child_profile = profile
+                                .as_deref()
+                                .and_then(HarnessProfile::parse)
+                                .unwrap_or(effective_profile);
+                            let child_cfg =
+                                build_child_agent_config(&self.cfg, child_profile, *max_steps);
+                            let requested_model = model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    let sm = self.cfg.subagent_model.trim();
+                                    if sm.is_empty() {
+                                        None
+                                    } else {
+                                        Some(sm)
+                                    }
+                                });
+                            let child_model: Arc<dyn ModelProvider> = match requested_model {
+                                Some(m_name) if m_name != self.model.model_name() => {
+                                    if let Some(ref factory) = self.model_factory {
+                                        factory(m_name).unwrap_or_else(|_| self.model.clone())
+                                    } else {
+                                        self.model.clone()
+                                    }
+                                }
+                                _ => self.model.clone(),
+                            };
+
+                            self.emit(
+                                &session_id,
+                                HarnessEvent::SubagentEvent {
+                                    step,
+                                    subagent_session_id: String::new(),
+                                    status: "running".to_string(),
+                                    model: child_model.model_name().to_string(),
+                                    profile: child_profile.as_str().to_string(),
+                                    virtual_display: *virtual_display,
+                                    summary: goal.clone(),
+                                },
+                            )
+                            .await;
+
+                            let (child_tx, mut child_rx) =
+                                broadcast::channel::<TimestampedEvent>(64);
+                            let parent_tx = self.events_tx.clone();
+                            let bridge_handle = tokio::spawn(async move {
+                                while let Ok(ev) = child_rx.recv().await {
+                                    if matches!(
+                                        ev.event,
+                                        HarnessEvent::ApprovalRequested { .. }
+                                            | HarnessEvent::ApprovalResolved { .. }
+                                    ) {
+                                        let _ = parent_tx.send(ev);
+                                    }
+                                }
+                            });
+
+                            let mut child_runner = AgentRunner::new(
+                                child_cfg,
+                                self.device.clone(),
+                                child_model.clone(),
+                                self.policy.clone(),
+                                self.store.clone(),
+                                self.approvals.clone(),
+                                child_tx,
+                            )
+                            .with_jobs(self.jobs.clone());
+                            if let Some(ref sk) = self.skills {
+                                child_runner = child_runner.with_skills(sk.clone());
+                            }
+                            if let Some(ref mem) = self.memory {
+                                child_runner = child_runner.with_memory(mem.clone());
+                            }
+                            if let Some(ref mcps) = self.mcp_clients {
+                                child_runner = child_runner.with_mcp_clients(mcps.clone());
+                            }
+
+                            let child_res = Box::pin(child_runner.run_with_options(
+                                goal,
+                                RunOptions {
+                                    virtual_display: *virtual_display,
+                                    profile: Some(child_profile),
+                                    ..Default::default()
+                                },
+                                cancel.child_token(),
+                            ))
+                            .await;
+                            bridge_handle.abort();
+
+                            if opts.virtual_display && *virtual_display {
+                                let _ = self
+                                    .device
+                                    .virtual_display_control("use_virtual", None, None, None)
+                                    .await;
+                            }
+
+                            match child_res {
+                                Ok(res) => {
+                                    let succeeded = res.status == SessionStatus::Completed;
+                                    self.emit(
+                                        &session_id,
+                                        HarnessEvent::SubagentEvent {
+                                            step,
+                                            subagent_session_id: res.session_id.clone(),
+                                            status: if succeeded {
+                                                "completed".to_string()
+                                            } else {
+                                                format!("{:?}", res.status).to_lowercase()
+                                            },
+                                            model: child_model.model_name().to_string(),
+                                            profile: child_profile.as_str().to_string(),
+                                            virtual_display: *virtual_display,
+                                            summary: res.summary.clone(),
+                                        },
+                                    )
+                                    .await;
+                                    (
+                                        succeeded,
+                                        format!(
+                                            "[Subagent session={} status={:?} steps={} model={} profile={}]\n{}",
+                                            res.session_id,
+                                            res.status,
+                                            res.total_steps,
+                                            child_model.model_name(),
+                                            child_profile.as_str(),
+                                            res.summary
+                                        ),
+                                    )
+                                }
+                                Err(err) => {
+                                    self.emit(
+                                        &session_id,
+                                        HarnessEvent::SubagentEvent {
+                                            step,
+                                            subagent_session_id: String::new(),
+                                            status: "failed".to_string(),
+                                            model: child_model.model_name().to_string(),
+                                            profile: child_profile.as_str().to_string(),
+                                            virtual_display: *virtual_display,
+                                            summary: err.to_string(),
+                                        },
+                                    )
+                                    .await;
+                                    (false, format!("Subagent error: {}", err))
+                                }
+                            }
+                        };
+                        let sub_ms = t_sub.elapsed().as_millis() as u64;
+                        self.emit(
+                            &session_id,
+                            HarnessEvent::ActionExecuted {
+                                step,
+                                action: action.clone(),
+                                ok,
+                                output: raw_out.clone(),
+                                duration_ms: sub_ms,
+                            },
+                        )
+                        .await;
+                        let final_out = self
+                            .maybe_spill_or_inline(
+                                &spill_store,
+                                &session_id,
+                                step,
+                                &mut spill_seq,
+                                &tc.function.name,
+                                raw_out,
+                                ok,
+                            )
+                            .await;
+                        push_tool_result(&mut messages, &mut responded_tool_ids, &tc.id, final_out);
+                        continue;
+                    }
+                    GuiAction::McpListTools { server_id } => {
+                        let (ok, out) = if let Some(ref mcps) = self.mcp_clients {
+                            match mcps.list_tools(server_id.as_deref()).await {
+                                Ok((list, errs)) => {
+                                    let mut lines = Vec::new();
+                                    for t in &list {
+                                        lines.push(format!(
+                                            "- {}/{} : {} | schema={}",
+                                            t.server_id, t.name, t.description, t.input_schema
+                                        ));
+                                    }
+                                    for e in &errs {
+                                        lines.push(format!("[Probe error] {}", e));
+                                    }
+                                    if lines.is_empty() {
+                                        (true, "No external MCP servers or tools configured.".to_string())
+                                    } else {
+                                        (true, lines.join("\n"))
+                                    }
+                                }
+                                Err(err) => (false, format!("MCP discovery error: {}", err)),
+                            }
+                        } else {
+                            (false, "External MCP client subsystem is not enabled.".to_string())
+                        };
+                        self.emit(
+                            &session_id,
+                            HarnessEvent::ActionExecuted {
+                                step,
+                                action: action.clone(),
+                                ok,
+                                output: out.clone(),
+                                duration_ms: 0,
+                            },
+                        )
+                        .await;
+                        push_tool_result(&mut messages, &mut responded_tool_ids, &tc.id, out);
+                        continue;
+                    }
+                    GuiAction::McpCallTool {
+                        server_id,
+                        tool_name,
+                        arguments_json,
+                    } => {
+                        let t_mcp = Instant::now();
+                        let (ok, raw_out) = if let Some(ref mcps) = self.mcp_clients {
+                            let args_val: serde_json::Value = if arguments_json.trim().is_empty() {
+                                serde_json::json!({})
+                            } else {
+                                match serde_json::from_str(arguments_json) {
+                                    Ok(v) => v,
+                                    Err(err) => {
+                                        let msg = format!(
+                                            "Invalid arguments_json for mcp_call_tool: {}",
+                                            err
+                                        );
+                                        push_tool_result(
+                                            &mut messages,
+                                            &mut responded_tool_ids,
+                                            &tc.id,
+                                            msg,
+                                        );
+                                        continue;
+                                    }
+                                }
+                            };
+                            match mcps.call_tool(server_id, tool_name, args_val).await {
+                                Ok(res) => (true, res),
+                                Err(err) => (false, format!("MCP call error: {}", err)),
+                            }
+                        } else {
+                            (false, "External MCP client subsystem is not enabled.".to_string())
+                        };
+                        let mcp_ms = t_mcp.elapsed().as_millis() as u64;
+                        self.emit(
+                            &session_id,
+                            HarnessEvent::ActionExecuted {
+                                step,
+                                action: action.clone(),
+                                ok,
+                                output: raw_out.clone(),
+                                duration_ms: mcp_ms,
+                            },
+                        )
+                        .await;
+                        let final_out = self
+                            .maybe_spill_or_inline(
+                                &spill_store,
+                                &session_id,
+                                step,
+                                &mut spill_seq,
+                                &tc.function.name,
+                                raw_out,
+                                ok,
+                            )
+                            .await;
+                        push_tool_result(&mut messages, &mut responded_tool_ids, &tc.id, final_out);
+                        continue;
+                    }
                     _ => {}
                 }
 
@@ -1457,13 +2346,28 @@ impl AgentRunner {
                 )
                 .await;
 
-                // Non-GUI system tools don't alter UI hierarchy
+                // Non-GUI system tools don't alter UI hierarchy; spill oversized outputs to disk
                 if action.is_system_tool() {
+                    let final_out = self
+                        .maybe_spill_or_inline(
+                            &spill_store,
+                            &session_id,
+                            step,
+                            &mut spill_seq,
+                            &tc.function.name,
+                            output,
+                            ok,
+                        )
+                        .await;
                     push_tool_result(
                         &mut messages,
                         &mut responded_tool_ids,
                         &tc.id,
-                        format!("Tool Result (ok={}):\n{}", ok, output),
+                        if ok && final_out.starts_with("[Spilled Output:") {
+                            final_out
+                        } else {
+                            format!("Tool Result (ok={}):\n{}", ok, final_out)
+                        },
                     );
                     continue;
                 }
@@ -1612,6 +2516,42 @@ impl AgentRunner {
                 "Skipped: tool call did not produce a result.",
             );
             messages.extend(pending_user_messages);
+
+            // Append per-step checkpoint for deterministic session/fork branching.
+            let cp_messages = strip_images_for_checkpoint(&sanitize_tool_call_history(&messages));
+            if let Err(err) = self
+                .store
+                .append_step_checkpoint(
+                    &session_id,
+                    &StepCheckpoint {
+                        step,
+                        turn: meta.turns,
+                        saved_at: Utc::now(),
+                        messages: cp_messages,
+                    },
+                )
+                .await
+            {
+                warn!(step, error = %err, "failed to record step checkpoint");
+            } else {
+                last_checkpointed_step = step;
+            }
+        }
+
+        if total_steps > last_checkpointed_step {
+            let cp_messages = strip_images_for_checkpoint(&sanitize_tool_call_history(&messages));
+            let _ = self
+                .store
+                .append_step_checkpoint(
+                    &session_id,
+                    &StepCheckpoint {
+                        step: total_steps,
+                        turn: meta.turns,
+                        saved_at: Utc::now(),
+                        messages: cp_messages,
+                    },
+                )
+                .await;
         }
 
         self.finalize_session(
@@ -1622,8 +2562,51 @@ impl AgentRunner {
             final_status,
             final_summary,
             total_steps,
+            final_action_cards,
         )
         .await
+    }
+
+    async fn maybe_spill_or_inline(
+        &self,
+        spill_store: &SpillStore,
+        session_id: &str,
+        step: u32,
+        spill_seq: &mut u32,
+        tool_name: &str,
+        raw_output: String,
+        ok: bool,
+    ) -> String {
+        if ok && self.cfg.max_inline_tool_chars > 0 {
+            if let Ok(Some(spilled)) = spill_store
+                .maybe_spill(
+                    session_id,
+                    step,
+                    *spill_seq,
+                    tool_name,
+                    &raw_output,
+                    self.cfg.max_inline_tool_chars,
+                )
+                .await
+            {
+                *spill_seq += 1;
+                let inline_chars = spilled.inline_text.chars().count();
+                self.emit(
+                    session_id,
+                    HarnessEvent::OutputSpilled {
+                        step,
+                        tool_name: spilled.tool_name,
+                        spill_id: spilled.spill_id,
+                        total_chars: spilled.total_chars,
+                        total_lines: spilled.total_lines,
+                        inline_chars,
+                    },
+                )
+                .await;
+                return spilled.inline_text;
+            }
+        }
+        raw_output
     }
 
     async fn finalize_session(
@@ -1635,6 +2618,7 @@ impl AgentRunner {
         final_status: SessionStatus,
         final_summary: String,
         total_steps: u32,
+        action_cards: Vec<ActionCard>,
     ) -> Result<AgentRunResult> {
         meta.status = final_status;
         meta.summary = final_summary.clone();
@@ -1675,6 +2659,7 @@ impl AgentRunner {
                 total_prompt_tokens: meta.total_prompt_tokens,
                 total_cache_hit_tokens: meta.total_cache_hit_tokens,
                 total_completion_tokens: meta.total_completion_tokens,
+                action_cards,
             },
         )
         .await;
@@ -1789,6 +2774,38 @@ fn wrap_screen_observation(ui_text: &str) -> String {
     )
 }
 
+fn compute_approval_scope_key(action: &GuiAction, risk: RiskLevel) -> Option<String> {
+    if risk == RiskLevel::Critical {
+        return None;
+    }
+    match action {
+        GuiAction::Shell { command, .. } => {
+            if mh_policy::is_readonly_shell_command(command) {
+                Some("shell_readonly".to_string())
+            } else {
+                None
+            }
+        }
+        GuiAction::PilotRules { package_name, .. } => Some(format!("pilot_rules:{}", package_name)),
+        GuiAction::PilotScripts { package_name, .. } => {
+            Some(format!("pilot_scripts:{}", package_name))
+        }
+        GuiAction::PilotDeployScript { package_name, .. } => {
+            Some(format!("pilot_deploy:{}", package_name))
+        }
+        GuiAction::DevWriteFile { project_id, .. }
+        | GuiAction::DevEditFile { project_id, .. }
+        | GuiAction::DevBuildApk { project_id, .. } => Some(format!("dev_project:{}", project_id)),
+        GuiAction::KvmHidKey { .. }
+        | GuiAction::KvmHidType { .. }
+        | GuiAction::KvmHidMouse { .. } => Some("kvm_hid".to_string()),
+        GuiAction::Clipboard { .. } => Some("clipboard".to_string()),
+        GuiAction::ReadNotifications { .. } => Some("notifications".to_string()),
+        GuiAction::McpCallTool { server_id, .. } => Some(format!("mcp:{}", server_id)),
+        _ => None,
+    }
+}
+
 fn adaptive_settle_delay_ms(action: &GuiAction, base_ms: u64) -> u64 {
     if base_ms == 0 {
         return 0;
@@ -1799,51 +2816,6 @@ fn adaptive_settle_delay_ms(action: &GuiAction, base_ms: u64) -> u64 {
         GuiAction::TypeText { .. } => base_ms.min(300),
         _ => base_ms,
     }
-}
-
-/// Compact older `<screen_observation>` tool payloads once total context chars exceed budget,
-/// preserving the immutable system prompt, user goal, and the most recent 8 messages verbatim.
-fn compact_old_screen_observations(
-    messages: &mut [ChatMessage],
-    max_context_chars: usize,
-) -> (usize, usize) {
-    let total_chars: usize = messages.iter().map(|m| m.approx_chars()).sum();
-    if total_chars <= max_context_chars || messages.len() <= 10 {
-        return (0, 0);
-    }
-
-    let protect_tail = 8usize;
-    let end_idx = messages.len().saturating_sub(protect_tail);
-    let mut compacted = 0usize;
-    let mut saved = 0usize;
-
-    for msg in &mut messages[2..end_idx] {
-        if msg.role != "tool" {
-            continue;
-        }
-        if let Some(MessageContent::Text(ref text)) = msg.content {
-            if let Some(start) = text.find("<screen_observation>") {
-                if text.len() > 420 {
-                    let prefix = text[..start].trim();
-                    let screen_hdr = text[start..]
-                        .lines()
-                        .find(|l| l.starts_with("[Screen]"))
-                        .unwrap_or("[Screen] (compacted)");
-                    let replacement = format!(
-                        "{}\n[Compacted historical screen: {}]",
-                        prefix, screen_hdr
-                    );
-                    if replacement.len() < text.len() {
-                        saved += text.len() - replacement.len();
-                        msg.content = Some(MessageContent::Text(replacement));
-                        compacted += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    (compacted, saved)
 }
 
 fn strip_images_for_checkpoint(messages: &[ChatMessage]) -> Vec<ChatMessage> {
@@ -2101,7 +3073,18 @@ mod tests {
     fn compacts_old_screen_observations_when_over_budget() {
         let mut msgs = vec![ChatMessage::system("sys"), ChatMessage::user("goal")];
         for i in 0..12 {
-            msgs.push(ChatMessage::assistant(None, None, None));
+            msgs.push(ChatMessage::assistant(
+                None,
+                None,
+                Some(vec![ToolCall {
+                    id: format!("c{}", i),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "tap".into(),
+                        arguments: r#"{"element_id":1}"#.into(),
+                    },
+                }]),
+            ));
             msgs.push(ChatMessage::tool_result(
                 format!("c{}", i),
                 format!(
@@ -2110,9 +3093,12 @@ mod tests {
                 ),
             ));
         }
-        let (compacted, saved) = compact_old_screen_observations(&mut msgs, 2000);
-        assert!(compacted >= 4);
-        assert!(saved > 2000);
+        let outcome =
+            crate::compaction::compact_messages_deterministic(&mut msgs, 2000, 8, false).unwrap();
+        assert!(outcome.compacted_messages >= 4);
+        assert!(outcome.saved_chars > 2000);
+        assert_eq!(msgs[0].content.as_ref().unwrap().as_text(), Some("sys"));
+        assert_valid_tool_call_sequence(&msgs);
     }
 
     struct StepMockModel {
@@ -2401,6 +3387,9 @@ mod tests {
                 total_prompt_tokens: 0,
                 total_cache_hit_tokens: 0,
                 total_completion_tokens: 0,
+                profile: HarnessProfile::Full,
+                parent_session_id: None,
+                forked_from_step: None,
             })
             .await
             .unwrap();
@@ -2460,6 +3449,561 @@ mod tests {
 
         let repaired = store.load_conversation_state(sid).await.unwrap();
         assert_valid_tool_call_sequence(&repaired.messages);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    struct HugeSystemDevice;
+
+    #[async_trait]
+    impl DeviceBackend for HugeSystemDevice {
+        async fn device_info(&self) -> Result<DeviceInfo> {
+            Ok(DeviceInfo {
+                model: "Pixel Spill".into(),
+                android_version: "16".into(),
+                sdk_int: 36,
+                abi: "arm64-v8a".into(),
+                screen: ScreenSize::default(),
+                is_root_available: true,
+                transport: "mock".into(),
+                dex_bridge_active: true,
+                active_display_id: 0,
+            })
+        }
+
+        async fn list_packages(&self) -> Result<Vec<String>> {
+            Ok(vec!["com.example.shop".into()])
+        }
+
+        async fn observe(&self, _capture_screenshot: bool) -> Result<UiSnapshot> {
+            Ok(UiSnapshot {
+                foreground_package: "com.example.shop".into(),
+                foreground_activity: ".Main".into(),
+                screen: ScreenSize::default(),
+                display_id: 0,
+                rotation: 0,
+                screen_on: true,
+                screen_locked: false,
+                keyboard_visible: false,
+                nodes: Vec::new(),
+                state_hash: "shop_1".into(),
+                capture_ms: 3,
+                screenshot_png: None,
+                screenshot_mime: None,
+            })
+        }
+
+        async fn execute_action(&self, action: &GuiAction, _snap: &UiSnapshot) -> Result<String> {
+            if let GuiAction::ProbeSystem { .. } = action {
+                let mut dump = String::new();
+                for i in 1..=120 {
+                    dump.push_str(&format!(
+                        "line_{:03}: {} hardware info\n",
+                        i,
+                        if i == 77 {
+                            "NEEDLE_FUEL_GAUGE_SOH_96"
+                        } else {
+                            "cpu_policy_freq"
+                        }
+                    ));
+                }
+                return Ok(dump);
+            }
+            Ok("ok".into())
+        }
+
+        async fn run_shell(&self, _cmd: &str, _as_root: bool) -> Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    struct SpillMemoryForkModel {
+        step: AtomicUsize,
+        saw_spill_needle: Arc<Mutex<bool>>,
+        saw_memory_in_turn2: Arc<Mutex<bool>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for SpillMemoryForkModel {
+        fn model_name(&self) -> &str {
+            "mock-dsh-model"
+        }
+
+        async fn chat(
+            &self,
+            messages: &[ChatMessage],
+            tools: &[ToolDefinition],
+        ) -> Result<ModelResponse> {
+            assert_valid_tool_call_sequence(messages);
+            // In GuiMinimal profile, probe_system is NOT exposed, whereas in Full it is
+            assert!(tools.iter().any(|t| t.function.name == "read_spilled_output"));
+            assert!(tools.iter().any(|t| t.function.name == "memory_save"));
+
+            let t = self.step.fetch_add(1, Ordering::SeqCst);
+            let last_text = messages
+                .last()
+                .and_then(|m| m.content.as_ref())
+                .map(|c| c.combined_text())
+                .unwrap_or_default();
+
+            let tc = match t {
+                0 => ToolCall {
+                    id: "c_probe".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "probe_system".into(),
+                        arguments: r#"{"scope":"all"}"#.into(),
+                    },
+                },
+                1 => {
+                    assert!(last_text.contains("[Spilled Output: id=spill_s001_00"));
+                    ToolCall {
+                        id: "c_read_spill".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "read_spilled_output".into(),
+                            arguments: r#"{"spill_id":"spill_s001_00","query":"NEEDLE_FUEL_GAUGE"}"#.into(),
+                        },
+                    }
+                }
+                2 => {
+                    if last_text.contains("NEEDLE_FUEL_GAUGE_SOH_96") {
+                        *self.saw_spill_needle.lock().await = true;
+                    }
+                    ToolCall {
+                        id: "c_mem_save".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "memory_save".into(),
+                            arguments: r#"{"category":"device","key":"Battery SOH","content":"SOH=96% on Snapdragon","tags":["battery"]}"#.into(),
+                        },
+                    }
+                }
+                3 => ToolCall {
+                    id: "c_done_1".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "done".into(),
+                        arguments: r#"{"summary":"已记录电池健康并检验溢出日志"}"#.into(),
+                    },
+                },
+                _ => {
+                    if last_text.contains("SOH=96% on Snapdragon") {
+                        *self.saw_memory_in_turn2.lock().await = true;
+                    }
+                    ToolCall {
+                        id: format!("c_done_{}", t),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "done".into(),
+                            arguments: r#"{"summary":"分支继续完成"}"#.into(),
+                        },
+                    }
+                }
+            };
+
+            Ok(ModelResponse {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![tc],
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn end_to_end_spill_memory_checkpoints_and_session_fork() {
+        let tmp = std::env::temp_dir().join(format!("mh_test_dsh_{}", Uuid::new_v4()));
+        let store = TrajectoryStore::new(&tmp);
+        let mem = MemoryStore::new(tmp.join("memory"));
+        let (tx, _rx) = broadcast::channel(64);
+        let saw_needle = Arc::new(Mutex::new(false));
+        let saw_mem_turn2 = Arc::new(Mutex::new(false));
+
+        let runner = AgentRunner::new(
+            AgentConfig {
+                settle_delay_ms: 0,
+                capture_screenshots: false,
+                max_inline_tool_chars: 1000,
+                enable_memory: true,
+                ..Default::default()
+            },
+            Arc::new(HugeSystemDevice),
+            Arc::new(SpillMemoryForkModel {
+                step: AtomicUsize::new(0),
+                saw_spill_needle: saw_needle.clone(),
+                saw_memory_in_turn2: saw_mem_turn2.clone(),
+            }),
+            Arc::new(PolicyEngine::new(PolicyConfig::default())),
+            store.clone(),
+            Arc::new(ApprovalBroker::new()),
+            tx,
+        )
+        .with_memory(mem.clone());
+
+        let res1 = runner
+            .run("检查电池健康并记住结论", CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(res1.status, SessionStatus::Completed);
+        assert_eq!(res1.total_steps, 4);
+        assert!(*saw_needle.lock().await);
+
+        let audit = store.audit_session(&res1.session_id).await.unwrap();
+        assert_eq!(audit.spilled_outputs, 1);
+
+        let cp_steps = store.list_checkpoint_steps(&res1.session_id).await.unwrap();
+        assert_eq!(cp_steps, vec![1, 2, 3, 4]);
+
+        // Fork from step 2 and continue!
+        let forked = store.fork_session(&res1.session_id, Some(2)).await.unwrap();
+        assert_eq!(forked.forked_from_step, Some(2));
+
+        let res2 = runner
+            .run_with_session("从分叉步骤继续验证记忆", Some(&forked.session_id), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(res2.session_id, forked.session_id);
+        assert_eq!(res2.status, SessionStatus::Completed);
+        assert_eq!(res2.total_steps, 3);
+        assert!(*saw_mem_turn2.lock().await);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    struct Phase2MockModel {
+        step: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ModelProvider for Phase2MockModel {
+        fn model_name(&self) -> &str {
+            "mock-phase2"
+        }
+
+        async fn chat(
+            &self,
+            messages: &[ChatMessage],
+            _tools: &[ToolDefinition],
+        ) -> Result<ModelResponse> {
+            assert_valid_tool_call_sequence(messages);
+            let t = self.step.fetch_add(1, Ordering::SeqCst);
+            let tc = match t {
+                0 => ToolCall {
+                    id: "p2_todo".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "update_todo".into(),
+                        arguments: r#"{"items":[{"id":"1","title":"确认方案","status":"in_progress"},{"id":"2","title":"应用规则","status":"pending"}]}"#.into(),
+                    },
+                },
+                1 => ToolCall {
+                    id: "p2_ask".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "ask_user".into(),
+                        arguments: r#"{"reason":"选择调试方式","options":["仅日志追踪","修改返回值"]}"#.into(),
+                    },
+                },
+                2 => ToolCall {
+                    id: "p2_rule1".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "pilot_rules".into(),
+                        arguments: r#"{"operation":"upsert","package_name":"com.example.shop","rule_json":"{}"}"#.into(),
+                    },
+                },
+                3 => ToolCall {
+                    id: "p2_rule2".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "pilot_rules".into(),
+                        arguments: r#"{"operation":"toggle","package_name":"com.example.shop","rule_id":"r1","enabled":true}"#.into(),
+                    },
+                },
+                _ => ToolCall {
+                    id: "p2_done".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "done".into(),
+                        arguments: r#"{"summary":"规则已配置完成","action_cards":[{"label":"查看日志","prompt":"读取最新 Hook 日志","kind":"primary"}]}"#.into(),
+                    },
+                },
+            };
+            Ok(ModelResponse {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![tc],
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn phase2_todo_options_session_scope_and_action_cards() {
+        let tmp = std::env::temp_dir().join(format!("mh_test_p2_{}", Uuid::new_v4()));
+        let store = TrajectoryStore::new(&tmp);
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (tx, mut rx) = broadcast::channel::<TimestampedEvent>(128);
+
+        let approvals_bg = approvals.clone();
+        let auto_responder = tokio::spawn(async move {
+            let mut policy_prompts = 0usize;
+            while let Ok(ev) = rx.recv().await {
+                if let HarnessEvent::ApprovalRequested {
+                    request_id,
+                    kind,
+                    options,
+                    scope_key,
+                    ..
+                } = ev.event
+                {
+                    if kind == "ask_user" {
+                        assert_eq!(options, vec!["仅日志追踪", "修改返回值"]);
+                        approvals_bg
+                            .resolve(
+                                &request_id,
+                                ApprovalOutcome {
+                                    approved: true,
+                                    note: Some("仅日志追踪".into()),
+                                    allow_session_scope: false,
+                                },
+                            )
+                            .await;
+                    } else if kind == "policy" {
+                        policy_prompts += 1;
+                        assert_eq!(scope_key.as_deref(), Some("pilot_rules:com.example.shop"));
+                        approvals_bg
+                            .resolve(
+                                &request_id,
+                                ApprovalOutcome {
+                                    approved: true,
+                                    note: None,
+                                    allow_session_scope: true,
+                                },
+                            )
+                            .await;
+                    }
+                } else if matches!(ev.event, HarnessEvent::SessionFinished { .. }) {
+                    break;
+                }
+            }
+            policy_prompts
+        });
+
+        let runner = AgentRunner::new(
+            AgentConfig {
+                settle_delay_ms: 0,
+                capture_screenshots: false,
+                ..Default::default()
+            },
+            Arc::new(HugeSystemDevice),
+            Arc::new(Phase2MockModel {
+                step: AtomicUsize::new(0),
+            }),
+            Arc::new(PolicyEngine::new(PolicyConfig::default())),
+            store.clone(),
+            approvals,
+            tx,
+        );
+
+        let res = runner
+            .run("调试商店应用", CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(res.status, SessionStatus::Completed);
+        assert_eq!(res.total_steps, 5);
+
+        let prompts = auto_responder.await.unwrap();
+        // Second pilot_rules call on same package was auto-allowed without prompting again!
+        assert_eq!(prompts, 1);
+
+        let events = store.load_events(&res.session_id).await.unwrap();
+        assert!(events.iter().any(|e| matches!(
+            &e.event,
+            HarnessEvent::TodoUpdated {
+                completed: 0,
+                total: 2,
+                active_title: Some(t),
+                ..
+            } if t == "确认方案"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            &e.event,
+            HarnessEvent::SessionFinished { action_cards, .. } if action_cards.len() == 1 && action_cards[0].label == "查看日志"
+        )));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    struct Phase3MockModel {
+        step: AtomicUsize,
+        vdisplay_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for Phase3MockModel {
+        fn model_name(&self) -> &str {
+            "mock-phase3"
+        }
+
+        async fn chat(
+            &self,
+            messages: &[ChatMessage],
+            tools: &[ToolDefinition],
+        ) -> Result<ModelResponse> {
+            assert_valid_tool_call_sequence(messages);
+            let is_subagent = !tools.iter().any(|t| t.function.name == "delegate_subagent");
+            if is_subagent {
+                return Ok(ModelResponse {
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "sub_done".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "done".into(),
+                            arguments: r#"{"summary":"子代理后台虚拟屏任务完成"}"#.into(),
+                        },
+                    }],
+                    usage: TokenUsage::default(),
+                });
+            }
+
+            let t = self.step.fetch_add(1, Ordering::SeqCst);
+            let last_text = messages
+                .last()
+                .and_then(|m| m.content.as_ref())
+                .map(|c| c.combined_text())
+                .unwrap_or_default();
+
+            let tc = match t {
+                0 => ToolCall {
+                    id: "p3_job_start".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "job_start".into(),
+                        arguments: r#"{"kind":"forensics","label":"功耗体检","focus":"power"}"#.into(),
+                    },
+                },
+                1 => {
+                    let jid = last_text
+                        .split("job_")
+                        .nth(1)
+                        .and_then(|s| s.split(|c: char| !c.is_ascii_alphanumeric()).next())
+                        .map(|h| format!("job_{}", h))
+                        .unwrap_or_default();
+                    ToolCall {
+                        id: "p3_job_wait".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "job_status".into(),
+                            arguments: format!(r#"{{"job_id":"{}","wait_secs":5}}"#, jid),
+                        },
+                    }
+                }
+                2 => ToolCall {
+                    id: "p3_subagent".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "delegate_subagent".into(),
+                        arguments: r#"{"goal":"在虚拟屏中快速检查设置","profile":"gui_minimal","virtual_display":true,"max_steps":4}"#.into(),
+                    },
+                },
+                _ => {
+                    assert!(last_text.contains("子代理后台虚拟屏任务完成"));
+                    assert_eq!(self.vdisplay_calls.load(Ordering::SeqCst), 1);
+                    ToolCall {
+                        id: "p3_done".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "done".into(),
+                            arguments: r#"{"summary":"后台任务与子代理协同完成"}"#.into(),
+                        },
+                    }
+                }
+            };
+            Ok(ModelResponse {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![tc],
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    struct VDisplayMockDevice {
+        vdisplay_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl DeviceBackend for VDisplayMockDevice {
+        async fn device_info(&self) -> Result<DeviceInfo> {
+            HugeSystemDevice.device_info().await
+        }
+        async fn list_packages(&self) -> Result<Vec<String>> {
+            HugeSystemDevice.list_packages().await
+        }
+        async fn observe(&self, capture_screenshot: bool) -> Result<UiSnapshot> {
+            HugeSystemDevice.observe(capture_screenshot).await
+        }
+        async fn execute_action(&self, action: &GuiAction, snap: &UiSnapshot) -> Result<String> {
+            HugeSystemDevice.execute_action(action, snap).await
+        }
+        async fn run_shell(&self, cmd: &str, as_root: bool) -> Result<String> {
+            HugeSystemDevice.run_shell(cmd, as_root).await
+        }
+        async fn virtual_display_control(
+            &self,
+            operation: &str,
+            _width: Option<u32>,
+            _height: Option<u32>,
+            _dpi: Option<u32>,
+        ) -> Result<serde_json::Value> {
+            if operation == "use_virtual" {
+                self.vdisplay_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(serde_json::json!({ "ok": true }))
+        }
+    }
+
+    #[tokio::test]
+    async fn phase3_jobs_and_subagent_with_virtual_display() {
+        let tmp = std::env::temp_dir().join(format!("mh_test_p3_{}", Uuid::new_v4()));
+        let store = TrajectoryStore::new(&tmp);
+        let (tx, _rx) = broadcast::channel(128);
+        let vd_calls = Arc::new(AtomicUsize::new(0));
+
+        let runner = AgentRunner::new(
+            AgentConfig {
+                settle_delay_ms: 0,
+                capture_screenshots: false,
+                ..Default::default()
+            },
+            Arc::new(VDisplayMockDevice {
+                vdisplay_calls: vd_calls.clone(),
+            }),
+            Arc::new(Phase3MockModel {
+                step: AtomicUsize::new(0),
+                vdisplay_calls: vd_calls.clone(),
+            }),
+            Arc::new(PolicyEngine::new(PolicyConfig::default())),
+            store.clone(),
+            Arc::new(ApprovalBroker::new()),
+            tx,
+        );
+
+        let res = runner
+            .run("后台跑功耗体检并派子代理处理虚拟屏", CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(res.status, SessionStatus::Completed);
+        assert_eq!(res.total_steps, 4);
+
+        let events = store.load_events(&res.session_id).await.unwrap();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.event, HarnessEvent::SubagentEvent { .. })));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

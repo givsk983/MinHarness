@@ -449,9 +449,13 @@ pub enum GuiAction {
     },
     AskUser {
         reason: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
     },
     Done {
         summary: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        action_cards: Vec<ActionCard>,
     },
     Fail {
         reason: String,
@@ -733,6 +737,112 @@ pub enum GuiAction {
         #[serde(default)]
         lines: Option<u32>,
     },
+    ReadSpilledOutput {
+        spill_id: String,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        start_line: Option<usize>,
+        #[serde(default)]
+        max_lines: Option<usize>,
+    },
+    MemorySave {
+        #[serde(default = "default_memory_category")]
+        category: String,
+        key: String,
+        content: String,
+        #[serde(default)]
+        tags: Vec<String>,
+    },
+    MemorySearch {
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    MemoryDelete {
+        id: String,
+    },
+    UpdateTodo {
+        items: Vec<TodoItem>,
+    },
+    JobStart {
+        kind: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        command: Option<String>,
+        #[serde(default)]
+        as_root: bool,
+        #[serde(default)]
+        purpose: Option<String>,
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        install: bool,
+        #[serde(default)]
+        clean: bool,
+        #[serde(default)]
+        focus: Option<String>,
+        #[serde(default)]
+        package_name: Option<String>,
+        #[serde(default)]
+        sample_secs: Option<u32>,
+        #[serde(default)]
+        lines: Option<u32>,
+    },
+    JobStatus {
+        #[serde(default)]
+        job_id: Option<String>,
+        #[serde(default)]
+        wait_secs: Option<u64>,
+    },
+    JobCancel {
+        job_id: String,
+    },
+    DelegateSubagent {
+        goal: String,
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        virtual_display: bool,
+        #[serde(default)]
+        max_steps: Option<u32>,
+    },
+    McpListTools {
+        #[serde(default)]
+        server_id: Option<String>,
+    },
+    McpCallTool {
+        server_id: String,
+        tool_name: String,
+        #[serde(default)]
+        arguments_json: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActionCard {
+    pub label: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+fn default_todo_status() -> String {
+    "pending".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TodoItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default = "default_todo_status")]
+    pub status: String,
 }
 
 fn default_probe_scope() -> String {
@@ -749,6 +859,10 @@ fn default_camera_lens() -> String {
 
 fn default_pilot_analyze_mode() -> String {
     "summary".to_string()
+}
+
+fn default_memory_category() -> String {
+    "note".to_string()
 }
 
 impl GuiAction {
@@ -793,6 +907,17 @@ impl GuiAction {
                 | GuiAction::PilotScripts { .. }
                 | GuiAction::PilotDeployScript { .. }
                 | GuiAction::PilotReadLogs { .. }
+                | GuiAction::ReadSpilledOutput { .. }
+                | GuiAction::MemorySave { .. }
+                | GuiAction::MemorySearch { .. }
+                | GuiAction::MemoryDelete { .. }
+                | GuiAction::UpdateTodo { .. }
+                | GuiAction::JobStart { .. }
+                | GuiAction::JobStatus { .. }
+                | GuiAction::JobCancel { .. }
+                | GuiAction::DelegateSubagent { .. }
+                | GuiAction::McpListTools { .. }
+                | GuiAction::McpCallTool { .. }
         )
     }
 
@@ -941,9 +1066,107 @@ impl GuiAction {
                 ..
             } => format!("pilot:script:{}:{}", package_name, script_id),
             GuiAction::PilotReadLogs { package_name, .. } => format!("pilot:logs:{}", package_name),
+            GuiAction::ReadSpilledOutput {
+                spill_id,
+                query,
+                start_line,
+                ..
+            } => format!("spill:read:{}:{:?}:{:?}", spill_id, query, start_line),
+            GuiAction::MemorySave { category, key, .. } => {
+                format!("memory:save:{}:{}", category, key)
+            }
+            GuiAction::MemorySearch {
+                query, category, ..
+            } => format!("memory:search:{:?}:{:?}", category, query),
+            GuiAction::MemoryDelete { id } => format!("memory:delete:{}", id),
+            GuiAction::UpdateTodo { items } => format!("todo:update:{}", items.len()),
+            GuiAction::JobStart { kind, label, .. } => format!("job:start:{}:{:?}", kind, label),
+            GuiAction::JobStatus { job_id, .. } => format!("job:status:{:?}", job_id),
+            GuiAction::JobCancel { job_id } => format!("job:cancel:{}", job_id),
+            GuiAction::DelegateSubagent {
+                goal,
+                profile,
+                virtual_display,
+                ..
+            } => format!("subagent:{:?}:{}:{}", profile, virtual_display, goal.len()),
+            GuiAction::McpListTools { server_id } => format!("mcp:list:{:?}", server_id),
+            GuiAction::McpCallTool {
+                server_id,
+                tool_name,
+                ..
+            } => format!("mcp:call:{}:{}", server_id, tool_name),
             GuiAction::AskUser { .. } => "ask_user".to_string(),
             GuiAction::Done { .. } => "done".to_string(),
             GuiAction::Fail { .. } => "fail".to_string(),
+        }
+    }
+
+    /// Map a `GuiAction::JobStart` into the exact underlying `GuiAction` so `mh-policy` and
+    /// `mh-core`'s background `JobManager` always evaluate and execute the identical action.
+    pub fn resolve_job_inner_action(&self) -> std::result::Result<GuiAction, String> {
+        let GuiAction::JobStart {
+            kind,
+            command,
+            as_root,
+            purpose,
+            project_id,
+            install,
+            clean,
+            focus,
+            package_name,
+            sample_secs,
+            lines,
+            ..
+        } = self
+        else {
+            return Err("not a job_start action".to_string());
+        };
+
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "shell" => {
+                let cmd = command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "job_start(kind='shell') requires 'command'".to_string())?;
+                Ok(GuiAction::Shell {
+                    command: cmd.to_string(),
+                    as_root: *as_root,
+                    purpose: purpose.clone(),
+                })
+            }
+            "dev_build_apk" | "build_apk" => {
+                let pid = project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "job_start(kind='dev_build_apk') requires 'project_id'".to_string())?;
+                Ok(GuiAction::DevBuildApk {
+                    project_id: pid.to_string(),
+                    install: *install,
+                    clean: *clean,
+                })
+            }
+            "forensics" | "probe_forensics" => Ok(GuiAction::ProbeForensics {
+                focus: focus
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("all")
+                    .to_string(),
+                package_name: package_name.clone(),
+                sample_secs: *sample_secs,
+            }),
+            "logcat" | "dev_read_logcat" => Ok(GuiAction::DevReadLogcat {
+                package_name: package_name.clone(),
+                tag: None,
+                errors_only: false,
+                lines: *lines,
+            }),
+            other => Err(format!(
+                "unsupported job_start kind '{}' (expected shell | dev_build_apk | forensics | logcat)",
+                other
+            )),
         }
     }
 }

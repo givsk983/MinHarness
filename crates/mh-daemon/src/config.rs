@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use mh_android::{DevConfig, DeviceConfig, TextInputMode, TransportMode};
-use mh_core::AgentConfig;
+use mh_core::{AgentConfig, HarnessProfile};
 use mh_model::{default_provider_profiles, ModelConfig, ProviderProfile};
 use mh_policy::{PolicyConfig, PolicyMode};
 use serde::{Deserialize, Serialize};
@@ -112,6 +112,7 @@ impl Default for DeviceConfigFile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfigFile {
+    pub profile: HarnessProfile,
     pub max_steps: u32,
     pub settle_delay_ms: u64,
     pub stuck_threshold: u32,
@@ -120,6 +121,10 @@ pub struct AgentConfigFile {
     pub enable_streaming: bool,
     pub enable_skills: bool,
     pub skills_dir: String,
+    pub enable_memory: bool,
+    pub memory_dir: String,
+    pub max_inline_tool_chars: usize,
+    pub subagent_model: String,
     pub max_context_chars: usize,
     pub max_prompt_tokens: u64,
     pub max_sessions: usize,
@@ -130,6 +135,7 @@ impl Default for AgentConfigFile {
     fn default() -> Self {
         let d = AgentConfig::default();
         Self {
+            profile: d.profile,
             max_steps: d.max_steps,
             settle_delay_ms: d.settle_delay_ms,
             stuck_threshold: d.stuck_threshold,
@@ -138,6 +144,10 @@ impl Default for AgentConfigFile {
             enable_streaming: d.enable_streaming,
             enable_skills: d.enable_skills,
             skills_dir: String::new(),
+            enable_memory: d.enable_memory,
+            memory_dir: String::new(),
+            max_inline_tool_chars: d.max_inline_tool_chars,
+            subagent_model: d.subagent_model,
             max_context_chars: d.max_context_chars,
             max_prompt_tokens: d.max_prompt_tokens,
             max_sessions: d.max_sessions,
@@ -399,6 +409,16 @@ impl AppConfig {
                 cfg.agent.skills_dir = sd;
             }
         }
+        if let Ok(prof) = std::env::var("MH_PROFILE") {
+            if let Some(parsed) = HarnessProfile::parse(&prof) {
+                cfg.agent.profile = parsed;
+            }
+        }
+        if let Ok(md) = std::env::var("MH_MEMORY_DIR") {
+            if !md.trim().is_empty() {
+                cfg.agent.memory_dir = md;
+            }
+        }
         if let Ok(tok) = std::env::var("MH_AUTH_TOKEN") {
             if !tok.trim().is_empty() {
                 cfg.server.auth_token = tok;
@@ -630,6 +650,18 @@ impl AppConfig {
         }
     }
 
+    pub fn memory_dir_path(&self) -> PathBuf {
+        if !self.agent.memory_dir.trim().is_empty() {
+            PathBuf::from(self.agent.memory_dir.trim())
+        } else {
+            Path::new(&self.agent.data_dir).join("memory")
+        }
+    }
+
+    pub fn mcp_clients_dir_path(&self) -> PathBuf {
+        Path::new(&self.agent.data_dir).join("mcp_clients")
+    }
+
     pub fn to_device_config(&self) -> DeviceConfig {
         DeviceConfig {
             transport: self.device.transport,
@@ -660,6 +692,7 @@ impl AppConfig {
 
     pub fn to_agent_config(&self) -> AgentConfig {
         AgentConfig {
+            profile: self.agent.profile,
             max_steps: self.agent.max_steps,
             settle_delay_ms: self.agent.settle_delay_ms,
             stuck_threshold: self.agent.stuck_threshold,
@@ -672,6 +705,10 @@ impl AppConfig {
             max_sessions: self.agent.max_sessions,
             enable_skills: self.agent.enable_skills,
             enable_dev_tools: self.dev.enabled,
+            enable_memory: self.agent.enable_memory,
+            max_inline_tool_chars: self.agent.max_inline_tool_chars,
+            subagent_depth: 0,
+            subagent_model: self.agent.subagent_model.clone(),
         }
     }
 

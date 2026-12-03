@@ -1,6 +1,13 @@
 pub mod agent;
+pub mod compaction;
 pub mod events;
+pub mod jobs;
+pub mod mcp_client;
+pub mod memory;
+pub mod profile;
 pub mod skills;
+pub mod spill;
+pub mod subagent;
 pub mod tools;
 pub mod trajectory;
 
@@ -8,12 +15,27 @@ pub use agent::{
     AgentConfig, AgentRunResult, AgentRunner, ApprovalBroker, ApprovalOutcome, PendingApproval,
     RunOptions,
 };
+pub use compaction::{
+    compact_messages_deterministic, compact_messages_with_model, compact_session_state,
+    CompactionOutcome,
+};
 pub use events::{HarnessEvent, SessionStatus, TimestampedEvent};
+pub use jobs::{JobManager, JobSnapshot, JobState};
+pub use mcp_client::{McpClientStore, McpHttpTransport, McpRemoteTool, McpServerConfig};
+pub use memory::{
+    render_for_turn_preamble, MemoryCategory, MemoryEntry, MemoryStore, SaveMemoryInput,
+};
+pub use profile::HarnessProfile;
 pub use skills::{
     render_catalog_for_prompt, render_skill_for_agent, SaveSkillInput, Skill, SkillCultivator,
     SkillLesson, SkillMeta, SkillRevision, SkillStage, SkillStore,
 };
+pub use spill::{SpillStore, SpillSummary};
+pub use subagent::{build_child_agent_config, ModelFactory, MAX_SUBAGENT_DEPTH};
 pub use tools::{
-    build_gui_tools, build_gui_tools_full, build_gui_tools_with_caps, parse_tool_call,
+    build_gui_tools, build_gui_tools_full, build_gui_tools_with_caps, build_gui_tools_with_dev,
+    build_tools_for_profile, build_tools_with_flags, parse_tool_call, ToolBuildFlags,
 };
-pub use trajectory::{ConversationState, SessionMeta, TrajectoryAudit, TrajectoryStore};
+pub use trajectory::{
+    ConversationState, SessionMeta, StepCheckpoint, TrajectoryAudit, TrajectoryStore,
+};

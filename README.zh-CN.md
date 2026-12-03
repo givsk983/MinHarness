@@ -15,6 +15,14 @@
 
 ## 核心特性
 
+- **场景档位裁剪、磁盘溢写与前缀缓存安全压缩**：
+  - 提供 5 个场景档位（`full`、`gui_minimal`、`lspilot`、`kvm`、`dev`）按需裁剪工具 Schema 与系统提示词（`gui_minimal` 实测首步可节省约 58% Prompt Token）。
+  - 超长系统、取证与逆向分析输出自动溢写至会话磁盘（`spills/spill_*.txt`），支持通过 `read_spilled_output` 按行切片或关键词检索；每步增量记录 `checkpoints.jsonl`，支持 `sessions fork` 历史分叉与不破坏 KV Prefix Cache 的 `/compact` 检查点压缩（LLM 总结或确定性降级）。
+- **「手机小本本」持久记忆与原生交互体验**：
+  - 原子持久化 `MemoryStore`（`memory_save` / `memory_search` / `memory_delete`、CLI `memory`、`/api/memories`），自动将匹配的设备/应用笔记注入每轮对话前置提示，保持 `messages[0]` 不可变，并由 `mh_policy::audit_persisted_text` 拦截高危/投毒内容。
+  - 支持实时 `update_todo` 待办清单（Android 客户端卡片与 Android 16 实况胶囊进度同步）、`ask_user(options)` 快捷选项胶囊、会话级同类免确认（`allow_session_scope` /「本轮同类免确认」）与 `done(action_cards)` 后续动作建议卡片。
+- **后台异步长任务、子 Agent 委派与外部 MCP 集群**：
+  - 内置异步 `JobManager`（`job_start` / `job_status` / `job_cancel`、`/api/jobs`）、受限深度 `delegate_subagent`（支持指定 `profile`、`subagent_model` 与后台 `virtual_display`），以及外部 HTTP/SSE JSON-RPC 2.0 `McpClientStore`（`mcp_list_tools` / `mcp_call_tool`、CLI `mcp-clients`、`/api/mcp/clients`）。
 - **LSPilot · Root AI 逆向分析与动态 Hook 副驾驶**：
   - 内置纯 Rust 离线 APK/DEX/ARSC 静态分析器（`dex_analyzer.rs`，支持 Manifest 解析、Multi-DEX 类/方法检索、`const-string` 交叉引用、Dalvik 字节码反汇编与 ARSC 资源读取），配合 AI Co-Pilot 实现 `pilot_status` 全环境体检、作用域引导与人话日志诊断。
   - 支持零重编声明式 JSON Hook 规则（`trace`、`replace_return`、`modify_args`、`nop`，热加载与按规则独立日志配额）以及端上单 DEX `InMemoryDexClassLoader` Java 脚本实时部署（`ecj` + `d8` 直接编译，`PilotBridge` + `PilotShimDex` 兼容混淆版 LSPosed），全流程受 `mh-policy` 敏感应用策略护栏保护。
@@ -41,11 +49,11 @@
 ## 项目架构
 
 - **`crates/mh-android`**：双通道 Android 后端（`adb` / `local`）、常驻 `DeviceBridge` RPC 客户端（含 VirtualDisplay 与多屏 UiAutomation）、`quick-xml` UI 树裁剪器、纯 Rust DEX/ARSC 分析器（`dex_analyzer.rs`）、`LSPilot`（`pilot.rs`）、`L3 Physical AI KVM`（`usb_kvm.rs`）、端上无 Gradle 编译器（`dev_builder.rs`）、Root/KSU 与功耗取证探针及 `AsyncFd` 物理急停。
-- **`crates/mh-policy`**：三级安全模式（`observe_only` / `safe_gui` / `full_auto`）、四级风险评估（`low` / `medium` / `high` / `critical`）、引号感知只读 Shell 分析器、反绕过与 Skill 内容审计、敏感界面/包名（含 LSPilot 与 KVM）拦截与人工审批门控。
+- **`crates/mh-policy`**：三级安全模式（`observe_only` / `safe_gui` / `full_auto`）、四级风险评估（`low` / `medium` / `high` / `critical`）、引号感知只读 Shell 分析器、反绕过与 Skill/记忆持久化内容审计、敏感界面/包名（含 LSPilot、KVM 与外部 MCP）拦截与人工审批门控。
 - **`crates/mh-model`**：多协议 AI 引擎（纯 `rustls`，零 OpenSSL 依赖），支持 `openai_chat`、`openai_responses`、`codex_oauth`、`anthropic` 与 `gemini`，内置 SSE 流式、视觉识图、`sanitize_tool_call_history` 历史修复、指数退避重试与远程模型发现。
-- **`crates/mh-core`**：多轮 Agent Loop（支持自动路由并回收 VirtualDisplay、LSPilot/KVM 工具与 `tool_result` 原子恢复）、`SkillStore` 与 `SkillCultivator`、上下文压缩、防卡死升级、`ApprovalBroker` 与原子 JSONL `TrajectoryStore`。
-- **`crates/mh-daemon`**：单二进制 CLI + 带 Bearer 鉴权与 `validate_server_bind` 的 Axum HTTP/SSE/WebSocket 守护服务、标准 JSON-RPC 2.0 MCP Server（12 工具，支持 HTTP `/mcp` 与 `stdio`）及内置 Web UI（含 LSPilot 与 KVM 交互面板）。
-- **`android-app/`**：纯 Android SDK 原生编译（零 Gradle/Maven 膨胀）客户端 + `DeviceBridge` + `PilotHookEntry`/`PilotBridge`/`PilotShimDex` + `CameraCaptureHelper` + `UiSheets` + `su -M` `DaemonManager` + `FloatingControlService` + Android 16 `LiveUpdateNotifier`。
+- **`crates/mh-core`**：多轮 Agent Loop（集成 `HarnessProfile` 工具裁剪、`SpillStore` 超长溢写、前缀缓存安全压缩 `compaction.rs`、`MemoryStore`、`JobManager`、`delegate_subagent`、`McpClientStore`、VirtualDisplay 自动路由、LSPilot/KVM 工具与 `tool_result` 原子恢复）、`SkillStore` 与 `SkillCultivator`、防卡死升级、`ApprovalBroker`（支持会话级放行）与原子 JSONL `TrajectoryStore`（含 `checkpoints.jsonl` 与 `fork_session`）。
+- **`crates/mh-daemon`**：单二进制 CLI + 带 Bearer 鉴权与 `validate_server_bind` 的 Axum HTTP/SSE/WebSocket 守护服务、标准 JSON-RPC 2.0 MCP Server（12 工具，支持 HTTP `/mcp` 与 `stdio`）、记忆/后台任务/分叉压缩/外部 MCP 客户端 REST API 及内置 Web UI（含 LSPilot、KVM、小本本与 MCP 客户端面板）。
+- **`android-app/`**：纯 Android SDK 原生编译（零 Gradle/Maven 膨胀）客户端 + `DeviceBridge` + `PilotHookEntry`/`PilotBridge`/`PilotShimDex` + `CameraCaptureHelper` + `UiSheets` + `su -M` `DaemonManager` + `FloatingControlService`（Todo 进度、快捷选项、本轮同类免确认与动作卡片）+ Android 16 `LiveUpdateNotifier`。
 
 ## 快速开始
 
@@ -64,8 +72,8 @@ export OPENAI_API_KEY="sk-..."
 export ANTHROPIC_API_KEY="sk-ant-..."
 export GEMINI_API_KEY="AIza..."
 
-# 1. 在不打扰主屏的后台 VirtualDisplay 中静默运行 GUI 任务
-cargo run -- --transport adb run --virtual-display "打开设置并检查存储空间占用"
+# 1. 在不打扰主屏的后台 VirtualDisplay 中静默运行 GUI 任务（也可通过 --profile gui_minimal 精简工具集省 Token）
+cargo run -- --transport adb run --virtual-display --profile gui_minimal "打开设置并检查存储空间占用"
 
 # 2. 实时采集手机功耗瓦数、内核唤醒锁、帧率与温控降频分析
 cargo run -- --transport adb forensics --focus all --sample-secs 3
@@ -74,9 +82,13 @@ cargo run -- --transport adb forensics --focus all --sample-secs 3
 cargo run -- --transport adb mcp
 cargo run -- --transport adb serve --bind 127.0.0.1:18080 --port 18080
 
-# 4. 管理 AI 供应商并培养 Skill
+# 4. 管理 AI 供应商、Skill、小本本记忆、外部 MCP 客户端及历史分叉/压缩
 cargo run -- providers list
 cargo run -- skills cultivate --goal "每天检查未读消息并整理待办事项"
+cargo run -- memory list
+cargo run -- mcp-clients list
+cargo run -- sessions fork <session_id> --step 2
+cargo run -- sessions compact <session_id>
 ```
 
 ### 从源码构建 Android APK 与端上编译 SDK

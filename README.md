@@ -15,6 +15,14 @@ Lightweight Rust AI GUI & Root/KernelSU Automation Harness for Rooted Android (A
 
 ## Highlights
 
+- **Scenario Profiles, Spill Storage & Prefix-Cache-Safe Checkpoint Compaction**:
+  - 5 scenario profiles (`full`, `gui_minimal`, `lspilot`, `kvm`, `dev`) dynamically prune exposed tool schemas and system prompt sections (`gui_minimal` saves ~58% step-1 prompt tokens in on-device benchmarks).
+  - Oversized system, forensics, and reverse-engineering outputs automatically spill to session disk (`spills/spill_*.txt`) with `read_spilled_output` slice/keyword retrieval; per-step `checkpoints.jsonl` powers `sessions fork` branching and `/compact` (`llm_checkpoint` with deterministic fallback) without invalidating KV prefix cache.
+- **Persistent Device & App Memory ("手机小本本") + Interactive Task UX**:
+  - Atomic `MemoryStore` (`memory_save` / `memory_search` / `memory_delete`, CLI `memory`, `/api/memories`) injects task-matched hardware/app notes into the turn preamble while keeping `messages[0]` immutable, guarded against poisoning by `mh_policy::audit_persisted_text`.
+  - Live `update_todo` checklist (rendered inline in Android App & Web UI and synced to Android 16 Live Updates progress), `ask_user(options)` quick-reply chips, session-scoped approval (`allow_session_scope` / one-turn same-scope allow), and `done(action_cards)` follow-up pills.
+- **Background Jobs, Subagent Delegation & External MCP Client Fleet**:
+  - Async `JobManager` (`job_start` / `job_status` / `job_cancel`, `/api/jobs`), bounded `delegate_subagent` (supporting `profile`, `subagent_model`, and `virtual_display`), and external HTTP/SSE JSON-RPC 2.0 `McpClientStore` (`mcp_list_tools` / `mcp_call_tool`, CLI `mcp-clients`, `/api/mcp/clients`).
 - **LSPilot · Root AI Reverse Analysis & Dynamic Hook Co-Pilot**:
   - Built-in pure-Rust offline APK/DEX/ARSC analyzer (`dex_analyzer.rs`: Manifest, multi-DEX `classes*.dex`, `const-string` xrefs, class/method inspection, Dalvik disassembly, ARSC resources) paired with an AI Co-Pilot (`pilot_status` preflight, guided setup, explainable log triage).
   - Supports zero-recompile declarative JSON Hook rules (`trace`, `replace_return`, `modify_args`, `nop` with hot-reload & per-rule log quotas) and on-device single-DEX `InMemoryDexClassLoader` Java scripts (`ecj` + `d8` on ART with `PilotBridge` & `PilotShimDex` supporting obfuscated LSPosed builds), guarded by `mh-policy` sensitive-package rules.
@@ -41,11 +49,11 @@ Lightweight Rust AI GUI & Root/KernelSU Automation Harness for Rooted Android (A
 ## Architecture
 
 - **`crates/mh-android`**: Dual-transport Android backend (`adb` / `local`), persistent `DeviceBridge` RPC client (including VirtualDisplay & multi-display UiAutomation), `quick-xml` UI tree pruner, pure-Rust DEX/ARSC analyzer (`dex_analyzer.rs`), `LSPilot` (`pilot.rs`), `L3 Physical AI KVM` (`usb_kvm.rs`), on-device Method A builder (`dev_builder.rs`), Root/KSU & forensics probes, and `AsyncFd` hardware kill switch.
-- **`crates/mh-policy`**: 3-tier safety engine (`observe_only` / `safe_gui` / `full_auto`), 4-tier risk classification (`low` / `medium` / `high` / `critical`), quote-aware read-only shell analyzer, anti-bypass & Skill auditing, sensitive URI/element/package interception (including LSPilot & KVM gating), and HITL gating.
+- **`crates/mh-policy`**: 3-tier safety engine (`observe_only` / `safe_gui` / `full_auto`), 4-tier risk classification (`low` / `medium` / `high` / `critical`), quote-aware read-only shell analyzer, anti-bypass & Skill/Memory persistence auditing, sensitive URI/element/package interception (including LSPilot, KVM & external MCP gating), and HITL gating.
 - **`crates/mh-model`**: Multi-protocol AI engine (`rustls`, zero OpenSSL) supporting `openai_chat`, `openai_responses`, `codex_oauth`, `anthropic`, and `gemini`, with SSE streaming, vision, `sanitize_tool_call_history`, exponential backoff retry, OAuth renewal, and remote model discovery.
-- **`crates/mh-core`**: Multi-turn Agent Loop (with automatic VirtualDisplay routing, LSPilot/KVM tools, atomic sibling `tool_result` recovery), `SkillStore` & `SkillCultivator`, context compaction, cycle/stuck escalation, `ApprovalBroker`, and atomic JSONL `TrajectoryStore`.
-- **`crates/mh-daemon`**: Single-binary CLI + authenticated Axum HTTP/SSE/WebSocket daemon with `validate_server_bind`, standard JSON-RPC 2.0 MCP Server (`12` tools over HTTP `/mcp` & `stdio`), and embedded Web UI (including LSPilot & KVM modals).
-- **`android-app/`**: Pure Android SDK (zero Gradle/Maven bloat) native app + `DeviceBridge` + `PilotHookEntry`/`PilotBridge`/`PilotShimDex` + `CameraCaptureHelper` + `UiSheets` + `su -M` `DaemonManager` + `FloatingControlService` + Android 16 `LiveUpdateNotifier`.
+- **`crates/mh-core`**: Multi-turn Agent Loop (with `HarnessProfile` pruning, `SpillStore` disk spilling, prefix-cache-safe `compaction.rs`, `MemoryStore`, `JobManager`, bounded `delegate_subagent`, `McpClientStore`, automatic VirtualDisplay routing, LSPilot/KVM tools, and atomic sibling `tool_result` recovery), `SkillStore` & `SkillCultivator`, cycle/stuck escalation, `ApprovalBroker` (with session-scope grants), and atomic JSONL `TrajectoryStore` (with `checkpoints.jsonl` & `fork_session`).
+- **`crates/mh-daemon`**: Single-binary CLI + authenticated Axum HTTP/SSE/WebSocket daemon with `validate_server_bind`, standard JSON-RPC 2.0 MCP Server (`12` tools over HTTP `/mcp` & `stdio`), Memory / Jobs / Fork / Compact / MCP Client REST endpoints, and embedded Web UI (including LSPilot, KVM, Memory & MCP Client modals).
+- **`android-app/`**: Pure Android SDK (zero Gradle/Maven bloat) native app + `DeviceBridge` + `PilotHookEntry`/`PilotBridge`/`PilotShimDex` + `CameraCaptureHelper` + `UiSheets` + `su -M` `DaemonManager` + `FloatingControlService` (Todo progress, `options` chips, session-scope approval & `action_cards`) + Android 16 `LiveUpdateNotifier`.
 
 ## Quick Start
 
@@ -64,8 +72,8 @@ export OPENAI_API_KEY="sk-..."
 export ANTHROPIC_API_KEY="sk-ant-..."
 export GEMINI_API_KEY="AIza..."
 
-# 1. Run GUI automation invisibly inside a background VirtualDisplay
-cargo run -- --transport adb run --virtual-display "Open Settings and check storage usage"
+# 1. Run GUI automation invisibly inside a background VirtualDisplay (or trim schema with --profile gui_minimal)
+cargo run -- --transport adb run --virtual-display --profile gui_minimal "Open Settings and check storage usage"
 
 # 2. Sample real-time power, kernel wakeup sources, FPS & thermal clamping
 cargo run -- --transport adb forensics --focus all --sample-secs 3
@@ -74,9 +82,13 @@ cargo run -- --transport adb forensics --focus all --sample-secs 3
 cargo run -- --transport adb mcp
 cargo run -- --transport adb serve --bind 127.0.0.1:18080 --port 18080
 
-# 4. Manage AI providers & cultivate Skills
+# 4. Manage AI providers, Skills, persistent Memory, external MCP clients & session checkpoints
 cargo run -- providers list
 cargo run -- skills cultivate --goal "Check unread messages and summarize daily tasks"
+cargo run -- memory list
+cargo run -- mcp-clients list
+cargo run -- sessions fork <session_id> --step 2
+cargo run -- sessions compact <session_id>
 ```
 
 ### Build Android ARM64 Binary, APK & On-Device SDK from Source

@@ -1,11 +1,14 @@
 use crate::events::{HarnessEvent, SessionStatus, TimestampedEvent};
-use anyhow::{Context, Result};
+use crate::profile::HarnessProfile;
+use crate::spill::SpillStore;
+use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
-use mh_model::ChatMessage;
+use mh_model::{sanitize_tool_call_history, ChatMessage};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
 
 fn default_turns() -> u32 {
     1
@@ -26,6 +29,12 @@ pub struct SessionMeta {
     pub total_prompt_tokens: u64,
     pub total_cache_hit_tokens: u64,
     pub total_completion_tokens: u64,
+    #[serde(default)]
+    pub profile: HarnessProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from_step: Option<u32>,
 }
 
 /// Persisted conversation checkpoint for multi-turn follow-up chat & crash recovery.
@@ -37,6 +46,15 @@ pub struct ConversationState {
     pub total_prompt_tokens: u64,
     pub total_cache_hit_tokens: u64,
     pub total_completion_tokens: u64,
+    pub messages: Vec<ChatMessage>,
+}
+
+/// Append-only per-step snapshot enabling deterministic `session/fork` branching.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepCheckpoint {
+    pub step: u32,
+    pub turn: u32,
+    pub saved_at: DateTime<Utc>,
     pub messages: Vec<ChatMessage>,
 }
 
@@ -56,6 +74,10 @@ pub struct TrajectoryAudit {
     pub total_cache_hit_tokens: u64,
     pub cache_hit_percent: f64,
     pub total_completion_tokens: u64,
+    #[serde(default)]
+    pub compactions: usize,
+    #[serde(default)]
+    pub spilled_outputs: usize,
 }
 
 /// Append-only JSONL trajectory recorder with atomic metadata, checkpoints, and retention governance.
@@ -69,6 +91,10 @@ impl TrajectoryStore {
         Self {
             root_dir: root_dir.as_ref().to_path_buf(),
         }
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
     }
 
     pub fn session_dir(&self, session_id: &str) -> PathBuf {
@@ -145,6 +171,144 @@ impl TrajectoryStore {
             .with_context(|| format!("failed to open {}", path.display()))?;
         file.write_all(line.as_bytes()).await?;
         Ok(())
+    }
+
+    pub async fn append_step_checkpoint(
+        &self,
+        session_id: &str,
+        cp: &StepCheckpoint,
+    ) -> Result<()> {
+        let dir = self.session_dir(session_id);
+        fs::create_dir_all(&dir).await?;
+        let path = dir.join("checkpoints.jsonl");
+        let mut line = serde_json::to_string(cp)?;
+        line.push('\n');
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .await
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        file.write_all(line.as_bytes()).await?;
+        Ok(())
+    }
+
+    pub async fn load_step_checkpoints(&self, session_id: &str) -> Result<Vec<StepCheckpoint>> {
+        let path = self.session_dir(session_id).join("checkpoints.jsonl");
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let text = fs::read_to_string(&path).await?;
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(cp) = serde_json::from_str::<StepCheckpoint>(trimmed) {
+                out.push(cp);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn list_checkpoint_steps(&self, session_id: &str) -> Result<Vec<u32>> {
+        let cps = self.load_step_checkpoints(session_id).await?;
+        let mut steps: Vec<u32> = cps.into_iter().map(|c| c.step).collect();
+        steps.sort_unstable();
+        steps.dedup();
+        Ok(steps)
+    }
+
+    /// Fork an existing trajectory session from a recorded step checkpoint (or latest state),
+    /// copying session spills so the new branch can be continued independently.
+    pub async fn fork_session(
+        &self,
+        source_session_id: &str,
+        at_step: Option<u32>,
+    ) -> Result<SessionMeta> {
+        let source_meta = self.read_meta(source_session_id).await?;
+        let checkpoints = self.load_step_checkpoints(source_session_id).await?;
+
+        let (resolved_step, turns, raw_messages) = if let Some(target_step) = at_step {
+            let chosen = checkpoints
+                .iter()
+                .rev()
+                .find(|cp| cp.step <= target_step)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "no checkpoint at or before step {} found for session '{}'",
+                        target_step,
+                        source_session_id
+                    )
+                })?;
+            (chosen.step, chosen.turn, chosen.messages.clone())
+        } else if let Ok(state) = self.load_conversation_state(source_session_id).await {
+            (state.total_steps, state.turns, state.messages)
+        } else if let Some(last) = checkpoints.last() {
+            (last.step, last.turn, last.messages.clone())
+        } else {
+            return Err(anyhow!(
+                "session '{}' has neither conversation state nor step checkpoints to fork",
+                source_session_id
+            ));
+        };
+
+        let messages = sanitize_tool_call_history(&raw_messages);
+        let now = Utc::now();
+        let new_sid = format!(
+            "{}_{}",
+            now.format("%Y%m%d_%H%M%S"),
+            &Uuid::new_v4().to_string()[..8]
+        );
+        let new_meta = SessionMeta {
+            session_id: new_sid.clone(),
+            task: format!("{} [fork@step {}]", source_meta.task, resolved_step),
+            model: source_meta.model.clone(),
+            status: SessionStatus::Completed,
+            summary: format!(
+                "Forked from {} at step {}",
+                source_meta.session_id, resolved_step
+            ),
+            created_at: now,
+            updated_at: now,
+            turns,
+            total_steps: resolved_step,
+            total_prompt_tokens: 0,
+            total_cache_hit_tokens: 0,
+            total_completion_tokens: 0,
+            profile: source_meta.profile,
+            parent_session_id: Some(source_meta.session_id.clone()),
+            forked_from_step: Some(resolved_step),
+        };
+
+        self.init_session(&new_meta).await?;
+        self.save_conversation_state(&ConversationState {
+            session_id: new_sid.clone(),
+            turns,
+            total_steps: resolved_step,
+            total_prompt_tokens: 0,
+            total_cache_hit_tokens: 0,
+            total_completion_tokens: 0,
+            messages,
+        })
+        .await?;
+
+        let _ = SpillStore::new(&self.root_dir)
+            .copy_spills_to_session(&source_meta.session_id, &new_sid)
+            .await;
+
+        self.append_event(&Self::make_event(
+            &new_sid,
+            HarnessEvent::SessionForked {
+                parent_session_id: source_meta.session_id,
+                forked_from_step: resolved_step,
+            },
+        ))
+        .await?;
+
+        Ok(new_meta)
     }
 
     pub async fn save_screenshot(
@@ -297,6 +461,8 @@ impl TrajectoryStore {
         let mut model_latency_sum = 0u64;
         let mut failed_actions = 0usize;
         let mut stuck_warnings = 0usize;
+        let mut compactions = 0usize;
+        let mut spilled_outputs = 0usize;
 
         for ev in &events {
             match &ev.event {
@@ -313,6 +479,12 @@ impl TrajectoryStore {
                 }
                 HarnessEvent::StuckWarning { .. } => {
                     stuck_warnings += 1;
+                }
+                HarnessEvent::ContextCompacted { .. } => {
+                    compactions += 1;
+                }
+                HarnessEvent::OutputSpilled { .. } => {
+                    spilled_outputs += 1;
                 }
                 _ => {}
             }
@@ -346,6 +518,8 @@ impl TrajectoryStore {
             total_cache_hit_tokens: meta.total_cache_hit_tokens,
             cache_hit_percent,
             total_completion_tokens: meta.total_completion_tokens,
+            compactions,
+            spilled_outputs,
         })
     }
 
@@ -367,6 +541,16 @@ async fn compute_dir_size(dir: &Path) -> u64 {
         if let Ok(meta) = entry.metadata().await {
             if meta.is_file() {
                 total += meta.len();
+            } else if meta.is_dir() {
+                if let Ok(mut sub) = fs::read_dir(entry.path()).await {
+                    while let Ok(Some(sub_entry)) = sub.next_entry().await {
+                        if let Ok(sub_meta) = sub_entry.metadata().await {
+                            if sub_meta.is_file() {
+                                total += sub_meta.len();
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -377,4 +561,90 @@ fn sanitize_id(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn records_step_checkpoints_and_forks_with_spills() {
+        let tmp = std::env::temp_dir().join(format!("mh_traj_fork_{}", Uuid::new_v4()));
+        let store = TrajectoryStore::new(&tmp);
+        let sid = "20261203_000001_src1";
+        let now = Utc::now();
+
+        store
+            .init_session(&SessionMeta {
+                session_id: sid.into(),
+                task: "逆向调试某 App".into(),
+                model: "deepseek-flash".into(),
+                status: SessionStatus::Completed,
+                summary: "done".into(),
+                created_at: now,
+                updated_at: now,
+                turns: 1,
+                total_steps: 3,
+                total_prompt_tokens: 100,
+                total_cache_hit_tokens: 90,
+                total_completion_tokens: 20,
+                profile: HarnessProfile::Lspilot,
+                parent_session_id: None,
+                forked_from_step: None,
+            })
+            .await
+            .unwrap();
+
+        let spills = SpillStore::new(&tmp);
+        let big = "line\n".repeat(400);
+        let sp = spills
+            .maybe_spill(sid, 1, 0, "pilot_analyze_apk", &big, 200)
+            .await
+            .unwrap()
+            .unwrap();
+
+        for step in 1..=3 {
+            store
+                .append_step_checkpoint(
+                    sid,
+                    &StepCheckpoint {
+                        step,
+                        turn: 1,
+                        saved_at: Utc::now(),
+                        messages: vec![
+                            ChatMessage::system("sys"),
+                            ChatMessage::user(format!("step {}", step)),
+                        ],
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(store.list_checkpoint_steps(sid).await.unwrap(), vec![1, 2, 3]);
+
+        let forked = store.fork_session(sid, Some(2)).await.unwrap();
+        assert_eq!(forked.parent_session_id.as_deref(), Some(sid));
+        assert_eq!(forked.forked_from_step, Some(2));
+        assert_eq!(forked.profile, HarnessProfile::Lspilot);
+        assert_eq!(forked.total_steps, 2);
+
+        let forked_state = store
+            .load_conversation_state(&forked.session_id)
+            .await
+            .unwrap();
+        assert_eq!(forked_state.total_steps, 2);
+        assert_eq!(
+            forked_state.messages[1].content.as_ref().unwrap().as_text(),
+            Some("step 2")
+        );
+
+        let slice = spills
+            .read_slice(&forked.session_id, &sp.spill_id, None, Some(1), Some(3))
+            .await
+            .unwrap();
+        assert!(slice.contains("L1: line"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

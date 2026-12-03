@@ -15,5 +15,8 @@ pub use backend::{DeviceBackend, DeviceConfig, ShellDeviceBackend, TextInputMode
 pub use bridge::VirtualDisplayInfo;
 pub use dev_builder::DevConfig;
 pub use killswitch::{spawn_volume_killswitch, KillSwitchHub};
-pub use types::{AndroidKey, Bounds, DeviceInfo, GuiAction, ScreenSize, UiNode, UiSnapshot};
+pub use types::{
+    ActionCard, AndroidKey, Bounds, DeviceInfo, GuiAction, ScreenSize, TodoItem, UiNode,
+    UiSnapshot,
+};
 pub use ui_tree::{parse_ui_xml, parse_ui_xml_with_meta, ParsedUiTree, UiTreeOptions};

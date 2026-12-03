@@ -100,10 +100,13 @@ public class FloatingControlService extends Service {
     private ScrollView approvalDetailScroll;
     private TextView approvalActionDetail;
     private TextView approvalDetailToggle;
+    private LinearLayout approvalOptionsBox;
     private EditText approvalNote;
+    private TextView approvalScopeBtn;
     private String currentApprovalId = null;
     private String currentApprovalRisk = "";
     private String currentApprovalDetail = "";
+    private String currentApprovalScopeKey = null;
     private boolean approvalDetailExpanded = false;
 
     private LinearLayout maxStepsBox;
@@ -123,6 +126,9 @@ public class FloatingControlService extends Service {
     private boolean islandCompletedFlash = false;
     private int currentStep = 0;
     private int maxSteps = 40;
+    private int todoCompleted = 0;
+    private int todoTotal = 0;
+    private String todoActiveTitle = "";
     private String currentFullLabel = "MinHarness";
     private String currentLeftTag = "就绪";
     private String currentRightDetail = "";
@@ -314,13 +320,16 @@ public class FloatingControlService extends Service {
     }
 
     private void startForegroundSafe() {
+        boolean useTodoProgress = todoTotal > 0 && taskRunning && currentApprovalId == null;
+        int notifCur = useTodoProgress ? todoCompleted : currentStep;
+        int notifMax = useTodoProgress ? todoTotal : maxSteps;
         Notification notif = LiveUpdateNotifier.buildNotification(
             this,
             liveUpdatesEnabled,
             taskRunning,
             currentApprovalId != null,
-            currentStep,
-            maxSteps,
+            notifCur,
+            notifMax,
             currentShortChip,
             currentNotifTitle,
             currentNotifDetail
@@ -340,6 +349,8 @@ public class FloatingControlService extends Service {
             + "|" + awaiting
             + "|" + currentStep
             + "|" + maxSteps
+            + "|" + todoCompleted
+            + "|" + todoTotal
             + "|" + currentShortChip
             + "|" + currentNotifTitle
             + "|" + currentNotifDetail;
@@ -351,13 +362,16 @@ public class FloatingControlService extends Service {
             return;
         }
         lastNotifSignature = sig;
+        boolean useTodoProgress = todoTotal > 0 && taskRunning && currentApprovalId == null;
+        int notifCur = useTodoProgress ? todoCompleted : currentStep;
+        int notifMax = useTodoProgress ? todoTotal : maxSteps;
         Notification notif = LiveUpdateNotifier.buildNotification(
             this,
             liveUpdatesEnabled,
             taskRunning,
             currentApprovalId != null,
-            currentStep,
-            maxSteps,
+            notifCur,
+            notifMax,
             currentShortChip,
             currentNotifTitle,
             currentNotifDetail
@@ -1018,6 +1032,15 @@ public class FloatingControlService extends Service {
         approvalDetailToggle.setOnClickListener(toggleListener);
         approvalBox.addView(approvalDetailToggle);
 
+        approvalOptionsBox = new LinearLayout(this);
+        approvalOptionsBox.setOrientation(LinearLayout.VERTICAL);
+        approvalOptionsBox.setVisibility(View.GONE);
+        LinearLayout.LayoutParams optLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        optLp.topMargin = Theme.dp(this, 6);
+        approvalBox.addView(approvalOptionsBox, optLp);
+
         approvalNote = new EditText(this);
         approvalNote.setHint("可选说明…");
         approvalNote.setHintTextColor(Theme.MUTED);
@@ -1049,6 +1072,18 @@ public class FloatingControlService extends Service {
         noLp.leftMargin = Theme.dp(this, 8);
         abRow.addView(noBtn, noLp);
         approvalBox.addView(abRow, abLp);
+
+        approvalScopeBtn = Theme.pillChip(this, "本轮同类放行", Theme.SURFACE_2, Theme.ACCENT, Theme.ACCENT);
+        approvalScopeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        approvalScopeBtn.setGravity(Gravity.CENTER);
+        approvalScopeBtn.setVisibility(View.GONE);
+        approvalScopeBtn.setOnClickListener(v -> sendApproval(true, true, null));
+        LinearLayout.LayoutParams scBtnLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        scBtnLp.topMargin = Theme.dp(this, 6);
+        approvalBox.addView(approvalScopeBtn, scBtnLp);
+
         miniSheet.addView(approvalBox, aLp);
 
         // Inline Max-Steps Pause Card with Continue buttons
@@ -1265,10 +1300,17 @@ public class FloatingControlService extends Service {
     }
 
     private void sendApproval(boolean approved) {
+        sendApproval(approved, false, null);
+    }
+
+    private void sendApproval(boolean approved, boolean allowSessionScope, String overrideNote) {
         String id = currentApprovalId;
         if (id == null) return;
-        String note = approvalNote != null ? approvalNote.getText().toString().trim() : "";
+        String inputNote = approvalNote != null ? approvalNote.getText().toString().trim() : "";
+        final String effectiveNote = overrideNote != null ? overrideNote.trim() : inputNote;
+        final boolean scopeAllow = approved && allowSessionScope && currentApprovalScopeKey != null;
         currentApprovalId = null;
+        currentApprovalScopeKey = null;
         if (approvalBox != null) {
             approvalBox.setVisibility(View.GONE);
         }
@@ -1278,10 +1320,10 @@ public class FloatingControlService extends Service {
                 true,
                 "执行中…",
                 currentStep > 0 ? ("第 " + currentStep + " 步") : "执行中",
-                approved ? "已批准" : "已取消",
+                approved ? (scopeAllow ? "同类免确认" : "已批准") : "已取消",
                 currentStep > 0 ? ("第" + currentStep + "步") : "执行中",
                 "MinHarness · 执行中",
-                approved ? "已批准继续执行" : "已取消操作",
+                approved ? (scopeAllow ? "已放行本轮同类操作，继续执行" : "已批准继续执行") : "已取消操作",
                 true
             );
         } else {
@@ -1289,7 +1331,7 @@ public class FloatingControlService extends Service {
         }
         io.execute(() -> {
             try {
-                HarnessApi.resolveApproval(id, approved, note);
+                HarnessApi.resolveApproval(id, approved, effectiveNote, scopeAllow);
             } catch (Exception ignored) {
             }
         });
@@ -1390,7 +1432,9 @@ public class FloatingControlService extends Service {
                                 p.optInt("step"),
                                 p.optString("reason"),
                                 p.optString("risk", ""),
-                                p.optJSONObject("action")
+                                p.optJSONObject("action"),
+                                p.optJSONArray("options"),
+                                p.optString("scope_key", "")
                             );
                         }
                     }
@@ -1409,6 +1453,10 @@ public class FloatingControlService extends Service {
         if ("session_started".equals(type)) {
             recentSteps.clear();
             currentStep = 0;
+            todoCompleted = 0;
+            todoTotal = 0;
+            todoActiveTitle = "";
+            currentApprovalScopeKey = null;
             islandCompletedFlash = false;
             pausedSessionId = null;
             if (maxStepsBox != null) {
@@ -1427,6 +1475,10 @@ public class FloatingControlService extends Service {
                 true
             );
         } else if ("turn_started".equals(type)) {
+            todoCompleted = 0;
+            todoTotal = 0;
+            todoActiveTitle = "";
+            currentApprovalScopeKey = null;
             islandCompletedFlash = false;
             pausedSessionId = null;
             if (maxStepsBox != null) {
@@ -1507,13 +1559,47 @@ public class FloatingControlService extends Service {
                     );
                 }
             }
+        } else if ("todo_updated".equals(type)) {
+            todoCompleted = Math.max(0, ev.optInt("completed", 0));
+            todoTotal = Math.max(0, ev.optInt("total", 0));
+            todoActiveTitle = ev.optString("active_title", "");
+            if ("null".equals(todoActiveTitle)) todoActiveTitle = "";
+            appendStep("清单 " + todoCompleted + "/" + todoTotal + (todoActiveTitle.isEmpty() ? "" : (" · " + todoActiveTitle)));
+            if (taskRunning && currentApprovalId == null) {
+                String chip = todoTotal > 0 ? (todoCompleted + "/" + todoTotal) : "推进中";
+                String label = todoTotal > 0 ? ("清单 " + chip) : "执行清单";
+                String right = todoActiveTitle.isEmpty() ? label : truncateLabel(todoActiveTitle, chip);
+                String detail = todoActiveTitle.isEmpty() ? ("任务清单进度 " + chip) : todoActiveTitle;
+                setStatusLabels(
+                    true,
+                    label,
+                    chip,
+                    right,
+                    chip,
+                    "MinHarness · " + label,
+                    detail,
+                    true
+                );
+            }
+        } else if ("output_spilled".equals(type)) {
+            appendStep("长输出溢写 · " + ev.optString("tool_name") + " (" + ev.optInt("total_lines") + "行)");
+        } else if ("memory_updated".equals(type)) {
+            appendStep("记忆小本本[" + ev.optString("action") + "] " + ev.optString("key"));
+        } else if ("job_updated".equals(type)) {
+            appendStep("后台任务[" + ev.optString("status") + "] " + ev.optString("label"));
+        } else if ("subagent_event".equals(type)) {
+            appendStep("子Agent[" + ev.optString("status") + "] " + ev.optString("summary"));
+        } else if ("session_forked".equals(type)) {
+            appendStep("检查点分叉 #" + ev.optInt("forked_from_step"));
         } else if ("approval_requested".equals(type)) {
             showApprovalOverlay(
                 ev.optString("request_id"),
                 ev.optInt("step"),
                 ev.optString("reason"),
                 ev.optString("risk", ""),
-                ev.optJSONObject("action")
+                ev.optJSONObject("action"),
+                ev.optJSONArray("options"),
+                ev.optString("scope_key", "")
             );
         } else if ("approval_resolved".equals(type)) {
             currentApprovalId = null;
@@ -1537,6 +1623,10 @@ public class FloatingControlService extends Service {
         } else if ("session_finished".equals(type)) {
             restoreFromGhost();
             currentApprovalId = null;
+            currentApprovalScopeKey = null;
+            todoCompleted = 0;
+            todoTotal = 0;
+            todoActiveTitle = "";
             if (approvalBox != null) {
                 approvalBox.setVisibility(View.GONE);
             }
@@ -1662,11 +1752,26 @@ public class FloatingControlService extends Service {
     }
 
     private void showApprovalOverlay(String reqId, int step, String reason, String risk, JSONObject actionObj) {
+        showApprovalOverlay(reqId, step, reason, risk, actionObj, null, null);
+    }
+
+    private void showApprovalOverlay(
+        String reqId,
+        int step,
+        String reason,
+        String risk,
+        JSONObject actionObj,
+        JSONArray options,
+        String scopeKey
+    ) {
         restoreFromGhost();
         mainHandler.removeCallbacks(islandIdleCollapseTask);
         islandCompletedFlash = false;
         currentApprovalId = reqId;
         currentApprovalRisk = risk == null ? "" : risk;
+        currentApprovalScopeKey = (scopeKey != null && !scopeKey.trim().isEmpty() && !"null".equals(scopeKey.trim()))
+            ? scopeKey.trim()
+            : null;
         currentStep = Math.max(currentStep, step);
 
         if (approvalBox != null) {
@@ -1675,6 +1780,30 @@ public class FloatingControlService extends Service {
             currentApprovalDetail = MainActivity.formatApprovalActionPreview(actionObj);
             approvalDetailExpanded = false;
             updateApprovalDetailView();
+            if (approvalOptionsBox != null) {
+                approvalOptionsBox.removeAllViews();
+                int optCount = options != null ? options.length() : 0;
+                int added = 0;
+                for (int i = 0; i < optCount; i++) {
+                    String opt = options.optString(i, "").trim();
+                    if (opt.isEmpty()) continue;
+                    TextView chip = Theme.pillChip(this, opt, Theme.SURFACE_2, Theme.ACCENT, Theme.TEXT);
+                    chip.setSingleLine(false);
+                    chip.setPadding(Theme.dp(this, 10), Theme.dp(this, 6), Theme.dp(this, 10), Theme.dp(this, 6));
+                    LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                    );
+                    if (added > 0) cLp.topMargin = Theme.dp(this, 5);
+                    final String picked = opt;
+                    chip.setOnClickListener(v -> sendApproval(true, false, picked));
+                    approvalOptionsBox.addView(chip, cLp);
+                    added++;
+                }
+                approvalOptionsBox.setVisibility(added > 0 ? View.VISIBLE : View.GONE);
+            }
+            if (approvalScopeBtn != null) {
+                approvalScopeBtn.setVisibility(currentApprovalScopeKey != null ? View.VISIBLE : View.GONE);
+            }
             approvalNote.setText("");
             approvalBox.setVisibility(View.VISIBLE);
         }

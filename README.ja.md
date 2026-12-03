@@ -15,6 +15,14 @@ Root 化された Android（Android 11–16 / KernelSU）向けの軽量 Rust �
 
 ## 主な特徴
 
+- **シナリオ別プロファイル・ディスク溢写・KV キャッシュ安全チェックポイント圧縮**:
+  - 5 つのシナリオプロファイル（`full`、`gui_minimal`、`lspilot`、`kvm`、`dev`）によりツールスキーマとプロンプトを動的に削減します（`gui_minimal` では実機ベンチマークで初回 Prompt Token を約 58% 削減）。
+  - 巨大なシステム/フォレンジック/リバース解析出力を自動でセッションディスク（`spills/spill_*.txt`）へ退避し、`read_spilled_output` で行スライス・キーワード検索が可能。さらにステップ毎の `checkpoints.jsonl` により KV Prefix Cache を壊さない `/compact` 圧縮と `sessions fork` 分岐に対応します。
+- **永続デバイス/アプリ記憶（「スマホメモ帳」）& インタラクティブ UX**:
+  - 原子的 `MemoryStore`（`memory_save` / `memory_search` / `memory_delete`、CLI `memory`、`/api/memories`）が `messages[0]` を不変のまま保ちつつターン前置きへ関連記憶を注入し、`mh_policy::audit_persisted_text` で危険な指示の混入を遮断します。
+  - リアルタイム `update_todo` チェックリスト（Android アプリ & Android 16 Live Updates 進捗連動）、`ask_user(options)` クイック返信チップ、同一スコープのセッション内自動許可（`allow_session_scope`）、`done(action_cards)` フォローアップボタンを搭載しています。
+- **バックグラウンドジョブ・サブエージェント委譲・外部 MCP クライアント管理**:
+  - 非同期 `JobManager`（`job_start` / `job_status` / `job_cancel`、`/api/jobs`）、深度制限付き `delegate_subagent`（`profile`・`subagent_model`・`virtual_display` 指定可）、および外部 HTTP/SSE JSON-RPC 2.0 `McpClientStore`（`mcp_list_tools` / `mcp_call_tool`、CLI `mcp-clients`、`/api/mcp/clients`）を備えます。
 - **LSPilot · Root AI リバース解析 & 動的 Hook Co-Pilot**:
   - 純 Rust 製オフライン APK/DEX/ARSC 静的解析器（`dex_analyzer.rs`: Manifest、マルチ DEX `classes*.dex`、`const-string` 相互参照、クラス/メソッド検索、Dalvik 逆アセンブリ、ARSC リソース）と AI Co-Pilot（`pilot_status` ヘルスチェック、スコープ案内、分かりやすいログ診断）を内蔵しています。
   - 再コンパイル不要の宣言的 JSON Hook ルール（`trace`、`replace_return`、`modify_args`、`nop` — ホットリロード・ルール別ログ上限対応）および端末内シングル DEX `InMemoryDexClassLoader` Java スクリプト（ART 上で `ecj` + `d8` ビルド、`PilotBridge` & `PilotShimDex` により難読化 LSPosed にも対応）を `mh-policy` ガードレール付きで実行できます。
@@ -41,11 +49,11 @@ Root 化された Android（Android 11–16 / KernelSU）向けの軽量 Rust �
 ## アーキテクチャ
 
 - **`crates/mh-android`**: デュアルトランスポート Android バックエンド（`adb` / `local`）、常駐 `DeviceBridge` RPC クライアント（VirtualDisplay・マルチディスプレイ UiAutomation 含む）、`quick-xml` UI ツリープルーナー、純 Rust DEX/ARSC 解析器（`dex_analyzer.rs`）、`LSPilot`（`pilot.rs`）、`L3 物理 AI KVM`（`usb_kvm.rs`）、端末内ビルダー（`dev_builder.rs`）、Root/KSU・フォレンジックプローブ、`AsyncFd` ハードウェアキルスイッチ。
-- **`crates/mh-policy`**: 3 段階安全モード（`observe_only` / `safe_gui` / `full_auto`）、4 段階リスク分類（`low` / `medium` / `high` / `critical`）、クォート対応読み取り専用シェル解析、バイパス防止・Skill 監査、機密 UI/パッケージ保護（LSPilot・KVM 含む）、HITL ゲート。
+- **`crates/mh-policy`**: 3 段階安全モード（`observe_only` / `safe_gui` / `full_auto`）、4 段階リスク分類（`low` / `medium` / `high` / `critical`）、クォート対応読み取り専用シェル解析、バイパス防止・Skill/Memory 永続化監査、機密 UI/パッケージ保護（LSPilot・KVM・外部 MCP 含む）、HITL ゲート。
 - **`crates/mh-model`**: マルチプロトコル AI エンジン（純 `rustls`、OpenSSL 不要）— `openai_chat`、`openai_responses`、`codex_oauth`、`anthropic`、`gemini` 対応、SSE ストリーミング、ビジョン、`sanitize_tool_call_history`、指数バックオフ再試行、リモートモデル一覧取得。
-- **`crates/mh-core`**: マルチターン Agent Loop（VirtualDisplay 自動ルーティングと後片付け、LSPilot/KVM ツール、`tool_result` 原子的復旧含む）、`SkillStore` & `SkillCultivator`、コンテキスト圧縮、ループ検知、`ApprovalBroker`、アトミック JSONL `TrajectoryStore`。
-- **`crates/mh-daemon`**: 単一バイナリ CLI + Bearer 認証・`validate_server_bind` 付き Axum HTTP/SSE/WebSocket デーモン、標準 JSON-RPC 2.0 MCP サーバー（12 ツール、HTTP `/mcp` & `stdio`）、組み込み Web UI（LSPilot・KVM モーダル含む）。
-- **`android-app/`**：純 Android SDK ビルド（Gradle/Maven 不要）ネイティブアプリ + `DeviceBridge` + `PilotHookEntry`/`PilotBridge`/`PilotShimDex` + `CameraCaptureHelper` + `UiSheets` + `su -M` `DaemonManager` + `FloatingControlService` + Android 16 `LiveUpdateNotifier`。
+- **`crates/mh-core`**: マルチターン Agent Loop（`HarnessProfile` 削減、`SpillStore` ディスク退避、キャッシュ安全圧縮 `compaction.rs`、`MemoryStore`、`JobManager`、`delegate_subagent`、`McpClientStore`、VirtualDisplay 自動ルーティング、LSPilot/KVM ツール、`tool_result` 原子的復旧）、`SkillStore` & `SkillCultivator`、ループ検知、`ApprovalBroker`（セッション単位承認含む）、アトミック JSONL `TrajectoryStore`（`checkpoints.jsonl`・`fork_session` 対応）。
+- **`crates/mh-daemon`**: 単一バイナリ CLI + Bearer 認証・`validate_server_bind` 付き Axum HTTP/SSE/WebSocket デーモン、標準 JSON-RPC 2.0 MCP サーバー（12 ツール、HTTP `/mcp` & `stdio`）、Memory/Jobs/Fork/Compact/外部 MCP REST API、組み込み Web UI（LSPilot・KVM・メモリ・MCP モーダル含む）。
+- **`android-app/`**：純 Android SDK ビルド（Gradle/Maven 不要）ネイティブアプリ + `DeviceBridge` + `PilotHookEntry`/`PilotBridge`/`PilotShimDex` + `CameraCaptureHelper` + `UiSheets` + `su -M` `DaemonManager` + `FloatingControlService`（Todo 進捗、`options` チップ、同一スコープ許可、`action_cards`）+ Android 16 `LiveUpdateNotifier`。
 
 ## クイックスタート
 
@@ -64,8 +72,8 @@ export OPENAI_API_KEY="sk-..."
 export ANTHROPIC_API_KEY="sk-ant-..."
 export GEMINI_API_KEY="AIza..."
 
-# 1. メイン画面を邪魔せずバックグラウンド VirtualDisplay 上で GUI タスクを実行
-cargo run -- --transport adb run --virtual-display "設定を開いてストレージ使用量を確認して"
+# 1. メイン画面を邪魔せずバックグラウンド VirtualDisplay 上で GUI タスクを実行（--profile gui_minimal でトークン節約も可能）
+cargo run -- --transport adb run --virtual-display --profile gui_minimal "設定を開いてストレージ使用量を確認して"
 
 # 2. リアルタイム消費電力・カーネルウェイクアップ要因・FPS・サーマルスロットリングを解析
 cargo run -- --transport adb forensics --focus all --sample-secs 3
@@ -74,9 +82,13 @@ cargo run -- --transport adb forensics --focus all --sample-secs 3
 cargo run -- --transport adb mcp
 cargo run -- --transport adb serve --bind 127.0.0.1:18080 --port 18080
 
-# 4. AI プロバイダー管理と Skill 育成
+# 4. AI プロバイダー・Skill・永続メモリ・外部 MCP クライアント・セッション分岐/圧縮を管理
 cargo run -- providers list
 cargo run -- skills cultivate --goal "毎朝未読メッセージを確認してタスクをまとめる"
+cargo run -- memory list
+cargo run -- mcp-clients list
+cargo run -- sessions fork <session_id> --step 2
+cargo run -- sessions compact <session_id>
 ```
 
 ### ソースから Android APK と端末内ビルド SDK をビルド

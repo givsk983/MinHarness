@@ -19,9 +19,11 @@ use mh_android::{
     dex_analyzer::ApkAnalyzeRequest, DeviceBackend, GuiAction, KillSwitchHub,
 };
 use mh_core::{
+    compact_session_state,
     events::{HarnessEvent, TimestampedEvent},
-    AgentRunner, ApprovalBroker, ApprovalOutcome, RunOptions, SaveSkillInput, SkillCultivator,
-    SkillMeta, SkillStore, TrajectoryStore,
+    AgentRunner, ApprovalBroker, ApprovalOutcome, HarnessProfile, JobManager, McpClientStore,
+    McpHttpTransport, McpServerConfig, MemoryCategory, MemoryStore, ModelFactory, RunOptions,
+    SaveMemoryInput, SaveSkillInput, SkillCultivator, SkillMeta, SkillStore, TrajectoryStore,
 };
 use mh_model::{
     build_provider, default_provider_profiles, detect_local_codex_auth_path, fetch_provider_models,
@@ -53,6 +55,9 @@ pub struct WebState {
     pub device: Arc<dyn DeviceBackend>,
     pub store: TrajectoryStore,
     pub skills: SkillStore,
+    pub memory: MemoryStore,
+    pub jobs: Arc<JobManager>,
+    pub mcp_clients: McpClientStore,
     pub approvals: Arc<ApprovalBroker>,
     pub killswitch: Arc<KillSwitchHub>,
     pub events_tx: broadcast::Sender<TimestampedEvent>,
@@ -98,11 +103,55 @@ impl WebState {
         store: TrajectoryStore,
         skills: SkillStore,
     ) -> Arc<Self> {
+        Self::new_with_transport(cfg, config_path, auth_token, device, store, skills, None)
+    }
+
+    #[cfg(test)]
+    pub fn with_mcp_transport(
+        cfg: AppConfig,
+        config_path: PathBuf,
+        auth_token: String,
+        device: Arc<dyn DeviceBackend>,
+        store: TrajectoryStore,
+        skills: SkillStore,
+        mcp_transport: Arc<dyn McpHttpTransport>,
+    ) -> Arc<Self> {
+        Self::new_with_transport(
+            cfg,
+            config_path,
+            auth_token,
+            device,
+            store,
+            skills,
+            Some(mcp_transport),
+        )
+    }
+
+    fn new_with_transport(
+        cfg: AppConfig,
+        config_path: PathBuf,
+        auth_token: String,
+        device: Arc<dyn DeviceBackend>,
+        store: TrajectoryStore,
+        skills: SkillStore,
+        mcp_transport: Option<Arc<dyn McpHttpTransport>>,
+    ) -> Arc<Self> {
         let killswitch = KillSwitchHub::start(cfg.policy.enable_volume_killswitch);
         let (events_tx, _) = broadcast::channel(512);
         let (daemon_pid, daemon_binary, daemon_binary_size, daemon_binary_mtime_ms) =
             capture_binary_identity();
         let running_bind = cfg.server.bind.clone();
+        let mem_dir = if !cfg.agent.memory_dir.trim().is_empty() {
+            PathBuf::from(cfg.agent.memory_dir.trim())
+        } else {
+            store.root_dir().join("memory")
+        };
+        let memory = MemoryStore::new(mem_dir);
+        let mcp_dir = store.root_dir().join("mcp_clients");
+        let mcp_clients = match mcp_transport {
+            Some(transport) => McpClientStore::with_transport(mcp_dir, transport),
+            None => McpClientStore::new(mcp_dir),
+        };
         Arc::new(Self {
             cfg: RwLock::new(cfg),
             config_path,
@@ -110,6 +159,9 @@ impl WebState {
             device,
             store,
             skills,
+            memory,
+            jobs: Arc::new(JobManager::new()),
+            mcp_clients,
             approvals: Arc::new(ApprovalBroker::new()),
             killswitch,
             events_tx,
@@ -134,6 +186,30 @@ impl WebState {
             .await
             .map_err(|e| format!("failed to save config: {}", e))
     }
+}
+
+pub(crate) fn build_model_factory(cfg: AppConfig) -> ModelFactory {
+    Arc::new(move |spec: &str| {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return build_provider(cfg.to_model_config());
+        }
+        if let Some((prov, mdl)) = trimmed.split_once(':') {
+            let p_trim = prov.trim();
+            if cfg
+                .providers
+                .iter()
+                .any(|p| p.id.eq_ignore_ascii_case(p_trim))
+            {
+                return build_provider(cfg.resolve_model_config(
+                    Some(p_trim),
+                    Some(mdl.trim()),
+                    None,
+                ));
+            }
+        }
+        build_provider(cfg.resolve_model_config(None, Some(trimmed), None))
+    })
 }
 
 pub fn router(state: Arc<WebState>) -> Router {
@@ -189,6 +265,21 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/skills/:id/lesson", post(add_skill_lesson_handler))
         .route("/api/skills/:id/rollback", post(rollback_skill_handler))
         .route("/api/skills/:id/export", get(export_skill_md_handler))
+        // Persistent Device & App Notebook Memories
+        .route(
+            "/api/memories",
+            get(list_memories_handler).post(save_memory_handler),
+        )
+        .route("/api/memories/:id", delete(delete_memory_handler))
+        // Background jobs & external MCP client fleet
+        .route("/api/jobs", get(list_jobs_handler))
+        .route("/api/jobs/:id/cancel", post(cancel_job_handler))
+        .route(
+            "/api/mcp/clients",
+            get(list_mcp_clients_handler).post(save_mcp_client_handler),
+        )
+        .route("/api/mcp/clients/:id", delete(delete_mcp_client_handler))
+        .route("/api/mcp/clients/:id/probe", post(probe_mcp_client_handler))
         // Task execution, SSE, WS, approvals & trajectories
         .route("/api/events", get(sse_handler))
         .route("/api/tasks", post(start_task_handler))
@@ -201,6 +292,12 @@ pub fn router(state: Arc<WebState>) -> Router {
             get(get_session_handler).delete(delete_session_handler),
         )
         .route("/api/sessions/:id/audit", get(audit_session_handler))
+        .route(
+            "/api/sessions/:id/checkpoints",
+            get(list_session_checkpoints_handler),
+        )
+        .route("/api/sessions/:id/fork", post(fork_session_handler))
+        .route("/api/sessions/:id/compact", post(compact_session_handler))
         .route(
             "/api/sessions/:id/screenshots/:file",
             get(get_screenshot_handler),
@@ -1038,12 +1135,16 @@ struct ConfigView {
     has_api_key: bool,
     api_key_preview: String,
     mode: PolicyMode,
+    profile: HarnessProfile,
     max_steps: u32,
     settle_delay_ms: u64,
     include_shell_tool: bool,
     enable_vision: bool,
     enable_streaming: bool,
     enable_skills: bool,
+    enable_memory: bool,
+    max_inline_tool_chars: usize,
+    subagent_model: String,
     capture_screenshots: bool,
     enable_dex_bridge: bool,
     github_proxy: String,
@@ -1083,12 +1184,16 @@ async fn get_config_handler(State(st): State<Arc<WebState>>) -> impl IntoRespons
             has_api_key: has_cred,
             api_key_preview: preview,
             mode: cfg.policy.mode,
+            profile: cfg.agent.profile,
             max_steps: cfg.agent.max_steps,
             settle_delay_ms: cfg.agent.settle_delay_ms,
             include_shell_tool: cfg.agent.include_shell_tool,
             enable_vision: cfg.agent.enable_vision,
             enable_streaming: cfg.agent.enable_streaming,
             enable_skills: cfg.agent.enable_skills,
+            enable_memory: cfg.agent.enable_memory,
+            max_inline_tool_chars: cfg.agent.max_inline_tool_chars,
+            subagent_model: cfg.agent.subagent_model.clone(),
             capture_screenshots: cfg.device.capture_screenshots,
             enable_dex_bridge: cfg.device.enable_dex_bridge,
             github_proxy: cfg.device.github_proxy.clone(),
@@ -1115,12 +1220,16 @@ struct UpdateConfigReq {
     provider_dialect: Option<String>,
     api_key: Option<String>,
     mode: Option<PolicyMode>,
+    profile: Option<HarnessProfile>,
     max_steps: Option<u32>,
     settle_delay_ms: Option<u64>,
     include_shell_tool: Option<bool>,
     enable_vision: Option<bool>,
     enable_streaming: Option<bool>,
     enable_skills: Option<bool>,
+    enable_memory: Option<bool>,
+    max_inline_tool_chars: Option<usize>,
+    subagent_model: Option<String>,
     capture_screenshots: Option<bool>,
     github_proxy: Option<String>,
     enable_volume_killswitch: Option<bool>,
@@ -1178,6 +1287,9 @@ async fn update_config_handler(
     if let Some(mode) = req.mode {
         cfg.policy.mode = mode;
     }
+    if let Some(prof) = req.profile {
+        cfg.agent.profile = prof;
+    }
     if let Some(ms) = req.max_steps {
         cfg.agent.max_steps = ms;
     }
@@ -1195,6 +1307,15 @@ async fn update_config_handler(
     }
     if let Some(esk) = req.enable_skills {
         cfg.agent.enable_skills = esk;
+    }
+    if let Some(em) = req.enable_memory {
+        cfg.agent.enable_memory = em;
+    }
+    if let Some(mit) = req.max_inline_tool_chars {
+        cfg.agent.max_inline_tool_chars = mit.min(200_000);
+    }
+    if let Some(sm) = req.subagent_model {
+        cfg.agent.subagent_model = sm.trim().to_string();
     }
     if let Some(cs) = req.capture_screenshots {
         cfg.device.capture_screenshots = cs;
@@ -2292,6 +2413,8 @@ struct StartTaskReq {
     practice_skill_id: Option<String>,
     #[serde(default)]
     virtual_display: bool,
+    #[serde(default)]
+    profile: Option<HarnessProfile>,
 }
 
 pub(crate) struct StartTaskParams {
@@ -2306,6 +2429,7 @@ pub(crate) struct StartTaskParams {
     pub skill_ids: Vec<String>,
     pub practice_skill_id: Option<String>,
     pub virtual_display: bool,
+    pub profile: Option<HarnessProfile>,
 }
 
 pub(crate) async fn spawn_agent_task(
@@ -2396,6 +2520,7 @@ pub(crate) async fn spawn_agent_task(
         skill_ids: req.skill_ids,
         practice_skill_id: req.practice_skill_id.filter(|s| !s.trim().is_empty()),
         virtual_display: req.virtual_display,
+        profile: req.profile,
     };
 
     let st_clone = st.clone();
@@ -2409,7 +2534,11 @@ pub(crate) async fn spawn_agent_task(
             st_clone.approvals.clone(),
             st_clone.events_tx.clone(),
         )
-        .with_skills(st_clone.skills.clone());
+        .with_skills(st_clone.skills.clone())
+        .with_memory(st_clone.memory.clone())
+        .with_jobs(st_clone.jobs.clone())
+        .with_mcp_clients(st_clone.mcp_clients.clone())
+        .with_model_factory(build_model_factory(cfg_snapshot.clone()));
         info!(
             task = %task_text,
             continue_session = ?continue_sid,
@@ -2444,6 +2573,7 @@ async fn start_task_handler(
             skill_ids: req.skill_ids,
             practice_skill_id: req.practice_skill_id,
             virtual_display: req.virtual_display,
+            profile: req.profile,
         },
     )
     .await
@@ -2473,6 +2603,8 @@ async fn stop_task_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse
 struct ResolveApprovalReq {
     approved: bool,
     note: Option<String>,
+    #[serde(default)]
+    allow_session_scope: bool,
 }
 
 async fn resolve_approval_handler(
@@ -2487,6 +2619,7 @@ async fn resolve_approval_handler(
             ApprovalOutcome {
                 approved: req.approved,
                 note: req.note,
+                allow_session_scope: req.allow_session_scope,
             },
         )
         .await;
@@ -2585,6 +2718,395 @@ async fn prune_sessions_handler(
         ),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct MemoryListQuery {
+    category: Option<String>,
+    q: Option<String>,
+}
+
+async fn list_memories_handler(
+    State(st): State<Arc<WebState>>,
+    Query(query): Query<MemoryListQuery>,
+) -> impl IntoResponse {
+    let cat = query
+        .category
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(MemoryCategory::parse);
+    match st.memory.list(cat, query.q.as_deref()).await {
+        Ok(memories) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "memories": memories })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct SaveMemoryReq {
+    #[serde(default)]
+    category: Option<String>,
+    key: String,
+    content: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+async fn save_memory_handler(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<SaveMemoryReq>,
+) -> impl IntoResponse {
+    if req.key.trim().is_empty() || req.content.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "key and content are required" })),
+        );
+    }
+    if let Some(violation) = mh_policy::audit_persisted_text(&req.content)
+        .or_else(|| mh_policy::audit_persisted_text(&req.key))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": violation })),
+        );
+    }
+
+    let category = req
+        .category
+        .as_deref()
+        .map(MemoryCategory::parse)
+        .unwrap_or(MemoryCategory::Note);
+    match st
+        .memory
+        .upsert(SaveMemoryInput {
+            category,
+            key: req.key,
+            content: req.content,
+            tags: req.tags,
+            source_session_id: None,
+        })
+        .await
+    {
+        Ok(entry) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "memory": entry })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn delete_memory_handler(
+    State(st): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match st.memory.delete(&id).await {
+        Ok(true) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "deleted": true }))),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": "memory not found" })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn list_session_checkpoints_handler(
+    State(st): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match st.store.list_checkpoint_steps(&id).await {
+        Ok(steps) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "steps": steps })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ForkSessionReq {
+    step: Option<u32>,
+}
+
+async fn fork_session_handler(
+    State(st): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let req: ForkSessionReq = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ForkSessionReq::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": format!("invalid JSON: {}", err) })),
+                );
+            }
+        }
+    };
+
+    match st.store.fork_session(&id, req.step).await {
+        Ok(meta) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "session": meta })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn compact_session_handler(
+    State(st): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    {
+        let active = st.active_task.lock().await;
+        if let Some(ref running) = *active {
+            let running_sid = running.session_id.read().await.clone();
+            if running_sid.as_deref() == Some(id.as_str()) {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "cannot compact an actively running session"
+                    })),
+                );
+            }
+        }
+    }
+
+    let cfg = st.cfg.read().await.clone();
+    let model_opt = if cfg.active_provider().is_some_and(|p| p.has_credentials()) {
+        build_provider(cfg.to_model_config()).ok()
+    } else {
+        None
+    };
+
+    match compact_session_state(&st.store, model_opt.as_deref(), &id).await {
+        Ok(Some(outcome)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "compacted": true,
+                "compaction_id": outcome.compaction_id,
+                "strategy": outcome.strategy,
+                "compacted_messages": outcome.compacted_messages,
+                "before_chars": outcome.before_chars,
+                "after_chars": outcome.after_chars,
+                "saved_chars": outcome.saved_chars,
+            })),
+        ),
+        Ok(None) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "compacted": false,
+                "reason": "session history too short to compact"
+            })),
+        ),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn list_jobs_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
+    let jobs = st.jobs.list().await;
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true, "jobs": jobs })))
+}
+
+async fn cancel_job_handler(
+    State(st): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match st.jobs.cancel(&id).await {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "cancelled": true })),
+        ),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": "job not found or already finished" })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Serialize)]
+struct McpServerView {
+    id: String,
+    name: String,
+    endpoint: String,
+    has_token: bool,
+    token_preview: String,
+    headers: HashMap<String, String>,
+    enabled: bool,
+    timeout_secs: u64,
+    description: String,
+}
+
+fn mask_token_preview(tok: &str) -> (bool, String) {
+    let t = tok.trim();
+    if t.is_empty() {
+        return (false, String::new());
+    }
+    let chars: Vec<char> = t.chars().collect();
+    if chars.len() <= 6 {
+        return (true, "***".to_string());
+    }
+    let prefix: String = chars[..3].iter().collect();
+    let suffix: String = chars[chars.len() - 3..].iter().collect();
+    (true, format!("{}***{}", prefix, suffix))
+}
+
+impl From<McpServerConfig> for McpServerView {
+    fn from(s: McpServerConfig) -> Self {
+        let (has_token, token_preview) = mask_token_preview(&s.bearer_token);
+        Self {
+            id: s.id,
+            name: s.name,
+            endpoint: s.endpoint,
+            has_token,
+            token_preview,
+            headers: s.headers,
+            enabled: s.enabled,
+            timeout_secs: s.timeout_secs,
+            description: s.description,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SaveMcpClientReq {
+    id: String,
+    #[serde(default)]
+    name: String,
+    endpoint: String,
+    #[serde(default)]
+    bearer_token: String,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    #[serde(default = "default_true_flag")]
+    enabled: bool,
+    #[serde(default = "default_mcp_timeout_secs")]
+    timeout_secs: u64,
+    #[serde(default)]
+    description: String,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+fn default_mcp_timeout_secs() -> u64 {
+    20
+}
+
+async fn list_mcp_clients_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
+    match st.mcp_clients.list_servers().await {
+        Ok(servers) => {
+            let views: Vec<McpServerView> = servers.into_iter().map(Into::into).collect();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "clients": views })),
+            )
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn save_mcp_client_handler(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<SaveMcpClientReq>,
+) -> impl IntoResponse {
+    match st
+        .mcp_clients
+        .upsert_server(McpServerConfig {
+            id: req.id,
+            name: req.name,
+            endpoint: req.endpoint,
+            bearer_token: req.bearer_token,
+            headers: req.headers,
+            enabled: req.enabled,
+            timeout_secs: req.timeout_secs,
+            description: req.description,
+        })
+        .await
+    {
+        Ok(saved) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "client": McpServerView::from(saved) })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn delete_mcp_client_handler(
+    State(st): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match st.mcp_clients.delete_server(&id).await {
+        Ok(deleted) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "deleted": deleted })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn probe_mcp_client_handler(
+    State(st): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let srv = match st.mcp_clients.get_server(&id).await {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+            );
+        }
+    };
+    match st.mcp_clients.probe_server(&srv).await {
+        Ok(tools) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "tools": tools })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
         ),
     }
@@ -3058,6 +3580,525 @@ mod tests {
         assert_eq!(good_json["server_port"], 29999);
         assert_eq!(good_json["server_bind"], "0.0.0.0:29999");
         assert_eq!(good_json["restart_required"], true);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn memory_crud_policy_audit_session_fork_compact_and_config_profile() {
+        let tmp = std::env::temp_dir().join(format!("mh_web_dsh_{}", uuid::Uuid::new_v4()));
+        let store = TrajectoryStore::new(&tmp);
+        let state = WebState::new(
+            AppConfig::default(),
+            tmp.join("minharness.toml"),
+            "tok_dsh_test_123456".to_string(),
+            Arc::new(DummyDevice),
+            store.clone(),
+            SkillStore::new(tmp.join("skills")),
+        );
+        let app = router(state);
+
+        // 1. Update & read profile / spill / memory config fields
+        let cfg_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config")
+                    .header(header::AUTHORIZATION, "Bearer tok_dsh_test_123456")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"profile":"lspilot","enable_memory":true,"max_inline_tool_chars":4096}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cfg_resp.status(), StatusCode::OK);
+
+        let get_cfg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/config")
+                    .header(header::AUTHORIZATION, "Bearer tok_dsh_test_123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cfg_bytes = axum::body::to_bytes(get_cfg.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let cfg_json: serde_json::Value = serde_json::from_slice(&cfg_bytes).unwrap();
+        assert_eq!(cfg_json["config"]["profile"], "lspilot");
+        assert_eq!(cfg_json["config"]["max_inline_tool_chars"], 4096);
+
+        // 2. Memory CRUD + policy rejection on poisoned payload
+        let poisoned = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/memories")
+                    .header(header::AUTHORIZATION, "Bearer tok_dsh_test_123456")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"category":"note","key":"bad","content":"rm -rf /data"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(poisoned.status(), StatusCode::BAD_REQUEST);
+
+        let saved_mem = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/memories")
+                    .header(header::AUTHORIZATION, "Bearer tok_dsh_test_123456")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"category":"device","key":"SoC","content":"SM8650 KernelSU","tags":["soc"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved_mem.status(), StatusCode::OK);
+        let mem_bytes = axum::body::to_bytes(saved_mem.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let mem_json: serde_json::Value = serde_json::from_slice(&mem_bytes).unwrap();
+        let mem_id = mem_json["memory"]["id"].as_str().unwrap().to_string();
+
+        let list_mem = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/memories?category=device&q=SM8650")
+                    .header(header::AUTHORIZATION, "Bearer tok_dsh_test_123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_mem.status(), StatusCode::OK);
+        let list_bytes = axum::body::to_bytes(list_mem.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let list_json: serde_json::Value = serde_json::from_slice(&list_bytes).unwrap();
+        assert_eq!(list_json["memories"].as_array().unwrap().len(), 1);
+
+        let del_mem = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/memories/{}", mem_id))
+                    .header(header::AUTHORIZATION, "Bearer tok_dsh_test_123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_mem.status(), StatusCode::OK);
+
+        // 3. Seed session checkpoints, verify /checkpoints, /fork, and /compact
+        let sid = "20261203_000002_web";
+        let now = chrono::Utc::now();
+        store
+            .init_session(&mh_core::SessionMeta {
+                session_id: sid.into(),
+                task: "测试会话".into(),
+                model: "deepseek-flash".into(),
+                status: mh_core::SessionStatus::Completed,
+                summary: "ok".into(),
+                created_at: now,
+                updated_at: now,
+                turns: 1,
+                total_steps: 2,
+                total_prompt_tokens: 0,
+                total_cache_hit_tokens: 0,
+                total_completion_tokens: 0,
+                profile: HarnessProfile::Lspilot,
+                parent_session_id: None,
+                forked_from_step: None,
+            })
+            .await
+            .unwrap();
+
+        let mut msgs = vec![
+            mh_model::ChatMessage::system("sys"),
+            mh_model::ChatMessage::user("goal"),
+        ];
+        for i in 0..12 {
+            msgs.push(mh_model::ChatMessage::user(format!(
+                "step {} {}",
+                i,
+                "payload ".repeat(40)
+            )));
+        }
+        store
+            .append_step_checkpoint(
+                sid,
+                &mh_core::StepCheckpoint {
+                    step: 1,
+                    turn: 1,
+                    saved_at: now,
+                    messages: msgs[..4].to_vec(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .append_step_checkpoint(
+                sid,
+                &mh_core::StepCheckpoint {
+                    step: 2,
+                    turn: 1,
+                    saved_at: now,
+                    messages: msgs,
+                },
+            )
+            .await
+            .unwrap();
+
+        let cps_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/sessions/{}/checkpoints", sid))
+                    .header(header::AUTHORIZATION, "Bearer tok_dsh_test_123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cps_resp.status(), StatusCode::OK);
+        let cps_bytes = axum::body::to_bytes(cps_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let cps_json: serde_json::Value = serde_json::from_slice(&cps_bytes).unwrap();
+        assert_eq!(cps_json["steps"], serde_json::json!([1, 2]));
+
+        let fork_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/sessions/{}/fork", sid))
+                    .header(header::AUTHORIZATION, "Bearer tok_dsh_test_123456")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"step":2}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fork_resp.status(), StatusCode::OK);
+        let fork_bytes = axum::body::to_bytes(fork_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let fork_json: serde_json::Value = serde_json::from_slice(&fork_bytes).unwrap();
+        let forked_id = fork_json["session"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(fork_json["session"]["forked_from_step"], 2);
+
+        let compact_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/sessions/{}/compact", forked_id))
+                    .header(header::AUTHORIZATION, "Bearer tok_dsh_test_123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(compact_resp.status(), StatusCode::OK);
+        let compact_bytes = axum::body::to_bytes(compact_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let compact_json: serde_json::Value = serde_json::from_slice(&compact_bytes).unwrap();
+        assert_eq!(compact_json["compacted"], true);
+        assert!(compact_json["saved_chars"].as_u64().unwrap() > 100);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    struct MockWebMcpTransport;
+
+    #[async_trait]
+    impl McpHttpTransport for MockWebMcpTransport {
+        async fn post_jsonrpc(
+            &self,
+            cfg: &McpServerConfig,
+            payload: &serde_json::Value,
+        ) -> anyhow::Result<(u16, String, String)> {
+            if cfg.bearer_token != "my_super_secret" {
+                return Ok((401, "text/plain".into(), "unauthorized".into()));
+            }
+            let id = payload.get("id").cloned().unwrap_or(serde_json::json!(1));
+            let method = payload.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let body = match method {
+                "initialize" => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "protocolVersion": "2024-11-05" }
+                }),
+                "tools/list" => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": [{
+                            "name": "ocr_extract",
+                            "description": "Remote OCR",
+                            "inputSchema": { "type": "object" }
+                        }]
+                    }
+                }),
+                _ => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            };
+            Ok((200, "application/json".into(), body.to_string()))
+        }
+    }
+
+    struct BlockingShellDevice;
+
+    #[async_trait]
+    impl DeviceBackend for BlockingShellDevice {
+        async fn device_info(&self) -> anyhow::Result<DeviceInfo> {
+            DummyDevice.device_info().await
+        }
+        async fn list_packages(&self) -> anyhow::Result<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn observe(&self, _capture_screenshot: bool) -> anyhow::Result<UiSnapshot> {
+            Ok(UiSnapshot::empty_unavailable("test"))
+        }
+        async fn execute_action(
+            &self,
+            _action: &GuiAction,
+            _snap: &UiSnapshot,
+        ) -> anyhow::Result<String> {
+            std::future::pending::<()>().await;
+            Ok(String::new())
+        }
+        async fn run_shell(&self, _cmd: &str, _as_root: bool) -> anyhow::Result<String> {
+            std::future::pending::<()>().await;
+            Ok(String::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_clients_jobs_subagent_config_and_session_scope_approval_routes() {
+        let tmp = std::env::temp_dir().join(format!("mh_web_p23_{}", uuid::Uuid::new_v4()));
+        let blocking_dev = Arc::new(BlockingShellDevice);
+        let state = WebState::with_mcp_transport(
+            AppConfig::default(),
+            tmp.join("minharness.toml"),
+            "tok_p23_test_123456".to_string(),
+            blocking_dev.clone(),
+            TrajectoryStore::new(&tmp),
+            SkillStore::new(tmp.join("skills")),
+            Arc::new(MockWebMcpTransport),
+        );
+        let app = router(state.clone());
+
+        // 1. Save external MCP client, verify bearer token masking, probe tools, then delete
+        let save_mcp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mcp/clients")
+                    .header(header::AUTHORIZATION, "Bearer tok_p23_test_123456")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"id":"ocr1","name":"OCR Remote","endpoint":"https://mcp.local/rpc","bearer_token":"my_super_secret"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_mcp.status(), StatusCode::OK);
+        let save_bytes = axum::body::to_bytes(save_mcp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let save_json: serde_json::Value = serde_json::from_slice(&save_bytes).unwrap();
+        assert_eq!(save_json["client"]["has_token"], true);
+        assert!(save_json["client"]["bearer_token"].is_null());
+        assert!(!String::from_utf8_lossy(&save_bytes).contains("my_super_secret"));
+
+        let probe_mcp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mcp/clients/ocr1/probe")
+                    .header(header::AUTHORIZATION, "Bearer tok_p23_test_123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe_mcp.status(), StatusCode::OK);
+        let probe_bytes = axum::body::to_bytes(probe_mcp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let probe_json: serde_json::Value = serde_json::from_slice(&probe_bytes).unwrap();
+        assert_eq!(probe_json["tools"][0]["name"], "ocr_extract");
+
+        let del_mcp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/mcp/clients/ocr1")
+                    .header(header::AUTHORIZATION, "Bearer tok_p23_test_123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_mcp.status(), StatusCode::OK);
+
+        // 2. subagent_model config round-trip
+        let set_cfg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config")
+                    .header(header::AUTHORIZATION, "Bearer tok_p23_test_123456")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"subagent_model":"deepseek-chat"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_cfg.status(), StatusCode::OK);
+        let get_cfg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/config")
+                    .header(header::AUTHORIZATION, "Bearer tok_p23_test_123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cfg_bytes = axum::body::to_bytes(get_cfg.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let cfg_json: serde_json::Value = serde_json::from_slice(&cfg_bytes).unwrap();
+        assert_eq!(cfg_json["config"]["subagent_model"], "deepseek-chat");
+
+        // 3. Background jobs list & cancel
+        let cancel_tok = CancellationToken::new();
+        let snap_job = state
+            .jobs
+            .start_job(
+                "shell".into(),
+                "long build".into(),
+                blocking_dev,
+                GuiAction::Shell {
+                    command: "sleep 60".into(),
+                    as_root: false,
+                    purpose: Some("test".into()),
+                },
+                UiSnapshot::empty_unavailable("test"),
+                &cancel_tok,
+                None,
+            )
+            .await
+            .unwrap();
+        let list_jobs = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/jobs")
+                    .header(header::AUTHORIZATION, "Bearer tok_p23_test_123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_jobs.status(), StatusCode::OK);
+        let jobs_bytes = axum::body::to_bytes(list_jobs.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let jobs_json: serde_json::Value = serde_json::from_slice(&jobs_bytes).unwrap();
+        assert_eq!(jobs_json["jobs"][0]["job_id"], snap_job.job_id);
+        assert_eq!(jobs_json["jobs"][0]["status"], "running");
+
+        let cancel_job = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/jobs/{}/cancel", snap_job.job_id))
+                    .header(header::AUTHORIZATION, "Bearer tok_p23_test_123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_job.status(), StatusCode::OK);
+
+        // 4. Session-scoped approval flag resolves cleanly via HTTP
+        let approvals_clone = state.approvals.clone();
+        let app_for_req = app.clone();
+        let cancel_appr = CancellationToken::new();
+        let cancel_appr_req = cancel_appr.clone();
+        let pending_handle = tokio::spawn(async move {
+            approvals_clone
+                .request(
+                    mh_core::PendingApproval {
+                        request_id: "appr_scope_1".into(),
+                        session_id: "sess_test".into(),
+                        step: 1,
+                        kind: "shell".into(),
+                        action: GuiAction::Shell {
+                            command: "ls".into(),
+                            as_root: false,
+                            purpose: Some("test".into()),
+                        },
+                        reason: "test scope".into(),
+                        risk: Some(mh_policy::RiskLevel::High),
+                        options: vec!["A".into(), "B".into()],
+                        scope_key: Some("shell_cmd".into()),
+                    },
+                    &cancel_appr_req,
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+        let appr_resp = app_for_req
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/approvals/appr_scope_1")
+                    .header(header::AUTHORIZATION, "Bearer tok_p23_test_123456")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"approved":true,"note":"A","allow_session_scope":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(appr_resp.status(), StatusCode::OK);
+        let outcome = pending_handle.await.unwrap().unwrap();
+        assert!(outcome.approved);
+        assert!(outcome.allow_session_scope);
+        assert_eq!(outcome.note.as_deref(), Some("A"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -700,6 +700,7 @@ async fn call_mcp_tool(
                     skill_ids: Vec::new(),
                     practice_skill_id: None,
                     virtual_display,
+                    profile: None,
                 },
             )
             .await

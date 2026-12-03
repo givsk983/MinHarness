@@ -135,6 +135,9 @@ command_timeout_secs = 25
 github_proxy = ""
 
 [agent]
+# Scenario profile controlling exposed tools & prompt sections:
+# "full" | "gui_minimal" | "lspilot" | "kvm" | "dev"
+profile = "full"
 # Maximum steps per run/turn (0 = unlimited; no hard upper limit)
 max_steps = 40
 settle_delay_ms = 650
@@ -146,6 +149,14 @@ enable_streaming = true
 enable_skills = true
 # Directory storing SKILL.md folders (defaults to <data_dir>/skills)
 skills_dir = ""
+# Enable persistent device & app notebook memory (`memory_save` / `memory_search` / `memory_delete`)
+enable_memory = true
+# Directory storing memories.json (defaults to <data_dir>/memory)
+memory_dir = ""
+# Oversized system tool output threshold (chars) before spilling to session disk (0 disables spilling)
+max_inline_tool_chars = 12000
+# Optional cheaper/faster model override for delegated subagents (e.g. "deepseek-chat" or "provider:model"; empty = inherit active model)
+subagent_model = ""
 max_context_chars = 110000
 max_prompt_tokens = 0
 max_sessions = 60

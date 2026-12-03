@@ -2503,8 +2503,19 @@ impl DeviceBackend for ShellDeviceBackend {
             GuiAction::ListSkills { .. }
             | GuiAction::LoadSkill { .. }
             | GuiAction::SaveSkill { .. }
-            | GuiAction::RecordSkillLesson { .. } => {
-                Ok("skill actions are handled by mh-core AgentRunner".to_string())
+            | GuiAction::RecordSkillLesson { .. }
+            | GuiAction::ReadSpilledOutput { .. }
+            | GuiAction::MemorySave { .. }
+            | GuiAction::MemorySearch { .. }
+            | GuiAction::MemoryDelete { .. }
+            | GuiAction::UpdateTodo { .. }
+            | GuiAction::JobStart { .. }
+            | GuiAction::JobStatus { .. }
+            | GuiAction::JobCancel { .. }
+            | GuiAction::DelegateSubagent { .. }
+            | GuiAction::McpListTools { .. }
+            | GuiAction::McpCallTool { .. } => {
+                Ok("core harness actions are handled by mh-core AgentRunner".to_string())
             }
             GuiAction::DevSdkStatus => {
                 let st = self.probe_dev_sdk_status().await?;
@@ -2774,8 +2785,8 @@ impl DeviceBackend for ShellDeviceBackend {
                 self.pilot_read_logs(package_name, lines.unwrap_or(100))
                     .await
             }
-            GuiAction::AskUser { reason } => Ok(format!("asked user: {}", reason)),
-            GuiAction::Done { summary } => Ok(format!("done: {}", summary)),
+            GuiAction::AskUser { reason, .. } => Ok(format!("asked user: {}", reason)),
+            GuiAction::Done { summary, .. } => Ok(format!("done: {}", summary)),
             GuiAction::Fail { reason } => Ok(format!("failed: {}", reason)),
         }
     }
