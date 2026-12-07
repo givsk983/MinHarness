@@ -3,6 +3,10 @@ set -euo pipefail
 
 export PATH="$HOME/.cargo/bin:$PATH"
 
+if [[ "${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-}" != *"max-page-size=16384"* ]]; then
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:+$CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS }-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
+fi
+
 echo "[1/3] Building release binary for Android ARM64 (aarch64-linux-android)..."
 cargo build --release --target aarch64-linux-android
 

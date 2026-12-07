@@ -217,8 +217,9 @@
           <select id="skill-select" style="max-width:240px;">
             <option value="">🌱 自动匹配 Skill（默认）</option>
           </select>
-          <select id="profile-select" style="max-width:165px;" title="按场景按需裁剪工具集省 Token">
+          <select id="profile-select" style="max-width:175px;" title="按场景按需裁剪工具集省 Token">
             <option value="">场景：默认配置</option>
+            <option value="assistant">日常助手 (assistant · 免抓屏)</option>
             <option value="full">全能极客 (full)</option>
             <option value="gui_minimal">精简操作 (gui_minimal)</option>
             <option value="lspilot">LSPilot 逆向 (lspilot)</option>
@@ -230,6 +231,7 @@
         </div>
         <div style="display:flex;gap:8px;">
           <button id="btn-start" onclick="startTask()">▶ 启动任务</button>
+          <button id="btn-steer" class="secondary" onclick="steerTask()" disabled>💬 插话纠偏</button>
           <button id="btn-stop" class="danger" onclick="stopTask()" disabled>⏹ 急停</button>
         </div>
       </div>
@@ -715,6 +717,7 @@ let authToken = initAuthToken();
 let currentApprovalId = null;
 let viewingReplayId = null;
 let continueSessionId = null;
+let activeLiveSessionId = null;
 let promptSum = 0, cacheSum = 0, compSum = 0;
 let providersCache = [];
 let activeProviderId = 'deepseek';
@@ -892,11 +895,15 @@ async function fetchStatus() {
 
 function setRunning(running) {
   document.getElementById('btn-start').disabled = running;
+  document.getElementById('btn-steer').disabled = !running;
   document.getElementById('btn-stop').disabled = !running;
   const rp = document.getElementById('run-pill');
   rp.textContent = running ? '运行中' : '空闲';
   rp.className = running ? 'pill warn' : 'pill';
-  if (!running) hideStreamBox();
+  if (!running) {
+    activeLiveSessionId = null;
+    hideStreamBox();
+  }
 }
 
 function showStreamDelta(ev) {
@@ -944,8 +951,27 @@ async function startTask(overrideTask, practiceSkillId, overrideMaxSteps) {
     body: JSON.stringify(payload)
   }).then(x => x.json());
   if (!r.ok) { alert('启动失败: ' + r.error); return; }
+  if (r.session_id) {
+    activeLiveSessionId = r.session_id;
+    setContinueSession(r.session_id);
+  }
   if (!overrideTask) document.getElementById('task-input').value = '';
   setRunning(true);
+}
+
+async function steerTask() {
+  const inp = document.getElementById('task-input');
+  const text = (inp?.value || '').trim();
+  if (!text) return alert('请先在上方输入框填写要插话纠偏的指令');
+  const sid = activeLiveSessionId || continueSessionId;
+  if (!sid) return alert('当前没有绑定运行中的会话 ID');
+  const r = await apiFetch(`/api/tasks/${encodeURIComponent(sid)}/steer`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text })
+  }).then(x => x.json());
+  if (!r.ok) { alert('插话失败: ' + r.error); return; }
+  inp.value = '';
 }
 
 function continueFromMaxSteps(sid, overrideMaxSteps) {
@@ -960,7 +986,12 @@ function continueFromMaxSteps(sid, overrideMaxSteps) {
 }
 
 async function stopTask() {
-  await apiFetch('/api/tasks/stop', { method: 'POST' });
+  const sid = activeLiveSessionId || continueSessionId;
+  await apiFetch('/api/tasks/stop', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(sid ? { session_id: sid } : {})
+  });
 }
 
 async function observeNow() {
@@ -1170,6 +1201,13 @@ function renderEvent(ev, sessionId, isReplay) {
         <span class="muted">${esc(ev.model)} · ${esc(ev.profile)}${vdTag} · ${esc(ev.status)}</span>
       </div>
       <div style="white-space:pre-wrap;">${esc(ev.summary)}</div>`;
+  } else if (t === 'user_steered') {
+    div.innerHTML = `
+      <div class="event-head">
+        <span class="badge warn">STEER #${ev.step}</span>
+        <span class="muted">运行中插话纠偏</span>
+      </div>
+      <div style="white-space:pre-wrap;">${esc(ev.text)}</div>`;
   } else if (t === 'stuck_warning') {
     div.innerHTML = `<div class="event-head"><span class="badge warn">STUCK #${ev.step}</span></div><div>检测到界面停滞/循环（count=${ev.identical_count}），已自动注入策略切换提示</div>`;
   } else if (t === 'session_finished') {
@@ -1881,6 +1919,12 @@ function connectWs() {
   ws.onmessage = (m) => {
     try {
       const ev = JSON.parse(m.data);
+      if (activeLiveSessionId && ev.session_id && ev.session_id !== activeLiveSessionId) {
+        return;
+      }
+      if (!activeLiveSessionId && ev.session_id && ev.type === 'session_started') {
+        activeLiveSessionId = ev.session_id;
+      }
       if (viewingReplayId && viewingReplayId !== ev.session_id) {
         if (ev.type === 'approval_requested') showApproval(ev);
         if (ev.type === 'session_finished') { setRunning(false); loadSessions(); loadSkills(); }

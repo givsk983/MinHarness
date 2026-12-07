@@ -10,10 +10,12 @@ pub mod spill;
 pub mod subagent;
 pub mod tools;
 pub mod trajectory;
+pub mod web_tools;
 
 pub use agent::{
-    AgentConfig, AgentRunResult, AgentRunner, ApprovalBroker, ApprovalOutcome, PendingApproval,
-    RunOptions,
+    model_likely_supports_vision, AgentConfig, AgentRunResult, AgentRunner, ApprovalBroker,
+    ApprovalOutcome, DeviceResourceLocks, ObserveMode, PendingApproval, RunOptions,
+    TaskAttachment,
 };
 pub use compaction::{
     compact_messages_deterministic, compact_messages_with_model, compact_session_state,
@@ -23,7 +25,8 @@ pub use events::{HarnessEvent, SessionStatus, TimestampedEvent};
 pub use jobs::{JobManager, JobSnapshot, JobState};
 pub use mcp_client::{McpClientStore, McpHttpTransport, McpRemoteTool, McpServerConfig};
 pub use memory::{
-    render_for_turn_preamble, MemoryCategory, MemoryEntry, MemoryStore, SaveMemoryInput,
+    render_for_turn_preamble, ConsolidationResult, MemoryCategory, MemoryEntry,
+    MemoryMaintenanceReport, MemoryStore, SaveMemoryInput,
 };
 pub use profile::HarnessProfile;
 pub use skills::{
@@ -39,3 +42,4 @@ pub use tools::{
 pub use trajectory::{
     ConversationState, SessionMeta, StepCheckpoint, TrajectoryAudit, TrajectoryStore,
 };
+pub use web_tools::WebSearchConfig;

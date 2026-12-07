@@ -37,7 +37,7 @@ import java.util.function.Consumer;
  * 1. Zero-recompile declarative JSON rules (/data/data/<pkg>/cache/mh_pilot/rules.json)
  *    with hot-reload on file mtime change for enabled/value tweaks.
  * 2. Fast single-file dynamic .dex scripts (/data/data/<pkg>/cache/mh_pilot/scripts/*.dex)
- *    loaded in memory via InMemoryDexClassLoader (Android 14-16 W^X compliant).
+ *    loaded in memory via InMemoryDexClassLoader (Android 14-17 W^X compliant).
  */
 public final class PilotHookEntry implements IXposedHookLoadPackage {
     private static final String SELF_PKG = "com.minharness.app";

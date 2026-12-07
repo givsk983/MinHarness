@@ -1,10 +1,12 @@
 package com.minharness.app;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.content.res.Configuration;
 import android.graphics.Color;
@@ -13,11 +15,17 @@ import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.provider.Settings;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
+import android.text.Editable;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.transition.ChangeBounds;
 import android.transition.Fade;
 import android.transition.TransitionManager;
@@ -43,6 +51,7 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -65,6 +74,7 @@ public class FloatingControlService extends Service {
     private static final String PREFS = "minharness_prefs";
     private static final String KEY_OVERLAY_STYLE = "overlay_style";
     private static final String KEY_LIVE_UPDATES = "live_updates_enabled";
+    private static final String KEY_ISLAND_OFFSET_X = "island_offset_x";
 
     private WindowManager wm;
     private WindowManager.LayoutParams lp;
@@ -91,6 +101,15 @@ public class FloatingControlService extends Service {
     private LinearLayout miniSheet;
     private TextView statusFeed;
     private EditText taskInput;
+    private TextView askScreenChip;
+    private TextView voiceMicChip;
+    private SpeechRecognizer speechRecognizer;
+    private boolean voiceListening = false;
+    private final Runnable restoreAskOverlayTask = () -> {
+        if (root != null && root.getVisibility() != View.VISIBLE) {
+            root.setVisibility(View.VISIBLE);
+        }
+    };
     private FrameLayout sheetActionCircle;
     private ImageView sheetActionIcon;
 
@@ -117,6 +136,7 @@ public class FloatingControlService extends Service {
 
     private String overlayStyle = STYLE_CAPSULE;
     private boolean liveUpdatesEnabled = false;
+    private int islandOffsetX = 0;
     private CutoutGeometry geom;
 
     private boolean taskRunning = false;
@@ -213,7 +233,24 @@ public class FloatingControlService extends Service {
     }
 
     public static boolean isIslandStyle(Context ctx) {
-        return STYLE_ISLAND.equals(getOverlayStyle(ctx));
+        return STYLE_ISLAND.equals(resolveEffectiveStyle(ctx));
+    }
+
+    /**
+     * The self-drawn top island and the Android 16+ system Live Update chip both live in the status bar
+     * and would overlap each other. When both are requested, fall back to the side capsule.
+     */
+    public static String resolveEffectiveStyle(Context ctx) {
+        String stored = getOverlayStyle(ctx);
+        if (STYLE_ISLAND.equals(stored) && LiveUpdateNotifier.isSupported() && isLiveUpdatesEnabled(ctx)) {
+            return STYLE_CAPSULE;
+        }
+        return stored;
+    }
+
+    private static int getIslandOffsetX(Context ctx) {
+        if (ctx == null) return 0;
+        return ctx.getSharedPreferences(PREFS, MODE_PRIVATE).getInt(KEY_ISLAND_OFFSET_X, 0);
     }
 
     public static boolean isLiveUpdatesEnabled(Context ctx) {
@@ -240,8 +277,9 @@ public class FloatingControlService extends Service {
         Theme.apply(this);
         DaemonManager.init(this);
         HarnessApi.setAuthToken(DaemonManager.getOrCreateAuthToken(this));
-        overlayStyle = getOverlayStyle(this);
+        overlayStyle = resolveEffectiveStyle(this);
         liveUpdatesEnabled = isLiveUpdatesEnabled(this);
+        islandOffsetX = getIslandOffsetX(this);
         isRunning = true;
         startForegroundSafe();
         createOverlay();
@@ -261,8 +299,9 @@ public class FloatingControlService extends Service {
                 int oldPort = DaemonManager.getPort();
                 Theme.apply(this);
                 DaemonManager.init(this);
-                overlayStyle = getOverlayStyle(this);
+                overlayStyle = resolveEffectiveStyle(this);
                 liveUpdatesEnabled = isLiveUpdatesEnabled(this);
+                islandOffsetX = getIslandOffsetX(this);
                 rebuildOverlayPreservingState();
                 refreshNotification(true);
                 if (DaemonManager.getPort() != oldPort) {
@@ -309,6 +348,8 @@ public class FloatingControlService extends Service {
         HarnessEventHub.removeListener(sseListener);
         mainHandler.removeCallbacks(restoreGhostTask);
         mainHandler.removeCallbacks(islandIdleCollapseTask);
+        mainHandler.removeCallbacks(restoreAskOverlayTask);
+        destroyVoiceRecognizerOnMain();
         io.shutdownNow();
         if (wm != null && root != null) {
             try {
@@ -461,9 +502,9 @@ public class FloatingControlService extends Service {
             baseFlags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
         }
         if (isIsland) {
-            lp.flags = baseFlags | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+            lp.flags = baseFlags;
             lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-            lp.x = geom.cutoutCenterOffsetX;
+            lp.x = clampIslandX(geom.cutoutCenterOffsetX + islandOffsetX, currentIslandWidthEstimate());
             lp.y = geom.islandTopYPx;
             if (Build.VERSION.SDK_INT >= 30) {
                 lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
@@ -742,7 +783,9 @@ public class FloatingControlService extends Service {
 
         islandBar.setOnTouchListener(new View.OnTouchListener() {
             private float downX, downY;
+            private int startLpX;
             private boolean swipeConsumed;
+            private boolean draggingX;
 
             @Override
             public boolean onTouch(View v, MotionEvent event) {
@@ -750,20 +793,38 @@ public class FloatingControlService extends Service {
                     case MotionEvent.ACTION_DOWN:
                         downX = event.getRawX();
                         downY = event.getRawY();
+                        startLpX = lp != null ? lp.x : 0;
                         swipeConsumed = false;
+                        draggingX = false;
                         return true;
                     case MotionEvent.ACTION_MOVE:
                         float dx = event.getRawX() - downX;
                         float dy = event.getRawY() - downY;
-                        if (!swipeConsumed && dy > Theme.dp(FloatingControlService.this, 18) && Math.abs(dy) > Math.abs(dx)) {
+                        int slop = Theme.dp(FloatingControlService.this, 14);
+                        if (draggingX) {
+                            moveIslandHorizontally(startLpX + Math.round(dx));
+                            return true;
+                        }
+                        if (swipeConsumed) {
+                            return true;
+                        }
+                        if (dy > Theme.dp(FloatingControlService.this, 18) && Math.abs(dy) > Math.abs(dx)) {
                             swipeConsumed = true;
                             setExpanded(true);
-                        } else if (Math.abs(dx) > Theme.dp(FloatingControlService.this, 14) || Math.abs(dy) > Theme.dp(FloatingControlService.this, 14)) {
+                        } else if (Math.abs(dx) > slop && Math.abs(dx) > Math.abs(dy)) {
+                            // Horizontal drag: let the user slide the island away from system status-bar chips
+                            draggingX = true;
+                            swipeConsumed = true;
+                            moveIslandHorizontally(startLpX + Math.round(dx));
+                        } else if (Math.abs(dx) > slop || Math.abs(dy) > slop) {
                             swipeConsumed = true;
                         }
                         return true;
                     case MotionEvent.ACTION_UP:
-                        if (!swipeConsumed) {
+                    case MotionEvent.ACTION_CANCEL:
+                        if (draggingX) {
+                            commitIslandOffset();
+                        } else if (!swipeConsumed && event.getAction() == MotionEvent.ACTION_UP) {
                             setExpanded(true);
                         }
                         return true;
@@ -771,6 +832,60 @@ public class FloatingControlService extends Service {
                 return false;
             }
         });
+    }
+
+    private boolean useCutoutWings() {
+        // The island sits strictly below topSafe/StatusBar so TYPE_APPLICATION_OVERLAY never sits
+        // beneath StatusBar icons or StatusBar touch interception, making a center cutout gap unneeded.
+        return false;
+    }
+
+    private int islandActiveWidthPx() {
+        return Math.min(
+            Theme.dp(this, 248),
+            Math.max(Theme.dp(this, 200), Math.round(geom.screenW * 0.6f))
+        );
+    }
+
+    private int currentIslandWidthEstimate() {
+        if (islandBar != null && islandBar.getWidth() > 0) {
+            return islandBar.getWidth();
+        }
+        return Theme.dp(this, 96);
+    }
+
+    private int clampIslandX(int x, int barWidthPx) {
+        if (geom == null) return x;
+        int maxOff = Math.max(0, geom.screenW / 2 - barWidthPx / 2 - Theme.dp(this, 6));
+        return clamp(x, -maxOff, maxOff);
+    }
+
+    private void moveIslandHorizontally(int targetX) {
+        if (lp == null || wm == null || root == null || geom == null || expanded) return;
+        lp.x = clampIslandX(targetX, currentIslandWidthEstimate());
+        try {
+            wm.updateViewLayout(root, lp);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void commitIslandOffset() {
+        if (lp == null || geom == null) return;
+        int off = lp.x - geom.cutoutCenterOffsetX;
+        // Snap back to the centered (cutout-wrapping) position when released near the middle
+        if (Math.abs(off) < Theme.dp(this, 24)) {
+            off = 0;
+        }
+        islandOffsetX = off;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_ISLAND_OFFSET_X, off).apply();
+        lp.x = clampIslandX(geom.cutoutCenterOffsetX + off, currentIslandWidthEstimate());
+        applyIslandPresentation(true);
+        if (wm != null && root != null && root.isAttachedToWindow()) {
+            try {
+                wm.updateViewLayout(root, lp);
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     private void applyIslandPresentation(boolean animate) {
@@ -794,7 +909,7 @@ public class FloatingControlService extends Service {
             );
         }
 
-        if (geom.isCenteredCutout) {
+        if (useCutoutWings()) {
             islandCutoutSpacer.setVisibility(View.VISIBLE);
             LinearLayout.LayoutParams spLp = (LinearLayout.LayoutParams) islandCutoutSpacer.getLayoutParams();
             spLp.width = geom.cutoutGapPx;
@@ -826,8 +941,8 @@ public class FloatingControlService extends Service {
                 islandStopBtn.setVisibility(View.GONE);
                 islandIdleBrand.setVisibility(View.VISIBLE);
             } else {
-                barLp.width = Math.min(Theme.dp(this, 296), Math.max(Theme.dp(this, 224), geom.screenW - Theme.dp(this, 28)));
-                barLp.height = Math.max(geom.islandHeightPx, Theme.dp(this, 34));
+                barLp.width = islandActiveWidthPx();
+                barLp.height = geom.islandActiveHeightPx;
                 islandBar.setPadding(Theme.dp(this, 12), 0, Theme.dp(this, 8), 0);
                 islandLeftWing.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
                 islandRightWing.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
@@ -882,7 +997,7 @@ public class FloatingControlService extends Service {
                 islandIdleBrand.setVisibility(View.VISIBLE);
             } else {
                 barLp.width = LinearLayout.LayoutParams.WRAP_CONTENT;
-                barLp.height = Math.max(geom.islandHeightPx, Theme.dp(this, 34));
+                barLp.height = geom.islandActiveHeightPx;
                 islandBar.setPadding(Theme.dp(this, 12), 0, Theme.dp(this, 8), 0);
 
                 LinearLayout.LayoutParams dotLp = (LinearLayout.LayoutParams) islandDot.getLayoutParams();
@@ -895,7 +1010,7 @@ public class FloatingControlService extends Service {
                 ltLp.leftMargin = Theme.dp(this, 7);
                 ltLp.rightMargin = taskRunning ? 0 : Theme.dp(this, 4);
                 islandLeftText.setLayoutParams(ltLp);
-                islandLeftText.setMaxWidth(Math.min(Theme.dp(this, 200), Math.max(Theme.dp(this, 120), geom.screenW - Theme.dp(this, 100))));
+                islandLeftText.setMaxWidth(Math.min(Theme.dp(this, 160), Math.max(Theme.dp(this, 110), geom.screenW - Theme.dp(this, 120))));
                 islandLeftText.setText(currentFullLabel);
                 islandLeftText.setVisibility(View.VISIBLE);
 
@@ -907,6 +1022,13 @@ public class FloatingControlService extends Service {
 
         islandBar.setLayoutParams(barLp);
         updateDotColors();
+        if (lp != null && !expanded) {
+            // Keep a horizontally-dragged island fully on screen when it widens for a running task
+            int estW = barLp.width > 0
+                ? barLp.width
+                : (active ? Theme.dp(this, 210) : currentIslandWidthEstimate());
+            lp.x = clampIslandX(geom.cutoutCenterOffsetX + islandOffsetX, estW);
+        }
         if (wm != null && lp != null && root.isAttachedToWindow() && !expanded) {
             try {
                 wm.updateViewLayout(root, lp);
@@ -1151,6 +1273,38 @@ public class FloatingControlService extends Service {
         sfLp.topMargin = Theme.dp(this, 10);
         miniSheet.addView(statusFeed, sfLp);
 
+        LinearLayout quickChipRow = new LinearLayout(this);
+        quickChipRow.setOrientation(LinearLayout.HORIZONTAL);
+        quickChipRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams qcrLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        qcrLp.topMargin = Theme.dp(this, 8);
+
+        askScreenChip = Theme.pillChip(this, "🖥️ 问当前屏", Theme.SURFACE_2, 0, Theme.TEXT_SOFT);
+        askScreenChip.setOnClickListener(v -> askAboutCurrentScreen());
+        quickChipRow.addView(askScreenChip);
+
+        voiceMicChip = Theme.pillChip(this, "🎤 按住说话", Theme.SURFACE_2, 0, Theme.TEXT_SOFT);
+        voiceMicChip.setOnTouchListener((v, ev) -> {
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    startVoiceHold();
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    stopVoiceHold();
+                    return true;
+            }
+            return false;
+        });
+        LinearLayout.LayoutParams vmLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        vmLp.leftMargin = Theme.dp(this, 8);
+        quickChipRow.addView(voiceMicChip, vmLp);
+        miniSheet.addView(quickChipRow, qcrLp);
+
         LinearLayout inputPill = new LinearLayout(this);
         inputPill.setOrientation(LinearLayout.HORIZONTAL);
         inputPill.setGravity(Gravity.CENTER_VERTICAL);
@@ -1169,6 +1323,11 @@ public class FloatingControlService extends Service {
         taskInput.setBackground(null);
         taskInput.setMaxLines(3);
         taskInput.setPadding(0, Theme.dp(this, 4), Theme.dp(this, 8), Theme.dp(this, 4));
+        taskInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { updateSheetActionButton(); }
+            @Override public void afterTextChanged(Editable s) {}
+        });
         inputPill.addView(taskInput, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         sheetActionCircle = new FrameLayout(this);
@@ -1183,7 +1342,12 @@ public class FloatingControlService extends Service {
         ));
         sheetActionCircle.setOnClickListener(v -> {
             if (taskRunning) {
-                stopCurrentTask();
+                String txt = taskInput.getText().toString().trim();
+                if (!txt.isEmpty()) {
+                    steerCurrentTask(txt);
+                } else {
+                    stopCurrentTask();
+                }
             } else {
                 launchQuickTask();
             }
@@ -1282,6 +1446,11 @@ public class FloatingControlService extends Service {
                 if (!res.optBoolean("ok", false)) {
                     String err = res.optString("error", "启动失败");
                     mainHandler.post(() -> Toast.makeText(this, err, Toast.LENGTH_LONG).show());
+                } else {
+                    String sid = res.optString("session_id", "");
+                    if (!sid.isEmpty() && !"null".equals(sid)) {
+                        lastSessionId = sid;
+                    }
                 }
             } catch (Exception e) {
                 mainHandler.post(() -> Toast.makeText(this, "引擎未连接", Toast.LENGTH_SHORT).show());
@@ -1289,10 +1458,198 @@ public class FloatingControlService extends Service {
         });
     }
 
-    private void stopCurrentTask() {
+    private void askAboutCurrentScreen() {
+        if (taskRunning) {
+            Toast.makeText(this, "当前有任务在运行，可直接输入框插话或先停止", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String custom = taskInput != null && taskInput.getText() != null
+            ? taskInput.getText().toString().trim()
+            : "";
+        final String prompt = !custom.isEmpty()
+            ? custom
+            : "请查看我当前的手机屏幕截图和界面元素，帮我理解当前页面内容并回答我的疑问（若暂无操作要求请直接回答）。";
+        if (taskInput != null) taskInput.setText("");
+        setExpanded(false);
+        if (root != null) {
+            root.setVisibility(View.INVISIBLE);
+        }
+        HarnessEventHub.ensureHealthy();
+        mainHandler.removeCallbacks(restoreAskOverlayTask);
+        mainHandler.postDelayed(restoreAskOverlayTask, 1400);
+        mainHandler.postDelayed(() -> io.execute(() -> {
+            try {
+                JSONObject res = HarnessApi.startTask(
+                    prompt, null, null, null, null, null, null, null, null, false, "assistant", "always", null
+                );
+                if (!res.optBoolean("ok", false)) {
+                    String err = res.optString("error", "启动失败");
+                    mainHandler.post(() -> {
+                        mainHandler.removeCallbacks(restoreAskOverlayTask);
+                        restoreAskOverlayTask.run();
+                        Toast.makeText(this, err, Toast.LENGTH_LONG).show();
+                    });
+                } else {
+                    String sid = res.optString("session_id", "");
+                    if (!sid.isEmpty() && !"null".equals(sid)) {
+                        lastSessionId = sid;
+                    }
+                }
+            } catch (Exception e) {
+                mainHandler.post(() -> {
+                    mainHandler.removeCallbacks(restoreAskOverlayTask);
+                    restoreAskOverlayTask.run();
+                    Toast.makeText(this, "引擎未连接", Toast.LENGTH_SHORT).show();
+                });
+            }
+        }), 220);
+    }
+
+    private void startVoiceHold() {
+        mainHandler.post(() -> {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                Toast.makeText(this, "请先授予麦克风权限", Toast.LENGTH_SHORT).show();
+                Intent i = new Intent(this, MainActivity.class);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                i.putExtra(MainActivity.EXTRA_REQUEST_AUDIO_PERM, true);
+                startActivity(i);
+                return;
+            }
+            if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                Toast.makeText(this, "当前系统未安装本地语音识别服务", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            try {
+                if (speechRecognizer == null) {
+                    speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+                    speechRecognizer.setRecognitionListener(new RecognitionListener() {
+                        @Override public void onReadyForSpeech(Bundle params) {}
+                        @Override public void onBeginningOfSpeech() {}
+                        @Override public void onRmsChanged(float rmsdB) {}
+                        @Override public void onBufferReceived(byte[] buffer) {}
+                        @Override public void onEndOfSpeech() {}
+                        @Override
+                        public void onError(int error) {
+                            voiceListening = false;
+                            refreshVoiceChipUi();
+                        }
+                        @Override
+                        public void onResults(Bundle results) {
+                            voiceListening = false;
+                            refreshVoiceChipUi();
+                            applyVoiceMatches(results);
+                        }
+                        @Override
+                        public void onPartialResults(Bundle partialResults) {
+                            applyVoiceMatches(partialResults);
+                        }
+                        @Override public void onEvent(int eventType, Bundle params) {}
+                    });
+                }
+                Intent recog = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                recog.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                recog.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+                recog.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+                voiceListening = true;
+                refreshVoiceChipUi();
+                speechRecognizer.startListening(recog);
+            } catch (Exception e) {
+                voiceListening = false;
+                refreshVoiceChipUi();
+                Toast.makeText(this, "语音识别启动失败: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    private void stopVoiceHold() {
+        mainHandler.post(() -> {
+            voiceListening = false;
+            refreshVoiceChipUi();
+            if (speechRecognizer != null) {
+                try {
+                    speechRecognizer.stopListening();
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    private void applyVoiceMatches(Bundle b) {
+        if (b == null || taskInput == null) return;
+        ArrayList<String> list = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+        if (list != null && !list.isEmpty()) {
+            String best = list.get(0);
+            if (best != null && !best.trim().isEmpty()) {
+                taskInput.setText(best.trim());
+                if (taskInput.getText() != null) {
+                    taskInput.setSelection(taskInput.getText().length());
+                }
+                updateSheetActionButton();
+            }
+        }
+    }
+
+    private void refreshVoiceChipUi() {
+        if (voiceMicChip == null) return;
+        voiceMicChip.setText(voiceListening ? "🎙️ 松开识别…" : "🎤 按住说话");
+        voiceMicChip.setTextColor(voiceListening ? Theme.BRAND : Theme.TEXT_SOFT);
+        voiceMicChip.setBackground(Theme.rounded(
+            this,
+            voiceListening ? Theme.GREEN_BG : Theme.SURFACE_2,
+            voiceListening ? Theme.BRAND : 0,
+            99
+        ));
+    }
+
+    private void destroyVoiceRecognizerOnMain() {
+        Runnable r = () -> {
+            if (speechRecognizer != null) {
+                try {
+                    speechRecognizer.cancel();
+                    speechRecognizer.destroy();
+                } catch (Exception ignored) {
+                }
+                speechRecognizer = null;
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            r.run();
+        } else {
+            mainHandler.post(r);
+        }
+    }
+
+    private void steerCurrentTask(String text) {
+        if (taskInput == null || text == null || text.trim().isEmpty()) return;
+        String sid = lastSessionId;
+        if (sid == null || sid.isEmpty() || "null".equals(sid)) {
+            Toast.makeText(this, "当前会话 ID 尚未就绪，稍等再试", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String clean = text.trim();
+        taskInput.setText("");
+        updateSheetActionButton();
+        appendStep("插话：" + clean);
         io.execute(() -> {
             try {
-                HarnessApi.stopTask();
+                JSONObject res = HarnessApi.steerTask(sid, clean);
+                if (!res.optBoolean("ok", false)) {
+                    String err = res.optString("error", "插话失败");
+                    mainHandler.post(() -> Toast.makeText(this, err, Toast.LENGTH_SHORT).show());
+                }
+            } catch (Exception e) {
+                mainHandler.post(() -> Toast.makeText(this, "插话失败: " + e.getMessage(), Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
+    private void stopCurrentTask() {
+        final String targetSid = (lastSessionId != null && !lastSessionId.isEmpty() && !"null".equals(lastSessionId))
+            ? lastSessionId
+            : null;
+        io.execute(() -> {
+            try {
+                HarnessApi.stopTask(targetSid);
                 mainHandler.post(() -> appendStep("已触发急停"));
             } catch (Exception ignored) {
             }
@@ -1497,6 +1854,10 @@ public class FloatingControlService extends Service {
                 true
             );
         } else if ("step_observed".equals(type)) {
+            mainHandler.removeCallbacks(restoreAskOverlayTask);
+            if (root != null && root.getVisibility() != View.VISIBLE) {
+                root.setVisibility(View.VISIBLE);
+            }
             int step = ev.optInt("step");
             currentStep = step;
             String app = MainActivity.shortAppLabel(ev.optString("foreground_package"));
@@ -1589,6 +1950,8 @@ public class FloatingControlService extends Service {
             appendStep("后台任务[" + ev.optString("status") + "] " + ev.optString("label"));
         } else if ("subagent_event".equals(type)) {
             appendStep("子Agent[" + ev.optString("status") + "] " + ev.optString("summary"));
+        } else if ("user_steered".equals(type)) {
+            appendStep("插话：" + ev.optString("text", ""));
         } else if ("session_forked".equals(type)) {
             appendStep("检查点分叉 #" + ev.optInt("forked_from_step"));
         } else if ("approval_requested".equals(type)) {
@@ -1868,15 +2231,38 @@ public class FloatingControlService extends Service {
         if (capsuleStopBtn != null) {
             capsuleStopBtn.setVisibility(taskRunning ? View.VISIBLE : View.GONE);
         }
-        if (sheetActionCircle != null && sheetActionIcon != null) {
-            sheetActionCircle.setBackground(Theme.circle(taskRunning ? Theme.RED : Theme.PRIMARY_BTN));
-            sheetActionIcon.setImageResource(taskRunning ? R.drawable.ic_stop : R.drawable.ic_send);
-            sheetActionIcon.setColorFilter(taskRunning ? Color.WHITE : Theme.PRIMARY_BTN_TEXT);
-        }
+        updateSheetActionButton();
         if (STYLE_ISLAND.equals(overlayStyle) && islandBar != null) {
             applyIslandPresentation(animateIsland);
         } else {
             updateDotColors();
+        }
+    }
+
+    private void updateSheetActionButton() {
+        if (sheetActionCircle == null || sheetActionIcon == null) return;
+        boolean hasText = taskInput != null && taskInput.getText() != null
+            && !taskInput.getText().toString().trim().isEmpty();
+        if (taskRunning) {
+            if (hasText) {
+                sheetActionCircle.setBackground(Theme.circle(Theme.BRAND));
+                sheetActionIcon.setImageResource(R.drawable.ic_send);
+                sheetActionIcon.setColorFilter(Color.WHITE);
+            } else {
+                sheetActionCircle.setBackground(Theme.circle(Theme.RED));
+                sheetActionIcon.setImageResource(R.drawable.ic_stop);
+                sheetActionIcon.setColorFilter(Color.WHITE);
+            }
+            if (taskInput != null) {
+                taskInput.setHint("运行中可输入插话纠偏…");
+            }
+        } else {
+            sheetActionCircle.setBackground(Theme.circle(Theme.PRIMARY_BTN));
+            sheetActionIcon.setImageResource(R.drawable.ic_send);
+            sheetActionIcon.setColorFilter(Theme.PRIMARY_BTN_TEXT);
+            if (taskInput != null) {
+                taskInput.setHint("让 AI 替你操作当前 App…");
+            }
         }
     }
 
@@ -1937,6 +2323,7 @@ public class FloatingControlService extends Service {
         int cutoutCenterOffsetX;
         int cutoutGapPx;
         int islandHeightPx;
+        int islandActiveHeightPx;
         int islandTopYPx;
 
         static CutoutGeometry compute(Context ctx, WindowManager wm) {
@@ -1972,14 +2359,12 @@ public class FloatingControlService extends Service {
             g.cutoutGapPx = g.isCenteredCutout
                 ? clamp(g.cutoutRect.width() + Theme.dp(ctx, 10), Theme.dp(ctx, 36), Theme.dp(ctx, 84))
                 : 0;
-            g.islandHeightPx = g.hasTopCutout
-                ? clamp(g.cutoutRect.bottom - Theme.dp(ctx, 6), Theme.dp(ctx, 28), Theme.dp(ctx, 36))
-                : Theme.dp(ctx, 30);
-            g.islandTopYPx = g.hasTopCutout
-                ? (g.cutoutRect.top > Theme.dp(ctx, 2)
-                    ? Math.max(Theme.dp(ctx, 3), g.cutoutRect.top - Theme.dp(ctx, 2))
-                    : clamp((g.cutoutRect.bottom - g.islandHeightPx) / 2, Theme.dp(ctx, 4), Theme.dp(ctx, 10)))
-                : Math.max(Theme.dp(ctx, 4), (g.statusBarH - g.islandHeightPx) / 2);
+            // Place the self-drawn island strictly below StatusBar/cutout so SystemUI never paints
+            // status icons or Live Update chips over it and never intercepts taps/horizontal drags.
+            int topSafe = Math.max(g.statusBarH, g.hasTopCutout ? g.cutoutRect.bottom : 0);
+            g.islandHeightPx = Theme.dp(ctx, 28);
+            g.islandActiveHeightPx = Theme.dp(ctx, 32);
+            g.islandTopYPx = topSafe + Theme.dp(ctx, 4);
             return g;
         }
 

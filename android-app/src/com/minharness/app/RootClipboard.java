@@ -10,7 +10,7 @@ import java.nio.charset.StandardCharsets;
  * Invoked directly by MinHarness Rust daemon via:
  *   CLASSPATH=<apk> app_process / com.minharness.app.RootClipboard <base64_utf8>
  *   CLASSPATH=<apk> app_process / com.minharness.app.RootClipboard --get
- * Sets or reads Android system clipboard on Android 11-16 without requiring any third-party IME app.
+ * Sets or reads Android system clipboard on Android 11-17 without requiring any third-party IME app.
  */
 public final class RootClipboard {
     public static void main(String[] args) {

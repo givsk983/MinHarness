@@ -2,10 +2,10 @@
 
 # MinHarness
 
-Root 化された Android（Android 11–16 / KernelSU）向けの軽量 Rust 製 AI GUI & Root/KernelSU 自動化ハーネスです。DeepSeek Harness（`dsh`）に着想を得て設計されています。
+Root 化された Android（Android 11–17 / KernelSU）向けの軽量 Rust 製 AI GUI & Root/KernelSU 自動化ハーネスです。DeepSeek Harness（`dsh`）に着想を得て設計されています。
 
 [![Release](https://img.shields.io/github/v/release/givsk983/MinHarness?style=flat-square&label=Release)](https://github.com/givsk983/MinHarness/releases/latest)
-[![Android](https://img.shields.io/badge/Android-11--16%20%7C%20Root%20%2F%20KernelSU-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/givsk983/MinHarness/releases/latest)
+[![Android](https://img.shields.io/badge/Android-11--17%20%7C%20Root%20%2F%20KernelSU-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/givsk983/MinHarness/releases/latest)
 [![Rust](https://img.shields.io/badge/Engine-Rust-DEA584?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![Telegram](https://img.shields.io/badge/Telegram-Channel-26A5E4?style=flat-square&logo=telegram&logoColor=white)](https://t.me/mbazhuan)
 
@@ -15,12 +15,23 @@ Root 化された Android（Android 11–16 / KernelSU）向けの軽量 Rust �
 
 ## 主な特徴
 
-- **シナリオ別プロファイル・ディスク溢写・KV キャッシュ安全チェックポイント圧縮**:
-  - 5 つのシナリオプロファイル（`full`、`gui_minimal`、`lspilot`、`kvm`、`dev`）によりツールスキーマとプロンプトを動的に削減します（`gui_minimal` では実機ベンチマークで初回 Prompt Token を約 58% 削減）。
+- **遅延画面取得 `assistant` プロファイル・実行中ステアリング・デュアル画面同時実行**:
+  - 6 種類のシナリオプロファイル（`full`、`assistant`、`gui_minimal`、`lspilot`、`kvm`、`dev`）と `observe_mode`（`auto | always | lazy`）、オンデマンド `observe_screen` により、純粋な質問・Web 検索・メモリ・個人データ照会では初回の画面取得をスキップして高速応答・トークン大幅削減を実現します。
+  - 実行中のリアルタイム介入（`POST /api/tasks/:session_id/steer`、`HarnessEvent::UserSteered`）により、チャット欄・フローティングカプセル・Web UI からタスクを強制終了せず軌道修正できます。
+  - パラメータ化された `DisplayTarget::{Main, Virtual(u32)}` と 4 系統の細粒度ロック（`main_display_lock`、`virtual_display_lock`、`clipboard_lock`、`kvm_lock`）により、**メイン画面 GUI + バックグラウンド VirtualDisplay GUI + 複数チャット/検索/メモリ/MCP セッション**の同時実行と同一パッケージ競合防止を両立しました。
+- **SQLite + FTS5 第二の脳メモリ（`MemoryStore`）& KV キャッシュ安全圧縮**:
+  - WAL モード `memory.db`（旧 `memories.json` から自動原子的移行）へ刷新し、日英中混合 FTS5 検索（`unicode61` + CJK n-gram）、`hit_count` と指数時間減衰ランキング、`maintain` 整理、LLM 支援 `memory_consolidate` を搭載。`messages[0]` 不変と `mh_policy::audit_persisted_text` 監査を維持します。
   - 巨大なシステム/フォレンジック/リバース解析出力を自動でセッションディスク（`spills/spill_*.txt`）へ退避し、`read_spilled_output` で行スライス・キーワード検索が可能。さらにステップ毎の `checkpoints.jsonl` により KV Prefix Cache を壊さない `/compact` 圧縮と `sessions fork` 分岐に対応します。
-- **永続デバイス/アプリ記憶（「スマホメモ帳」）& インタラクティブ UX**:
-  - 原子的 `MemoryStore`（`memory_save` / `memory_search` / `memory_delete`、CLI `memory`、`/api/memories`）が `messages[0]` を不変のまま保ちつつターン前置きへ関連記憶を注入し、`mh_policy::audit_persisted_text` で危険な指示の混入を遮断します。
-  - リアルタイム `update_todo` チェックリスト（Android アプリ & Android 16 Live Updates 進捗連動）、`ask_user(options)` クイック返信チップ、同一スコープのセッション内自動許可（`allow_session_scope`）、`done(action_cards)` フォローアップボタンを搭載しています。
+- **ネイティブ Web 検索/取得・プライバシー保護・サンドボックス化された個人データツール**:
+  - 内蔵 `web_fetch`（HTML 除去・`SpillStore` 連携）と `web_search`（Tavily / Brave / SearXNG / キー不要 DuckDuckGo フォールバック）を備え、`mh-policy` 層でループバック・プライベート IP・DNS 解決・リダイレクト先の SSRF を厳格に遮断します。
+  - `privacy_blocked_packages`（パスワード管理・2FA・銀行アプリ）に対する UI ツリー/スクリーンショット送信と通知センチネル転送の自動遮断に加え、API キー・Bearer トークン・SMS 認証コード・カード/ID 番号を送出前にマスクする `redact_pii_before_llm` を選択可能です。
+  - 読み取り専用個人データツール：`calendar_list_events`（繰り返し予定展開）、キーワード限定の `contacts_search`、および `local_docs_search` / `local_docs_read`（純 Rust `.docx`/`.xlsx`/`.epub` 解析、ネイティブ `PdfRenderer` PDF 描画、ディレクトリ許可リスト検証）。
+- **永続スケジューラ & ゼロトークン・ローカルセンチネル（`mh-scheduler`）**:
+  - SQLite 永続化 5 フィールド Cron（Linux `timerfd` `CLOCK_BOOTTIME_ALARM` による Deep Doze 復帰 + Android `AlarmManager` 補完）と 4 種のゼロトークンセンチネル（自己ループ・機密アプリ除外付き**通知**、**バッテリー/温度**、**USB uevent**、**Wi-Fi SSID**）を搭載し、クールダウン・夜間静穏・日次上限・トークン予算ガードレール下でバックグラウンド `VirtualDisplay` 自律実行を行います（`scheduler_*` ツール + `SchedulerSheet`）。
+- **マルチモーダル添付・OS レベルゼロ摩擦入口・音声/画面質問オーバーレイ**:
+  - 入力バーを `+`（**カメラ / 写真 / ファイル**）、安全モード、思考深度へ整理。画像はマルチモーダル入力（主モデル非対応時は `vision_model` へ自動フォールバック）、長文は `SpillStore` へ自動退避します。
+  - Android システム連携として `ACTION_SEND` / `ACTION_SEND_MULTIPLE`・`ACTION_PROCESS_TEXT`（`ShareIntentRouter`）、クイック設定タイル `QuickAskTileService`、長押し音声入力（`SpeechRecognizer`）とワンタップ「現在の画面を質問」を備えたフローティングカプセル / ダイナミックアイランドを提供します。
+  - リアルタイム `update_todo` チェックリスト（Android アプリ & Android 16+ Live Updates 進捗連動）、`ask_user(options)` クイック返信チップ、同一スコープのセッション内自動許可（`allow_session_scope`）、`done(action_cards)` フォローアップボタンを搭載しています。
 - **バックグラウンドジョブ・サブエージェント委譲・外部 MCP クライアント管理**:
   - 非同期 `JobManager`（`job_start` / `job_status` / `job_cancel`、`/api/jobs`）、深度制限付き `delegate_subagent`（`profile`・`subagent_model`・`virtual_display` 指定可）、および外部 HTTP/SSE JSON-RPC 2.0 `McpClientStore`（`mcp_list_tools` / `mcp_call_tool`、CLI `mcp-clients`、`/api/mcp/clients`）を備えます。
 - **LSPilot · Root AI リバース解析 & 動的 Hook Co-Pilot**:
@@ -43,17 +54,18 @@ Root 化された Android（Android 11–16 / KernelSU）向けの軽量 Rust �
 - **自己育成型 Skill システム（`mh-core` Skill ワークショップ）& スマート HITL 承認（`mh-policy`）**:
   - 標準的な `SKILL.md` + `meta.json` + 不変バージョン履歴（ロールバック対応）により、実行履歴からの蒸留、一言 AI 生成、練習モードのフィードバック進化（`Lv.1`–`Lv.4`）、プロンプトインジェクション静的監査を実現します。
   - クォート対応の静的シェル解析器により読み取り専用（`Low`）と変更/Root コマンド（`High`/`Critical`）を識別し、Android アプリ・Web UI・自動透過フローティングカプセル上で折りたたみ可能なコマンドプレビューを表示します。
-- **オールインワン ネイティブ Android APK（`MinHarness.apk`）+ Android 16 Live Updates**:
-  - 軽量化された ARM64 Rust デーモン（`libminharness.so`）を内蔵し KernelSU グローバルマウント名前空間（`su -M`）での自動起動・更新再起動に対応。ライト/ダークチャット UI、Android 16（`API 36`）Live Updates チップ（`LiveUpdateNotifier`）、フローティングオーバーレイ、AI ファースト LSPilot/KVM シート、Web コンソールを備えています。
+- **オールインワン ネイティブ Android APK（`MinHarness.apk`）+ Android 16+ Live Updates**:
+  - 16 KB ページアラインメント対応の軽量化 ARM64 Rust デーモン（`libminharness.so`）を内蔵し Android 17（`API 37`）をターゲットとして KernelSU グローバルマウント名前空間（`su -M`）での自動起動・更新再起動に対応。ライト/ダークチャット UI、Android 16+（`API 36–37`）Live Updates チップ（`LiveUpdateNotifier`）、フローティングオーバーレイ、AI ファースト LSPilot/KVM シート、Web コンソールを備えています。
 
 ## アーキテクチャ
 
-- **`crates/mh-android`**: デュアルトランスポート Android バックエンド（`adb` / `local`）、常駐 `DeviceBridge` RPC クライアント（VirtualDisplay・マルチディスプレイ UiAutomation 含む）、`quick-xml` UI ツリープルーナー、純 Rust DEX/ARSC 解析器（`dex_analyzer.rs`）、`LSPilot`（`pilot.rs`）、`L3 物理 AI KVM`（`usb_kvm.rs`）、端末内ビルダー（`dev_builder.rs`）、Root/KSU・フォレンジックプローブ、`AsyncFd` ハードウェアキルスイッチ。
-- **`crates/mh-policy`**: 3 段階安全モード（`observe_only` / `safe_gui` / `full_auto`）、4 段階リスク分類（`low` / `medium` / `high` / `critical`）、クォート対応読み取り専用シェル解析、バイパス防止・Skill/Memory 永続化監査、機密 UI/パッケージ保護（LSPilot・KVM・外部 MCP 含む）、HITL ゲート。
+- **`crates/mh-android`**: デュアルトランスポート Android バックエンド（`adb` / `local`、`DisplayTarget` パラメータ化）、常駐 `DeviceBridge` RPC クライアント（VirtualDisplay・マルチディスプレイ UiAutomation・カレンダー/連絡先/PDF 連携含む）、`quick-xml` UI ツリープルーナー、純 Rust DEX/ARSC & サンドボックス化 `local_docs` 解析器、`LSPilot`（`pilot`）、`L3 物理 AI KVM`（`kvm`）、端末内ビルダー（`dev`）、Root/KSU・フォレンジックプローブ、`AsyncFd` ハードウェアキルスイッチ。
+- **`crates/mh-policy`**: 3 段階安全モード（`observe_only` / `safe_gui` / `full_auto`）、4 段階リスク分類（`low` / `medium` / `high` / `critical`）、クォート対応読み取り専用シェル解析、SSRF 検証、機密アプリ遮断・PII マスク、バイパス防止・Skill/Memory/Scheduler 永続化監査、個人データ・機密 UI/パッケージ保護、HITL ゲート。
 - **`crates/mh-model`**: マルチプロトコル AI エンジン（純 `rustls`、OpenSSL 不要）— `openai_chat`、`openai_responses`、`codex_oauth`、`anthropic`、`gemini` 対応、SSE ストリーミング、ビジョン、`sanitize_tool_call_history`、指数バックオフ再試行、リモートモデル一覧取得。
-- **`crates/mh-core`**: マルチターン Agent Loop（`HarnessProfile` 削減、`SpillStore` ディスク退避、キャッシュ安全圧縮 `compaction.rs`、`MemoryStore`、`JobManager`、`delegate_subagent`、`McpClientStore`、VirtualDisplay 自動ルーティング、LSPilot/KVM ツール、`tool_result` 原子的復旧）、`SkillStore` & `SkillCultivator`、ループ検知、`ApprovalBroker`（セッション単位承認含む）、アトミック JSONL `TrajectoryStore`（`checkpoints.jsonl`・`fork_session` 対応）。
-- **`crates/mh-daemon`**: 単一バイナリ CLI + Bearer 認証・`validate_server_bind` 付き Axum HTTP/SSE/WebSocket デーモン、標準 JSON-RPC 2.0 MCP サーバー（12 ツール、HTTP `/mcp` & `stdio`）、Memory/Jobs/Fork/Compact/外部 MCP REST API、組み込み Web UI（LSPilot・KVM・メモリ・MCP モーダル含む）。
-- **`android-app/`**：純 Android SDK ビルド（Gradle/Maven 不要）ネイティブアプリ + `DeviceBridge` + `PilotHookEntry`/`PilotBridge`/`PilotShimDex` + `CameraCaptureHelper` + `UiSheets` + `su -M` `DaemonManager` + `FloatingControlService`（Todo 進捗、`options` チップ、同一スコープ許可、`action_cards`）+ Android 16 `LiveUpdateNotifier`。
+- **`crates/mh-core`**: マルチターン Agent Loop（`HarnessProfile` 削減、`ObserveMode`、実行中ステアリング、`DeviceResourceLocks`、`SpillStore`、キャッシュ安全圧縮 `compaction.rs`、SQLite + FTS5 `MemoryStore`、`web_tools`、`JobManager`、`delegate_subagent`、`McpClientStore`、VirtualDisplay 自動ルーティング、LSPilot/KVM/個人データ/スケジューラツール、`tool_result` 原子的復旧）、`SkillStore` & `SkillCultivator`、ループ検知、`ApprovalBroker`（セッション単位承認含む）、アトミック JSONL `TrajectoryStore`（`checkpoints.jsonl`・`fork_session` 対応）。
+- **`crates/mh-scheduler`**: SQLite 永続化 5 フィールド Cron スケジューラ（`cron.rs`）、ゼロトークン・ローカルセンチネル評価器（`sentinel.rs`）、Linux `timerfd` / `NETLINK_KOBJECT_UEVENT` 監視（`wakeup.rs`）。
+- **`crates/mh-daemon`**: 単一バイナリ CLI + Bearer 認証・`validate_server_bind` 付き Axum HTTP/SSE/WebSocket デーモン、標準 JSON-RPC 2.0 MCP サーバー（12 ツール、HTTP `/mcp` & `stdio`）、同時実行タスク/ステアリング/スケジューラ/センチネル/Memory/Jobs/Fork/Compact/外部 MCP REST API、`scheduler_runner`、組み込み Web UI。
+- **`android-app/`**：純 Android SDK ビルド（Gradle/Maven 不要）ネイティブアプリ + `DeviceBridge` + `PersonalDataBridge` + `ShareIntentRouter` + `QuickAskTileService` + `MinHarnessNotificationListener` + `SentinelMonitor` + `SchedulerTickReceiver` + `SchedulerSheet` + `ComposerController` + `AttachmentHelper` + `AssistantTurnView` + `PilotHookEntry`/`PilotBridge`/`PilotShimDex` + `CameraCaptureHelper` + `UiSheets` + `su -M` `DaemonManager` + `FloatingControlService`（Todo 進捗、`options` チップ、同一スコープ許可、`action_cards`）+ Android 16+ `LiveUpdateNotifier`。
 
 ## クイックスタート
 

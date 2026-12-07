@@ -275,7 +275,7 @@ impl SkillStore {
 
 ## 避坑提示
 - 每次修改 Java 文件优先使用 `dev_edit_file` 做局部替换，保留完整包名和 `R` 引用。
-- 确保 `AndroidManifest.xml` 中主 `Activity` 带 `android:exported="true"`，兼容 Android 12–16。"#
+- 确保 `AndroidManifest.xml` 中主 `Activity` 带 `android:exported="true"`，兼容 Android 12–17。"#
                             .to_string(),
                         triggers: vec![
                             "开发app".into(),

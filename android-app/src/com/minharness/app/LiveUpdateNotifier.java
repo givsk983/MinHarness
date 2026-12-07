@@ -20,6 +20,7 @@ import android.provider.Settings;
 public final class LiveUpdateNotifier {
     public static final String CHANNEL_ID_QUIET = "minharness_overlay_channel";
     public static final String CHANNEL_ID_LIVE = "minharness_live_updates_channel";
+    public static final String CHANNEL_ID_AUTONOMY = "minharness_autonomy_channel";
     public static final int NOTIF_ID = 1001;
 
     private static final int STOP_ACTION_REQ_CODE = 1002;
@@ -74,6 +75,13 @@ public final class LiveUpdateNotifier {
         );
         quiet.setShowBadge(false);
         nm.createNotificationChannel(quiet);
+
+        NotificationChannel autonomy = new NotificationChannel(
+            CHANNEL_ID_AUTONOMY,
+            "MinHarness 主动自治汇报",
+            NotificationManager.IMPORTANCE_DEFAULT
+        );
+        nm.createNotificationChannel(autonomy);
 
         if (isSupported()) {
             NotificationChannel live = new NotificationChannel(
@@ -165,6 +173,40 @@ public final class LiveUpdateNotifier {
         if (nm == null) return;
         try {
             nm.notify(NOTIF_ID, notif);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void postAutonomyResultNotification(Context ctx, String title, String summary) {
+        if (ctx == null) return;
+        ensureChannels(ctx);
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return;
+
+        Intent openIntent = new Intent(ctx, MainActivity.class);
+        openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent openPi = PendingIntent.getActivity(
+            ctx,
+            4042,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+        );
+
+        String safeTitle = (title == null || title.trim().isEmpty()) ? "定时/前哨任务完成" : title.trim();
+        String safeBody = (summary == null || summary.trim().isEmpty()) ? "后台自治任务已执行完毕" : summary.trim();
+        Notification.Builder nb = Build.VERSION.SDK_INT >= 26
+            ? new Notification.Builder(ctx, CHANNEL_ID_AUTONOMY)
+            : new Notification.Builder(ctx);
+        nb.setContentTitle(safeTitle)
+            .setContentText(safeBody)
+            .setStyle(new Notification.BigTextStyle().bigText(safeBody))
+            .setSmallIcon(R.drawable.ic_notif)
+            .setContentIntent(openPi)
+            .setAutoCancel(true);
+
+        try {
+            int notifId = 1100 + Math.abs(safeTitle.hashCode() % 100);
+            nm.notify(notifId, nb.build());
         } catch (Throwable ignored) {
         }
     }

@@ -154,10 +154,7 @@ public final class DeviceBridge {
             Object conn = connClass.getDeclaredConstructor().newInstance();
 
             Class<?> iConnClass = Class.forName("android.app.IUiAutomationConnection");
-            Constructor<UiAutomation> ctor =
-                UiAutomation.class.getDeclaredConstructor(Looper.class, iConnClass);
-            ctor.setAccessible(true);
-            ua = ctor.newInstance(looper, conn);
+            ua = instantiateUiAutomation(looper, conn, iConnClass);
 
             // Connect with FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES (1) if available, else no-arg connect()
             boolean connected = false;
@@ -204,6 +201,40 @@ public final class DeviceBridge {
                 }
             }
             uiThread = null;
+        }
+    }
+
+    private static UiAutomation instantiateUiAutomation(Looper looper, Object conn, Class<?> iConnClass)
+        throws Exception {
+        try {
+            Constructor<UiAutomation> ctor =
+                UiAutomation.class.getDeclaredConstructor(Looper.class, iConnClass);
+            ctor.setAccessible(true);
+            return ctor.newInstance(looper, conn);
+        } catch (NoSuchMethodException primaryMissing) {
+            for (Constructor<?> cand : UiAutomation.class.getDeclaredConstructors()) {
+                Class<?>[] params = cand.getParameterTypes();
+                cand.setAccessible(true);
+                if (params.length == 2 && params[1].isAssignableFrom(iConnClass)) {
+                    if (params[0] == Looper.class) {
+                        return (UiAutomation) cand.newInstance(looper, conn);
+                    }
+                    if (params[0] == Handler.class) {
+                        return (UiAutomation) cand.newInstance(new Handler(looper), conn);
+                    }
+                } else if (params.length == 3
+                    && systemContext != null
+                    && Context.class.isAssignableFrom(params[0])
+                    && params[2].isAssignableFrom(iConnClass)) {
+                    if (params[1] == Looper.class) {
+                        return (UiAutomation) cand.newInstance(systemContext, looper, conn);
+                    }
+                    if (params[1] == Handler.class) {
+                        return (UiAutomation) cand.newInstance(systemContext, new Handler(looper), conn);
+                    }
+                }
+            }
+            throw primaryMissing;
         }
     }
 
@@ -329,6 +360,30 @@ public final class DeviceBridge {
                         req.optString("lens", "back"),
                         req.optInt("quality", 82),
                         getCurrentDisplayRotation()
+                    );
+
+                case "calendar_list_events":
+                    return PersonalDataBridge.queryCalendarEvents(
+                        resolveAppContext(),
+                        req.optLong("start_ms", System.currentTimeMillis() - 86_400_000L),
+                        req.optLong("end_ms", System.currentTimeMillis() + 14L * 86_400_000L),
+                        req.optString("query", ""),
+                        req.optInt("limit", 20)
+                    );
+
+                case "contacts_search":
+                    return PersonalDataBridge.searchContacts(
+                        resolveAppContext(),
+                        req.optString("query", ""),
+                        req.optInt("limit", 10)
+                    );
+
+                case "pdf_render_page":
+                    return PersonalDataBridge.renderPdfPage(
+                        req.optString("file_path", ""),
+                        req.optInt("page_index", 0),
+                        req.optInt("max_width", 1200),
+                        req.optInt("quality", 82)
                     );
 
                 default:

@@ -5,6 +5,7 @@ pub mod dev_builder;
 pub mod dex_analyzer;
 pub mod geek;
 pub mod killswitch;
+pub mod local_docs;
 pub mod pilot;
 pub mod types;
 pub mod ui_tree;
@@ -16,7 +17,7 @@ pub use bridge::VirtualDisplayInfo;
 pub use dev_builder::DevConfig;
 pub use killswitch::{spawn_volume_killswitch, KillSwitchHub};
 pub use types::{
-    ActionCard, AndroidKey, Bounds, DeviceInfo, GuiAction, ScreenSize, TodoItem, UiNode,
-    UiSnapshot,
+    ActionCard, AndroidKey, Bounds, DeviceInfo, DisplayTarget, GuiAction, ScreenSize, TodoItem,
+    UiNode, UiSnapshot,
 };
 pub use ui_tree::{parse_ui_xml, parse_ui_xml_with_meta, ParsedUiTree, UiTreeOptions};

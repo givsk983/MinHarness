@@ -136,8 +136,10 @@ github_proxy = ""
 
 [agent]
 # Scenario profile controlling exposed tools & prompt sections:
-# "full" | "gui_minimal" | "lspilot" | "kvm" | "dev"
+# "full" | "assistant" | "gui_minimal" | "lspilot" | "kvm" | "dev"
 profile = "full"
+# Initial screen observation mode: "auto" | "always" | "lazy"
+observe_mode = "auto"
 # Maximum steps per run/turn (0 = unlimited; no hard upper limit)
 max_steps = 40
 settle_delay_ms = 650
@@ -149,14 +151,20 @@ enable_streaming = true
 enable_skills = true
 # Directory storing SKILL.md folders (defaults to <data_dir>/skills)
 skills_dir = ""
-# Enable persistent device & app notebook memory (`memory_save` / `memory_search` / `memory_delete`)
+# Enable persistent device & app second-brain memory (`memory_save` / `memory_search` / `memory_delete` / `memory_consolidate`)
 enable_memory = true
-# Directory storing memories.json (defaults to <data_dir>/memory)
+# Directory storing SQLite + FTS5 memory.db (defaults to <data_dir>/memory)
 memory_dir = ""
 # Oversized system tool output threshold (chars) before spilling to session disk (0 disables spilling)
 max_inline_tool_chars = 12000
 # Optional cheaper/faster model override for delegated subagents (e.g. "deepseek-chat" or "provider:model"; empty = inherit active model)
 subagent_model = ""
+# Native web search settings (provider: "" auto/DuckDuckGo | "tavily" | "brave" | "searxng")
+web_search_provider = ""
+web_search_api_key = ""
+web_search_endpoint = ""
+# Optional vision-capable fallback model (e.g. "gemini:gemini-4-neon") when active model lacks vision
+vision_model = ""
 max_context_chars = 110000
 max_prompt_tokens = 0
 max_sessions = 60
@@ -169,6 +177,17 @@ enable_volume_killswitch = true
 full_auto_protect_payments = true
 extra_sensitive_keywords = []
 extra_sensitive_packages = []
+# Packages blocked from UI-tree/screenshot upload & notification sentinel forwarding
+# (omit or leave commented to preserve built-in password manager, 2FA, and banking defaults)
+# privacy_blocked_packages = ["com.agilebits.onepassword", "com.x8bit.bitwarden"]
+# Redact API keys, Bearer tokens, SMS OTP codes, card numbers, and ID numbers before LLM upload
+redact_pii_before_llm = false
+# Read-only personal data tools (via DeviceBridge ContentResolver & sandboxed local_docs)
+allow_calendar_read = true
+allow_contacts_read = true
+allow_local_docs_read = true
+# Directory allowlist enforced on `local_docs_*` (omit to keep built-in Documents/Download/Notes defaults)
+# local_docs_allowlist = ["/sdcard/Documents", "/sdcard/Download", "/sdcard/Notes", "/storage/emulated/0/Documents", "/storage/emulated/0/Download", "/storage/emulated/0/Notes"]
 
 [server]
 # Custom listen address and port (1024..65535); can also be overridden via MH_PORT / MH_BIND or `--port` / `--bind`

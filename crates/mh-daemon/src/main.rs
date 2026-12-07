@@ -1,5 +1,6 @@
 mod config;
 mod mcp;
+mod scheduler_runner;
 mod web;
 
 use anyhow::{Context, Result};
@@ -81,7 +82,7 @@ enum Commands {
         /// Run headlessly inside a background VirtualDisplay without touching main screen
         #[arg(long)]
         virtual_display: bool,
-        /// Scenario profile: full | gui_minimal | lspilot | kvm | dev
+        /// Scenario profile: full | assistant | gui_minimal | lspilot | kvm | dev
         #[arg(long)]
         profile: Option<String>,
     },
@@ -613,6 +614,7 @@ async fn main() -> Result<()> {
                             content,
                             tags: tag,
                             source_session_id: None,
+                            ..Default::default()
                         })
                         .await?;
                     println!(
@@ -964,6 +966,7 @@ async fn main() -> Result<()> {
                             risk,
                             options,
                             scope_key,
+                            ..
                         } => {
                             println!(
                                 "\n>>> [HITL Step {} ({}, risk={:?})] {}",
@@ -1176,6 +1179,7 @@ async fn main() -> Result<()> {
                         practice_skill_id: None,
                         virtual_display,
                         profile: parsed_profile,
+                        ..Default::default()
                     },
                     cancel,
                 )
@@ -1216,6 +1220,8 @@ async fn main() -> Result<()> {
 
             let auth_token = resolve_or_create_auth_token(auth_token_file.as_deref(), &cfg)?;
             let state = web::WebState::new(cfg, cfg_path, auth_token.clone(), device, store, skills);
+            let sched_cancel = CancellationToken::new();
+            scheduler_runner::spawn_scheduler_loops(state.clone(), sched_cancel.clone());
             let app = web::router(state);
 
             info!("MinHarness Web UI listening on http://{}", addr);

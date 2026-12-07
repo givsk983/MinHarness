@@ -62,6 +62,42 @@ public final class HarnessApi {
         return getJson("/api/vdisplay", 4000);
     }
 
+    public static JSONObject listSchedulerJobs() throws Exception {
+        return getJson("/api/scheduler/jobs", 5000);
+    }
+
+    public static JSONObject upsertSchedulerJob(JSONObject payload) throws Exception {
+        return postJson("/api/scheduler/jobs", payload, 6000);
+    }
+
+    public static JSONObject deleteSchedulerJob(String id) throws Exception {
+        String enc = URLEncoder.encode(id, "UTF-8");
+        return deleteJson("/api/scheduler/jobs/" + enc, 5000);
+    }
+
+    public static JSONObject toggleSchedulerJob(String id, boolean enabled) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("enabled", enabled);
+        String enc = URLEncoder.encode(id, "UTF-8");
+        return postJson("/api/scheduler/jobs/" + enc + "/toggle", body, 5000);
+    }
+
+    public static JSONObject listSchedulerRuns(String jobId, int limit) throws Exception {
+        StringBuilder path = new StringBuilder("/api/scheduler/runs?limit=").append(Math.max(1, limit));
+        if (jobId != null && !jobId.trim().isEmpty()) {
+            path.append("&job_id=").append(URLEncoder.encode(jobId.trim(), "UTF-8"));
+        }
+        return getJson(path.toString(), 5000);
+    }
+
+    public static JSONObject postSentinelEvent(JSONObject payload) throws Exception {
+        return postJson("/api/sentinel/event", payload, 3000);
+    }
+
+    public static JSONObject triggerSchedulerTick() throws Exception {
+        return postJson("/api/scheduler/tick", new JSONObject(), 5000);
+    }
+
     public static JSONObject controlVirtualDisplay(String operation, Integer width, Integer height, Integer dpi) throws Exception {
         JSONObject body = new JSONObject();
         body.put("operation", operation);
@@ -340,6 +376,10 @@ public final class HarnessApi {
         return postJson("/api/config", body, 5000);
     }
 
+    public static JSONObject saveConfigJson(JSONObject body) throws Exception {
+        return postJson("/api/config", body != null ? body : new JSONObject(), 5000);
+    }
+
     // === Multi-AI Provider APIs ===
 
     public static JSONObject listProviders() throws Exception {
@@ -494,6 +534,27 @@ public final class HarnessApi {
         Integer maxSteps,
         Boolean virtualDisplay
     ) throws Exception {
+        return startTask(
+            task, providerId, model, mode, reasoningEffort, continueSessionId,
+            skillId, practiceSkillId, maxSteps, virtualDisplay, null, null, null
+        );
+    }
+
+    public static JSONObject startTask(
+        String task,
+        String providerId,
+        String model,
+        String mode,
+        String reasoningEffort,
+        String continueSessionId,
+        String skillId,
+        String practiceSkillId,
+        Integer maxSteps,
+        Boolean virtualDisplay,
+        String profile,
+        String observeMode,
+        JSONArray attachments
+    ) throws Exception {
         JSONObject body = new JSONObject();
         body.put("task", task);
         if (continueSessionId != null && !continueSessionId.trim().isEmpty()) {
@@ -517,11 +578,38 @@ public final class HarnessApi {
         if (virtualDisplay != null && virtualDisplay) {
             body.put("virtual_display", true);
         }
+        if (profile != null && !profile.trim().isEmpty()) {
+            body.put("profile", profile.trim());
+        }
+        if (observeMode != null && !observeMode.trim().isEmpty()) {
+            body.put("observe_mode", observeMode.trim());
+        }
+        if (attachments != null && attachments.length() > 0) {
+            body.put("attachments", attachments);
+        }
         return postJson("/api/tasks", body, 5000);
     }
 
+    public static JSONObject steerTask(String sessionId, String text) throws Exception {
+        if (sessionId == null || sessionId.trim().isEmpty()) {
+            throw new IllegalArgumentException("missing session_id");
+        }
+        JSONObject body = new JSONObject();
+        body.put("text", text != null ? text.trim() : "");
+        String enc = URLEncoder.encode(sessionId.trim(), "UTF-8");
+        return postJson("/api/tasks/" + enc + "/steer", body, 4000);
+    }
+
     public static JSONObject stopTask() throws Exception {
-        return postJson("/api/tasks/stop", new JSONObject(), 4000);
+        return stopTask(null);
+    }
+
+    public static JSONObject stopTask(String sessionId) throws Exception {
+        JSONObject body = new JSONObject();
+        if (sessionId != null && !sessionId.trim().isEmpty() && !"null".equals(sessionId.trim())) {
+            body.put("session_id", sessionId.trim());
+        }
+        return postJson("/api/tasks/stop", body, 4000);
     }
 
     public static JSONObject resolveApproval(String requestId, boolean approved, String note) throws Exception {

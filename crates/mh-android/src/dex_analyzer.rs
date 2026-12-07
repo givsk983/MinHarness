@@ -113,6 +113,23 @@ fn parse_zip_entries(data: &[u8]) -> Result<Vec<ZipEntrySlice<'_>>> {
     Ok(entries)
 }
 
+pub fn list_zip_entry_names(zip_bytes: &[u8]) -> Result<Vec<String>> {
+    Ok(parse_zip_entries(zip_bytes)?
+        .into_iter()
+        .map(|e| e.name)
+        .collect())
+}
+
+pub fn read_zip_entry_bytes(zip_bytes: &[u8], entry_name: &str) -> Result<Option<Vec<u8>>> {
+    let entries = parse_zip_entries(zip_bytes)?;
+    for entry in &entries {
+        if entry.name == entry_name {
+            return Ok(Some(extract_zip_entry(entry)?));
+        }
+    }
+    Ok(None)
+}
+
 fn extract_zip_entry(entry: &ZipEntrySlice<'_>) -> Result<Vec<u8>> {
     match entry.method {
         0 => {

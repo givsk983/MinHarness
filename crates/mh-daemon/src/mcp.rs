@@ -7,7 +7,7 @@ use axum::{
     response::IntoResponse,
 };
 use base64::Engine as _;
-use mh_android::{GuiAction, UiSnapshot};
+use mh_android::{DisplayTarget, GuiAction, UiSnapshot};
 use mh_core::parse_tool_call;
 use mh_policy::{PolicyConfig, PolicyDecision, PolicyEngine, PolicyMode};
 use serde_json::{json, Value};
@@ -237,7 +237,8 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "include_screenshot": { "type": "boolean", "default": true }
+                    "include_screenshot": { "type": "boolean", "default": true },
+                    "display_id": { "type": "integer", "minimum": 0, "description": "Optional target display_id (0 = Main Display, >0 = VirtualDisplay)." }
                 }
             }
         }),
@@ -522,7 +523,15 @@ async fn call_mcp_tool(
                 .get("include_screenshot")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let snap = st.device.observe(ss).await.map_err(|e| e.to_string())?;
+            let disp_id = args
+                .get("display_id")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            let snap = st
+                .device
+                .observe_on(DisplayTarget::from_display_id(disp_id), ss)
+                .await
+                .map_err(|e| e.to_string())?;
             let mut content = vec![json!({
                 "type": "text",
                 "text": snap.to_llm_text()
@@ -701,6 +710,10 @@ async fn call_mcp_tool(
                     practice_skill_id: None,
                     virtual_display,
                     profile: None,
+                    observe_mode: None,
+                    attachments: Vec::new(),
+                    max_prompt_tokens: None,
+                    approval_timeout_secs: None,
                 },
             )
             .await

@@ -1,0 +1,216 @@
+use crate::config::AppConfig;
+use chrono::{DateTime, Utc};
+use mh_android::{DeviceBackend, KillSwitchHub};
+use mh_core::{
+    events::TimestampedEvent, ApprovalBroker, DeviceResourceLocks, JobManager, McpClientStore,
+    McpHttpTransport, MemoryStore, ModelFactory, SkillStore, TrajectoryStore,
+};
+use mh_model::build_provider;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GuiLane {
+    None,
+    MainDisplay,
+    VirtualDisplay,
+}
+
+impl GuiLane {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::MainDisplay => "main_display",
+            Self::VirtualDisplay => "virtual_display",
+        }
+    }
+}
+
+pub(super) struct ActiveTask {
+    pub(super) session_id: String,
+    pub(super) task: String,
+    pub(super) cancel: CancellationToken,
+    pub(super) steer_tx: mpsc::UnboundedSender<String>,
+    pub(super) started_at: DateTime<Utc>,
+    pub(super) virtual_display: bool,
+    pub(super) exclusive_gui: bool,
+    pub(super) gui_lane: GuiLane,
+}
+
+pub struct WebState {
+    pub cfg: RwLock<AppConfig>,
+    pub config_path: PathBuf,
+    pub auth_token: String,
+    pub device: Arc<dyn DeviceBackend>,
+    pub store: TrajectoryStore,
+    pub skills: SkillStore,
+    pub memory: MemoryStore,
+    pub jobs: Arc<JobManager>,
+    pub mcp_clients: McpClientStore,
+    pub scheduler: mh_scheduler::SchedulerStore,
+    pub scheduler_notify: Arc<tokio::sync::Notify>,
+    pub sentinel_eval: Arc<mh_scheduler::SentinelEvaluator>,
+    pub approvals: Arc<ApprovalBroker>,
+    pub killswitch: Arc<KillSwitchHub>,
+    pub events_tx: broadcast::Sender<TimestampedEvent>,
+    pub daemon_pid: u32,
+    pub daemon_binary: String,
+    pub daemon_binary_size: u64,
+    pub daemon_binary_mtime_ms: u64,
+    pub running_bind: String,
+    pub(super) last_session_id: RwLock<Option<String>>,
+    pub(super) running_tasks: RwLock<HashMap<String, ActiveTask>>,
+    pub resource_locks: DeviceResourceLocks,
+}
+
+fn capture_binary_identity() -> (u32, String, u64, u64) {
+    let pid = std::process::id();
+    let exe_path = std::env::current_exe().ok();
+    let binary_str = exe_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let (size, mtime_ms) = exe_path
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| {
+            let sz = m.len();
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            (sz, mt)
+        })
+        .unwrap_or((0, 0));
+    (pid, binary_str, size, mtime_ms)
+}
+
+impl WebState {
+    pub fn new(
+        cfg: AppConfig,
+        config_path: PathBuf,
+        auth_token: String,
+        device: Arc<dyn DeviceBackend>,
+        store: TrajectoryStore,
+        skills: SkillStore,
+    ) -> Arc<Self> {
+        Self::new_with_transport(cfg, config_path, auth_token, device, store, skills, None)
+    }
+
+    #[cfg(test)]
+    pub fn with_mcp_transport(
+        cfg: AppConfig,
+        config_path: PathBuf,
+        auth_token: String,
+        device: Arc<dyn DeviceBackend>,
+        store: TrajectoryStore,
+        skills: SkillStore,
+        mcp_transport: Arc<dyn McpHttpTransport>,
+    ) -> Arc<Self> {
+        Self::new_with_transport(
+            cfg,
+            config_path,
+            auth_token,
+            device,
+            store,
+            skills,
+            Some(mcp_transport),
+        )
+    }
+
+    fn new_with_transport(
+        cfg: AppConfig,
+        config_path: PathBuf,
+        auth_token: String,
+        device: Arc<dyn DeviceBackend>,
+        store: TrajectoryStore,
+        skills: SkillStore,
+        mcp_transport: Option<Arc<dyn McpHttpTransport>>,
+    ) -> Arc<Self> {
+        let killswitch = KillSwitchHub::start(cfg.policy.enable_volume_killswitch);
+        let (events_tx, _) = broadcast::channel(512);
+        let (daemon_pid, daemon_binary, daemon_binary_size, daemon_binary_mtime_ms) =
+            capture_binary_identity();
+        let running_bind = cfg.server.bind.clone();
+        let mem_dir = if !cfg.agent.memory_dir.trim().is_empty() {
+            PathBuf::from(cfg.agent.memory_dir.trim())
+        } else {
+            store.root_dir().join("memory")
+        };
+        let memory = MemoryStore::new(mem_dir);
+        let mcp_dir = store.root_dir().join("mcp_clients");
+        let mcp_clients = match mcp_transport {
+            Some(transport) => McpClientStore::with_transport(mcp_dir, transport),
+            None => McpClientStore::new(mcp_dir),
+        };
+        let scheduler = mh_scheduler::SchedulerStore::new(store.root_dir().join("scheduler.db"));
+        let scheduler_notify = Arc::new(tokio::sync::Notify::new());
+        let sentinel_eval = Arc::new(mh_scheduler::SentinelEvaluator::new());
+        Arc::new(Self {
+            cfg: RwLock::new(cfg),
+            config_path,
+            auth_token,
+            device,
+            store,
+            skills,
+            memory,
+            jobs: Arc::new(JobManager::new()),
+            mcp_clients,
+            scheduler,
+            scheduler_notify,
+            sentinel_eval,
+            approvals: Arc::new(ApprovalBroker::new()),
+            killswitch,
+            events_tx,
+            daemon_pid,
+            daemon_binary,
+            daemon_binary_size,
+            daemon_binary_mtime_ms,
+            running_bind,
+            last_session_id: RwLock::new(None),
+            running_tasks: RwLock::new(HashMap::new()),
+            resource_locks: DeviceResourceLocks::default(),
+        })
+    }
+
+    pub(super) async fn persist_config(&self, cfg: &AppConfig) -> Result<(), String> {
+        let toml_text = toml::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+        if let Some(parent) = self.config_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+        }
+        tokio::fs::write(&self.config_path, toml_text)
+            .await
+            .map_err(|e| format!("failed to save config: {}", e))
+    }
+}
+
+pub(crate) fn build_model_factory(cfg: AppConfig) -> ModelFactory {
+    Arc::new(move |spec: &str| {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return build_provider(cfg.to_model_config());
+        }
+        if let Some((prov, mdl)) = trimmed.split_once(':') {
+            let p_trim = prov.trim();
+            if cfg
+                .providers
+                .iter()
+                .any(|p| p.id.eq_ignore_ascii_case(p_trim))
+            {
+                return build_provider(cfg.resolve_model_config(
+                    Some(p_trim),
+                    Some(mdl.trim()),
+                    None,
+                ));
+            }
+        }
+        build_provider(cfg.resolve_model_config(None, Some(trimmed), None))
+    })
+}

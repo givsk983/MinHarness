@@ -220,7 +220,7 @@ fn is_classes_dex_name(name: &str) -> bool {
     false
 }
 
-/// Pure-Rust APK ZIP merger + zipalign (4-byte alignment for stored entries, 4096-byte page alignment for `.so`).
+/// Pure-Rust APK ZIP merger + zipalign (4-byte alignment for stored entries, 16384-byte page alignment for `.so`).
 /// Copies compressed payloads verbatim from `base_apk` (including Data-Descriptor bit-3 entries), strips any stale
 /// `classes*.dex`, appends all provided `dex_entries` uncompressed & 4-byte aligned, and writes a clean EOCD.
 pub fn merge_apk_with_dex_and_align(
@@ -360,9 +360,9 @@ pub fn merge_apk_with_dex_and_align(
         let local_offset = u32::try_from(out.len())
             .map_err(|_| anyhow!("APK exceeds 4GB ZIP32 limit"))?;
 
-        // Zipalign padding for uncompressed STORED entries (4096 for .so native libs, 4 otherwise).
+        // Zipalign padding for uncompressed STORED entries (16384 for .so native libs, 4 otherwise).
         let pad: usize = if method == 0 && !payload.is_empty() {
-            let align = if name.ends_with(".so") { 4096 } else { 4 };
+            let align = if name.ends_with(".so") { 16384 } else { 4 };
             let data_pos = out.len() + 30 + name_bytes.len();
             (align - (data_pos % align)) % align
         } else {
@@ -523,8 +523,8 @@ pub fn render_starter_project(
     target_sdk: u32,
 ) -> Vec<(String, String)> {
     let pkg_path = package_name.replace('.', "/");
-    let min_sdk = min_sdk.clamp(21, 36);
-    let target_sdk = target_sdk.max(min_sdk).clamp(29, 36);
+    let min_sdk = min_sdk.clamp(21, 37);
+    let target_sdk = target_sdk.max(min_sdk).clamp(29, 37);
     let app_name_xml = xml_escape(app_name);
     let app_name_java = java_escape(app_name);
 
@@ -712,8 +712,8 @@ pub fn render_lsposed_starter_project(
     target_sdk: u32,
 ) -> Vec<(String, String)> {
     let pkg_path = package_name.replace('.', "/");
-    let min_sdk = min_sdk.clamp(21, 36);
-    let target_sdk = target_sdk.max(min_sdk).clamp(29, 36);
+    let min_sdk = min_sdk.clamp(21, 37);
+    let target_sdk = target_sdk.max(min_sdk).clamp(29, 37);
     let app_name_xml = xml_escape(app_name);
     let app_name_java = java_escape(app_name);
     let desc_raw = description
@@ -1245,11 +1245,12 @@ mod tests {
 
     #[test]
     fn renders_valid_starter_android_project() {
-        let files = render_starter_project("My & Tool", "com.demo.tool", 29, 35);
+        let files = render_starter_project("My & Tool", "com.demo.tool", 29, 37);
         assert_eq!(files.len(), 5);
         let manifest = &files[0].1;
         assert!(manifest.contains("package=\"com.demo.tool\""));
         assert!(manifest.contains("android:minSdkVersion=\"29\""));
+        assert!(manifest.contains("android:targetSdkVersion=\"37\""));
         let strings = &files[1].1;
         assert!(strings.contains("My &amp; Tool"));
         let activity = &files[4];
@@ -1265,13 +1266,14 @@ mod tests {
             Some("Simplify UI"),
             &["com.android.settings".to_string()],
             29,
-            35,
+            37,
         );
         let manifest = files
             .iter()
             .find(|(p, _)| p == "AndroidManifest.xml")
             .map(|(_, c)| c.as_str())
             .unwrap();
+        assert!(manifest.contains("android:targetSdkVersion=\"37\""));
         assert!(manifest.contains("xposedmodule"));
         assert!(manifest.contains("xposedminversion"));
         assert!(manifest.contains("xposedscope"));
@@ -1300,11 +1302,11 @@ mod tests {
     }
 
     #[test]
-    fn merges_apk_zip_preserves_deflate_handles_data_descriptor_and_aligns_4b_4kb() {
+    fn merges_apk_zip_preserves_deflate_handles_data_descriptor_and_aligns_4b_16kb() {
         // Construct a synthetic base APK with:
         // 1) resources.arsc (STORED, method=0)
         // 2) AndroidManifest.xml (DEFLATE payload bytes, bit 3 Data Descriptor flag set)
-        // 3) lib/arm64-v8a/libnative.so (STORED, method=0 -> must align 4096)
+        // 3) lib/arm64-v8a/libnative.so (STORED, method=0 -> must align 16384)
         // 4) stale classes.dex (must be replaced)
         let arsc_data = b"ARSC_PAYLOAD_12345".to_vec();
         let manifest_fake_deflate = vec![0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
@@ -1431,7 +1433,7 @@ mod tests {
             let payload = &merged[data_off..data_off + comp_sz];
 
             if method == 0 {
-                let align = if name.ends_with(".so") { 4096 } else { 4 };
+                let align = if name.ends_with(".so") { 16384 } else { 4 };
                 assert_eq!(data_off % align, 0, "{} not aligned to {}", name, align);
             }
             if name == "classes.dex" {

@@ -34,6 +34,10 @@ pub enum HarnessEvent {
         turn_index: u32,
         task: String,
     },
+    UserSteered {
+        step: u32,
+        text: String,
+    },
     StepObserved {
         step: u32,
         foreground_package: String,

@@ -113,6 +113,7 @@ impl Default for DeviceConfigFile {
 #[serde(default)]
 pub struct AgentConfigFile {
     pub profile: HarnessProfile,
+    pub observe_mode: mh_core::ObserveMode,
     pub max_steps: u32,
     pub settle_delay_ms: u64,
     pub stuck_threshold: u32,
@@ -129,6 +130,10 @@ pub struct AgentConfigFile {
     pub max_prompt_tokens: u64,
     pub max_sessions: usize,
     pub data_dir: String,
+    pub web_search_provider: String,
+    pub web_search_api_key: String,
+    pub web_search_endpoint: String,
+    pub vision_model: String,
 }
 
 impl Default for AgentConfigFile {
@@ -136,6 +141,7 @@ impl Default for AgentConfigFile {
         let d = AgentConfig::default();
         Self {
             profile: d.profile,
+            observe_mode: d.observe_mode,
             max_steps: d.max_steps,
             settle_delay_ms: d.settle_delay_ms,
             stuck_threshold: d.stuck_threshold,
@@ -152,6 +158,10 @@ impl Default for AgentConfigFile {
             max_prompt_tokens: d.max_prompt_tokens,
             max_sessions: d.max_sessions,
             data_dir: "./trajectories".to_string(),
+            web_search_provider: String::new(),
+            web_search_api_key: String::new(),
+            web_search_endpoint: String::new(),
+            vision_model: String::new(),
         }
     }
 }
@@ -164,6 +174,12 @@ pub struct PolicyConfigFile {
     pub full_auto_protect_payments: bool,
     pub extra_sensitive_keywords: Vec<String>,
     pub extra_sensitive_packages: Vec<String>,
+    pub privacy_blocked_packages: Vec<String>,
+    pub redact_pii_before_llm: bool,
+    pub allow_calendar_read: bool,
+    pub allow_contacts_read: bool,
+    pub allow_local_docs_read: bool,
+    pub local_docs_allowlist: Vec<String>,
 }
 
 impl Default for PolicyConfigFile {
@@ -174,6 +190,12 @@ impl Default for PolicyConfigFile {
             full_auto_protect_payments: true,
             extra_sensitive_keywords: Vec::new(),
             extra_sensitive_packages: Vec::new(),
+            privacy_blocked_packages: mh_policy::default_privacy_blocked_packages(),
+            redact_pii_before_llm: false,
+            allow_calendar_read: true,
+            allow_contacts_read: true,
+            allow_local_docs_read: true,
+            local_docs_allowlist: mh_android::local_docs::default_local_docs_allowlist(),
         }
     }
 }
@@ -693,6 +715,7 @@ impl AppConfig {
     pub fn to_agent_config(&self) -> AgentConfig {
         AgentConfig {
             profile: self.agent.profile,
+            observe_mode: self.agent.observe_mode,
             max_steps: self.agent.max_steps,
             settle_delay_ms: self.agent.settle_delay_ms,
             stuck_threshold: self.agent.stuck_threshold,
@@ -709,6 +732,13 @@ impl AppConfig {
             max_inline_tool_chars: self.agent.max_inline_tool_chars,
             subagent_depth: 0,
             subagent_model: self.agent.subagent_model.clone(),
+            web_search: mh_core::WebSearchConfig {
+                provider: self.agent.web_search_provider.clone(),
+                api_key: self.agent.web_search_api_key.clone(),
+                endpoint: self.agent.web_search_endpoint.clone(),
+            },
+            vision_model: self.agent.vision_model.clone(),
+            approval_timeout_secs: 0,
         }
     }
 
@@ -718,6 +748,12 @@ impl AppConfig {
             extra_sensitive_keywords: self.policy.extra_sensitive_keywords.clone(),
             extra_sensitive_packages: self.policy.extra_sensitive_packages.clone(),
             full_auto_protect_payments: self.policy.full_auto_protect_payments,
+            privacy_blocked_packages: self.policy.privacy_blocked_packages.clone(),
+            redact_pii_before_llm: self.policy.redact_pii_before_llm,
+            allow_calendar_read: self.policy.allow_calendar_read,
+            allow_contacts_read: self.policy.allow_contacts_read,
+            allow_local_docs_read: self.policy.allow_local_docs_read,
+            local_docs_allowlist: self.policy.local_docs_allowlist.clone(),
         }
     }
 

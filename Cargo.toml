@@ -6,10 +6,11 @@ members = [
     "crates/mh-model",
     "crates/mh-core",
     "crates/mh-daemon",
+    "crates/mh-scheduler",
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.1"
 edition = "2021"
 
 [workspace.dependencies]
@@ -23,6 +24,7 @@ futures-util = "0.3"
 libc = "0.2"
 quick-xml = "0.37"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "charset", "http2"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "sync", "time", "signal", "fs", "io-util", "net"] }
@@ -36,6 +38,7 @@ mh-android = { path = "crates/mh-android" }
 mh-policy = { path = "crates/mh-policy" }
 mh-model = { path = "crates/mh-model" }
 mh-core = { path = "crates/mh-core" }
+mh-scheduler = { path = "crates/mh-scheduler" }
 
 [profile.release]
 opt-level = "z"

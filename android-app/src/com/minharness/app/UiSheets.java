@@ -91,6 +91,7 @@ public final class UiSheets {
         void onOpenProviderManager();
         void onOpenSkillsHub();
         void onToggleSkills(boolean enabled);
+        void onOpenScheduler();
         void onOpenApiSettings();
         void onOpenModelMode();
         void onToggleGeekTools(boolean enabled);
@@ -101,6 +102,7 @@ public final class UiSheets {
         void onOpenForensics();
         void onOpenMcpAndSdk();
         void onOpenServerPortSettings();
+        void onOpenPrivacyWebSettings();
         void onOpenKvm();
         void onOpenPilot();
         void onThemeSelected(String themeMode);
@@ -175,8 +177,8 @@ public final class UiSheets {
         });
         addWithTopMargin(body, apiRow, 8);
 
-        // === Section 1.5: Skills & Cultivation ===
-        addSectionLabel(ctx, body, "Skill 技能库与自主培养");
+        // === Section 1.5: Skills & Proactive Autonomy ===
+        addSectionLabel(ctx, body, "Skill 与主动自治管理");
         View skillRow = makeActionRow(
             ctx,
             "Skill 工坊（共 " + st.skillsCount + " 个技能）",
@@ -187,6 +189,17 @@ public final class UiSheets {
             cb.onOpenSkillsHub();
         });
         addWithTopMargin(body, skillRow, 8);
+
+        View schedRow = makeActionRow(
+            ctx,
+            "定时任务与前哨自治",
+            "管理 Cron 定时例行任务与通知 / 电量 / USB / Wi-Fi 零 Token 本地前哨（聊天中可直接创建）"
+        );
+        schedRow.setOnClickListener(v -> {
+            host.dialog.dismiss();
+            cb.onOpenScheduler();
+        });
+        addWithTopMargin(body, schedRow, 8);
 
         final boolean[] skOn = {st.skillsEnabled};
         ToggleRowHolder skToggleRow = makeToggleRow(
@@ -306,6 +319,17 @@ public final class UiSheets {
         });
         addWithTopMargin(body, portRow, 8);
 
+        View privacyWebRow = makeActionRow(
+            ctx,
+            "隐私护栏与联网搜索 (M2)",
+            "隐私敏感 App 黑名单、PII 脱敏开关、Tavily/Brave/SearXNG 配置"
+        );
+        privacyWebRow.setOnClickListener(v -> {
+            host.dialog.dismiss();
+            cb.onOpenPrivacyWebSettings();
+        });
+        addWithTopMargin(body, privacyWebRow, 8);
+
         View kvmRow = makeActionRow(
             ctx,
             "L3 物理 AI KVM（相机视觉 · HID · ISO）",
@@ -392,6 +416,8 @@ public final class UiSheets {
             {FloatingControlService.STYLE_ISLAND, "顶部灵动岛"}
         };
         final TextView[] styleTabs = new TextView[styleOpts.length];
+        final ToggleRowHolder[] liveRowRef = new ToggleRowHolder[1];
+        final boolean[] liveOn = {st.liveUpdatesSupported && st.liveUpdatesEnabled};
         final TextView styleDesc = new TextView(ctx);
         styleDesc.setTextColor(Theme.MUTED);
         styleDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
@@ -413,7 +439,7 @@ public final class UiSheets {
             }
             styleDesc.setText(
                 FloatingControlService.STYLE_ISLAND.equals(currentStyle[0])
-                    ? "贴合顶部挖孔的纯黑灵动岛；闲置极简小丸，跑任务自动展宽"
+                    ? "紧贴状态栏下方的极简灵动岛，不遮挡系统实况胶囊，支持左右拖动；与系统实况胶囊互斥"
                     : "自由拖拽到屏幕任意位置，点击展开快捷面板"
             );
         };
@@ -430,6 +456,10 @@ public final class UiSheets {
                 if (!styleVal.equals(currentStyle[0])) {
                     currentStyle[0] = styleVal;
                     syncStyleUi.run();
+                    if (FloatingControlService.STYLE_ISLAND.equals(styleVal) && liveOn[0]) {
+                        liveOn[0] = false;
+                        if (liveRowRef[0] != null) liveRowRef[0].setChecked(false);
+                    }
                     cb.onOverlayStyleSelected(styleVal);
                 }
             });
@@ -440,18 +470,17 @@ public final class UiSheets {
         addWithTopMargin(body, styleSeg, 8);
         addWithTopMargin(body, styleDesc, 5);
 
-        final boolean[] liveOn = {st.liveUpdatesSupported && st.liveUpdatesEnabled};
         String liveSub;
         if (!st.liveUpdatesSupported) {
             liveSub = "需 Android 16 及以上系统支持；当前系统可使用上方顶部灵动岛";
         } else if (!st.liveUpdatesGranted) {
             liveSub = "将进度同步到系统状态栏原生实况胶囊（需在系统设置授权）";
         } else {
-            liveSub = "将运行步骤与进度条同步到 Android 16 系统原生实况胶囊";
+            liveSub = "将运行步骤与进度条同步到 Android 16+ 系统原生实况胶囊";
         }
         ToggleRowHolder liveRow = makeToggleRow(
             ctx,
-            "Android 16 系统实况胶囊",
+            "Android 16+ 系统实况胶囊",
             liveSub,
             liveOn[0]
         );
@@ -468,8 +497,13 @@ public final class UiSheets {
             }
             liveOn[0] = !liveOn[0];
             liveRow.setChecked(liveOn[0]);
+            if (liveOn[0] && FloatingControlService.STYLE_ISLAND.equals(currentStyle[0])) {
+                currentStyle[0] = FloatingControlService.STYLE_CAPSULE;
+                syncStyleUi.run();
+            }
             cb.onToggleLiveUpdates(liveOn[0]);
         });
+        liveRowRef[0] = liveRow;
         addWithTopMargin(body, liveRow.row, 8);
 
         if (st.liveUpdatesSupported && !st.liveUpdatesGranted) {
@@ -1042,7 +1076,7 @@ public final class UiSheets {
         appName.setTypeface(Typeface.DEFAULT_BOLD);
         nameRow.addView(appName);
 
-        TextView verChip = Theme.pillChip(ctx, "v" + safeStr(info.appVersion, "0.4.0"), Theme.GREEN_BG, Theme.BRAND, Theme.BRAND);
+        TextView verChip = Theme.pillChip(ctx, "v" + safeStr(info.appVersion, "0.5.1"), Theme.GREEN_BG, Theme.BRAND, Theme.BRAND);
         LinearLayout.LayoutParams vcLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
@@ -1083,7 +1117,7 @@ public final class UiSheets {
             {"高速桥接", safeStr(info.bridgeStatus, "按需启动")},
             {"应用包名", safeStr(info.packageName, ctx.getPackageName())}
         };
-        StringBuilder copyBuf = new StringBuilder("MinHarness v").append(safeStr(info.appVersion, "0.4.0")).append('\n');
+        StringBuilder copyBuf = new StringBuilder("MinHarness v").append(safeStr(info.appVersion, "0.5.1")).append('\n');
         for (int i = 0; i < rows.length; i++) {
             addInfoRow(ctx, infoCard, rows[i][0], rows[i][1], i > 0);
             copyBuf.append(rows[i][0]).append(": ").append(rows[i][1]).append('\n');
@@ -2554,7 +2588,7 @@ public final class UiSheets {
         return row;
     }
 
-    private static final class ToggleRowHolder {
+    static final class ToggleRowHolder {
         final LinearLayout row;
         final TextView badge;
         final Context ctx;
@@ -2572,7 +2606,7 @@ public final class UiSheets {
         }
     }
 
-    private static ToggleRowHolder makeToggleRow(Context ctx, String title, String subtitle, boolean checked) {
+    static ToggleRowHolder makeToggleRow(Context ctx, String title, String subtitle, boolean checked) {
         LinearLayout row = new LinearLayout(ctx);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);

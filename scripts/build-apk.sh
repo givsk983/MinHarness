@@ -3,13 +3,53 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SDK_DIR="${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}"
-BUILD_TOOLS="$SDK_DIR/build-tools/36.0.0"
-PLATFORM_JAR="$SDK_DIR/platforms/android-36/android.jar"
+
+BUILD_TOOLS="${ANDROID_BUILD_TOOLS:-}"
+if [[ -z "$BUILD_TOOLS" && -d "$SDK_DIR/build-tools" ]]; then
+  while IFS= read -r ver; do
+    [[ -n "$ver" ]] || continue
+    cand="$SDK_DIR/build-tools/$ver"
+    if [[ -x "$cand/aapt2" && -x "$cand/d8" && -x "$cand/zipalign" && -x "$cand/apksigner" ]]; then
+      BUILD_TOOLS="$cand"
+      break
+    fi
+  done < <(ls -1 "$SDK_DIR/build-tools" 2>/dev/null | grep -E '^(37|36)\.' | sort -Vr || true)
+fi
+if [[ -z "$BUILD_TOOLS" || ! -x "$BUILD_TOOLS/aapt2" || ! -x "$BUILD_TOOLS/d8" || ! -x "$BUILD_TOOLS/zipalign" || ! -x "$BUILD_TOOLS/apksigner" ]]; then
+  echo "ERROR: Missing Android SDK build-tools (37.x or 36.x with aapt2/d8/zipalign/apksigner) under $SDK_DIR/build-tools" >&2
+  exit 1
+fi
+
+PLATFORM_JAR="${ANDROID_PLATFORM_JAR:-}"
+PLATFORM_API=""
+if [[ -n "$PLATFORM_JAR" ]]; then
+  PLATFORM_API="$(basename "$(dirname "$PLATFORM_JAR")" | sed -n 's/^android-//p')"
+  PLATFORM_API="${PLATFORM_API:-custom}"
+else
+  for api in 37 36; do
+    if [[ -f "$SDK_DIR/platforms/android-$api/android.jar" ]]; then
+      PLATFORM_JAR="$SDK_DIR/platforms/android-$api/android.jar"
+      PLATFORM_API="$api"
+      break
+    fi
+  done
+fi
+if [[ -z "$PLATFORM_JAR" || ! -f "$PLATFORM_JAR" ]]; then
+  echo "ERROR: Missing android-37 or android-36 android.jar under $SDK_DIR/platforms (API 36+ required)" >&2
+  exit 1
+fi
 if [[ ! -x "${JAVA_HOME:-}/bin/javac" ]]; then
   JAVA_HOME="$ROOT_DIR/.tools/jdk17/Contents/Home"
 fi
 export JAVA_HOME
 export PATH="$JAVA_HOME/bin:$HOME/.cargo/bin:$PATH"
+
+if [[ "${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-}" != *"max-page-size=16384"* ]]; then
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:+$CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS }-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
+fi
+
+# Compact bundled SQLite3 flags for ARM64 Android binary size discipline
+export CFLAGS_aarch64_linux_android="${CFLAGS_aarch64_linux_android:+$CFLAGS_aarch64_linux_android }-Oz -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_UTF16 -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_OMIT_JSON -DSQLITE_OMIT_COMPLETE -DSQLITE_OMIT_TCL_VARIABLE -DSQLITE_OMIT_EXPLAIN -DSQLITE_OMIT_PROGRESS_CALLBACK"
 
 APP_DIR="$ROOT_DIR/android-app"
 BUILD_DIR="$APP_DIR/build"
@@ -188,7 +228,7 @@ with open(out_java, "w", encoding="utf-8") as out:
     out.write("}\n")
 PY
 
-echo "[2/6] Compiling Java sources against Android 16 (API 36)..."
+echo "[2/6] Compiling Java sources against Android API ${PLATFORM_API} (targetSdk 37)..."
 (
   cd "$ROOT_DIR"
   find android-app/src android-app/build/gen -name "*.java" > android-app/build/sources.txt
@@ -220,8 +260,8 @@ cp "$RUST_BIN" "$BUILD_DIR/apk_stage/lib/arm64-v8a/libminharness.so"
   zip -q -u -0 "$BUILD_DIR/unaligned.apk" lib/arm64-v8a/libminharness.so
 )
 
-echo "[5/6] Zipaligning APK..."
-"$BUILD_TOOLS/zipalign" -f -p 4 "$BUILD_DIR/unaligned.apk" "$BUILD_DIR/aligned.apk"
+echo "[5/6] Zipaligning APK (16 KB .so page alignment)..."
+"$BUILD_TOOLS/zipalign" -f -P 16 4 "$BUILD_DIR/unaligned.apk" "$BUILD_DIR/aligned.apk"
 
 KEYSTORE="$ROOT_DIR/.tools/minharness-debug.keystore"
 if [[ ! -f "$KEYSTORE" ]]; then
@@ -243,6 +283,8 @@ OUT_APK="$DIST_DIR/MinHarness.apk"
   --ks-key-alias minharness \
   --out "$OUT_APK" \
   "$BUILD_DIR/aligned.apk"
+
+"$BUILD_TOOLS/zipalign" -c -P 16 4 "$OUT_APK"
 
 ls -lh "$OUT_APK"
 echo "APK built successfully: $OUT_APK"

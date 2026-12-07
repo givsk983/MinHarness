@@ -221,6 +221,16 @@ pub fn build_tools_with_flags(flags: ToolBuildFlags) -> Vec<ToolDefinition> {
             }),
         ),
         tool(
+            "observe_screen",
+            "Capture a fresh Android screen UI tree snapshot on demand. Use this in lazy/assistant mode before tapping or interacting with the phone screen.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "reason": { "type": "string", "description": "Optional brief reason for inspecting the screen." }
+                }
+            }),
+        ),
+        tool(
             "wait",
             "Wait for page loading, network requests, or animations before re-observing the screen.",
             json!({
@@ -301,7 +311,7 @@ pub fn build_tools_with_flags(flags: ToolBuildFlags) -> Vec<ToolDefinition> {
         ),
         tool(
             "update_todo",
-            "Update the visible multi-step task checklist shown in Android 16 Live Update capsule, floating overlay, and Web UI. Use for 3+ step tasks so the user sees exact progress.",
+            "Update the visible multi-step task checklist shown in Android 16+ Live Update capsule, floating overlay, and Web UI. Use for 3+ step tasks so the user sees exact progress.",
             json!({
                 "type": "object",
                 "properties": {
@@ -770,6 +780,17 @@ pub fn build_tools_with_flags(flags: ToolBuildFlags) -> Vec<ToolDefinition> {
                 "required": ["id"]
             }),
         ));
+        tools.push(tool(
+            "memory_consolidate",
+            "Run maintenance and memory consolidation on the persistent SQLite/FTS5 second-brain store: 'local' deduplicates colliding keys, archives stale 0-hit unpinned Notes (>60 days), and optimizes FTS5; 'llm' also distills up to 40 active non-Device memories into clean merged summaries while archiving superseded ones (all outputs strictly safety-audited).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["local", "llm"], "default": "local" },
+                    "dry_run": { "type": "boolean", "default": false }
+                }
+            }),
+        ));
     }
 
     if profile.include_dev_studio(enable_dev_tools) {
@@ -803,7 +824,7 @@ pub fn build_tools_with_flags(flags: ToolBuildFlags) -> Vec<ToolDefinition> {
                     "app_name": { "type": "string", "description": "Display name of the Android app or LSPosed module." },
                     "package_name": { "type": "string", "description": "Java/Android application package name (e.g. 'com.example.pomodoro')." },
                     "min_sdk": { "type": "integer", "description": "Optional minSdkVersion (default 29)." },
-                    "target_sdk": { "type": "integer", "description": "Optional targetSdkVersion (default 35)." },
+                    "target_sdk": { "type": "integer", "description": "Optional targetSdkVersion (default 35, max 37)." },
                     "template": { "type": "string", "enum": ["app", "lsposed"], "default": "app", "description": "Project template: 'app' (standard Android app) or 'lsposed' (LSPosed/Xposed module with assets/xposed_init & HookEntry)." },
                     "target_packages": { "type": "array", "items": { "type": "string" }, "description": "Optional list of target Android package names for xposedscope when template='lsposed'." },
                     "description": { "type": "string", "description": "Optional module/app description (shown in LSPosed Manager for template='lsposed')." }
@@ -961,7 +982,7 @@ pub fn build_tools_with_flags(flags: ToolBuildFlags) -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "goal": { "type": "string", "description": "Clear, self-contained objective for the subagent." },
-                    "profile": { "type": "string", "enum": ["full", "gui_minimal", "lspilot", "kvm", "dev"] },
+                    "profile": { "type": "string", "enum": ["full", "assistant", "gui_minimal", "lspilot", "kvm", "dev"] },
                     "model": { "type": "string", "description": "Optional child model ID override (defaults to configured subagent_model or parent model)." },
                     "virtual_display": { "type": "boolean", "default": false, "description": "Run the subagent inside a headless VirtualDisplay." },
                     "max_steps": { "type": "integer", "minimum": 1, "maximum": 25, "default": 12 }
@@ -993,6 +1014,143 @@ pub fn build_tools_with_flags(flags: ToolBuildFlags) -> Vec<ToolDefinition> {
                     "arguments_json": { "type": "string", "default": "{}", "description": "JSON object string of arguments for the remote MCP tool." }
                 },
                 "required": ["server_id", "tool_name"]
+            }),
+        ));
+    }
+
+    if profile.include_web_tools() {
+        tools.push(tool(
+            "web_search",
+            "Search the web natively (returns titles, URLs, and snippets without opening a browser). Use this or web_fetch for factual/live web lookups.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search query string." },
+                    "count": { "type": "integer", "minimum": 1, "maximum": 10, "default": 5 }
+                },
+                "required": ["query"]
+            }),
+        ));
+        tools.push(tool(
+            "web_fetch",
+            "Fetch an external HTTP/HTTPS webpage directly and extract clean readable text (HTML stripped; SSRF-protected against private/local IPs; long pages auto-spilled to SpillStore).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Public http:// or https:// URL to fetch." },
+                    "max_chars": { "type": "integer", "minimum": 500, "maximum": 100000, "default": 12000 }
+                },
+                "required": ["url"]
+            }),
+        ));
+    }
+
+    if profile.include_personal_data() {
+        tools.push(tool(
+            "calendar_list_events",
+            "List device calendar events (read-only via CalendarContract.Instances, expanding recurring events). Defaults to [now-1d, now+14d] if start/end omitted.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "start": { "type": "string", "description": "Optional start date/time (RFC3339, YYYY-MM-DD HH:MM:SS, YYYY-MM-DD, or epoch ms)." },
+                    "end": { "type": "string", "description": "Optional end date/time (RFC3339, YYYY-MM-DD HH:MM:SS, YYYY-MM-DD, or epoch ms)." },
+                    "query": { "type": "string", "description": "Optional case-insensitive title/location/description filter." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 30, "default": 20 }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "contacts_search",
+            "Search device contacts by keyword (read-only; empty query forbidden to prevent bulk export; returns minimal name/phone/email fields).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Required non-empty name/phone/email search keyword." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 10, "default": 5 }
+                },
+                "required": ["query"]
+            }),
+        ));
+        tools.push(tool(
+            "local_docs_search",
+            "Search allowlisted local document directories (e.g. /sdcard/Documents, /sdcard/Download, /sdcard/Notes) for readable files matching an optional keyword.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Optional filename or content keyword." },
+                    "subdir": { "type": "string", "description": "Optional subdirectory strictly within configured local_docs_allowlist." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 30, "default": 15 }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "local_docs_read",
+            "Read text from an allowlisted local document (.txt, .md, .json, .csv, .log, .docx, .xlsx, .epub, .pdf), or pass 0-based `page` on a .pdf to visually render that page via Android PdfRenderer.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path inside configured local_docs_allowlist." },
+                    "page": { "type": "integer", "minimum": 0, "description": "Optional 0-based PDF page index to render visually as JPEG when text extraction is insufficient." },
+                    "max_chars": { "type": "integer", "minimum": 500, "maximum": 100000, "default": 24000 }
+                },
+                "required": ["path"]
+            }),
+        ));
+        tools.push(tool(
+            "scheduler_list",
+            "List configured proactive scheduled Cron jobs and zero-token local Sentinel triggers (notification, battery, USB, Wi-Fi).",
+            json!({
+                "type": "object",
+                "properties": {}
+            }),
+        ));
+        tools.push(tool(
+            "scheduler_upsert",
+            "Create or update a persistent Cron routine or zero-token local Sentinel trigger (executes autonomously in background VirtualDisplay or headless Assistant mode with cooldown/quiet-hours/daily-cap/token-budget guardrails).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Optional existing job ID to update; omit to create new." },
+                    "name": { "type": "string", "description": "Short human-readable job title." },
+                    "trigger_type": { "type": "string", "enum": ["cron", "notification", "battery", "usb", "wifi"] },
+                    "cron_expr": { "type": "string", "description": "5-field cron expression (required when trigger_type='cron', e.g. '0 8 * * *')." },
+                    "missed_policy": { "type": "string", "enum": ["skip", "catch_up_once"], "default": "skip" },
+                    "event_rule_json": { "type": "string", "description": "JSON rule string for notification/battery/usb/wifi sentinels (e.g. {\"packages\":[\"com.sankuai.meituan\"],\"keywords\":[\"取件码\"]})." },
+                    "prompt": { "type": "string", "description": "Autonomous task prompt executed when triggered (strictly audited against secrets/destructive commands)." },
+                    "profile": { "type": "string", "enum": ["assistant", "full", "gui_minimal"], "default": "assistant" },
+                    "display_target": { "type": "string", "enum": ["virtual", "none", "main"], "default": "virtual" },
+                    "policy_mode": { "type": "string", "enum": ["observe_only", "safe_gui", "full_auto"], "default": "safe_gui" },
+                    "cooldown_secs": { "type": "integer", "minimum": 10, "default": 300 },
+                    "quiet_hours": { "type": "string", "description": "Optional 'HH:MM-HH:MM' quiet window (e.g. '23:00-07:30')." },
+                    "max_runs_per_day": { "type": "integer", "minimum": 1, "maximum": 200, "default": 10 },
+                    "max_prompt_tokens": { "type": "integer", "minimum": 1000, "default": 40000 },
+                    "approval_timeout_secs": { "type": "integer", "minimum": 15, "maximum": 600, "default": 90 },
+                    "enabled": { "type": "boolean", "default": true }
+                },
+                "required": ["name", "trigger_type", "prompt"]
+            }),
+        ));
+        tools.push(tool(
+            "scheduler_delete",
+            "Delete a persisted scheduled Cron or Sentinel job by id.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" }
+                },
+                "required": ["id"]
+            }),
+        ));
+        tools.push(tool(
+            "scheduler_toggle",
+            "Enable or disable a persisted scheduled Cron or Sentinel job by id.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "enabled": { "type": "boolean" }
+                },
+                "required": ["id", "enabled"]
             }),
         ));
     }
@@ -1109,6 +1267,13 @@ pub fn parse_tool_call(name: &str, raw_args: &str) -> Result<GuiAction> {
             Ok(GuiAction::PressKey { key })
         }
         "wake_screen" => Ok(GuiAction::WakeScreen),
+        "observe_screen" => Ok(GuiAction::ObserveScreen {
+            reason: v
+                .get("reason")
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        }),
         "inspect_screen_visual" => Ok(GuiAction::InspectVisual {
             reason: v
                 .get("reason")
@@ -1560,6 +1725,10 @@ pub fn parse_tool_call(name: &str, raw_args: &str) -> Result<GuiAction> {
         "memory_delete" => Ok(GuiAction::MemoryDelete {
             id: get_str("id")?,
         }),
+        "memory_consolidate" => Ok(GuiAction::MemoryConsolidate {
+            mode: v.get("mode").and_then(|x| x.as_str()).map(String::from),
+            dry_run: v.get("dry_run").and_then(|x| x.as_bool()).unwrap_or(false),
+        }),
         "update_todo" => {
             let arr = v
                 .get("items")
@@ -1649,6 +1818,70 @@ pub fn parse_tool_call(name: &str, raw_args: &str) -> Result<GuiAction> {
                 arguments_json,
             })
         }
+        "web_fetch" => Ok(GuiAction::WebFetch {
+            url: get_str("url")?,
+            max_chars: v.get("max_chars").and_then(|x| x.as_u64()).map(|n| n as usize),
+        }),
+        "web_search" => Ok(GuiAction::WebSearch {
+            query: get_str("query")?,
+            count: get_u32("count"),
+        }),
+        "calendar_list_events" => Ok(GuiAction::CalendarListEvents {
+            start: v.get("start").and_then(|x| x.as_str()).map(String::from),
+            end: v.get("end").and_then(|x| x.as_str()).map(String::from),
+            query: v.get("query").and_then(|x| x.as_str()).map(String::from),
+            limit: v.get("limit").and_then(|x| x.as_u64()).map(|n| n as usize),
+        }),
+        "contacts_search" => Ok(GuiAction::ContactsSearch {
+            query: get_str("query")?,
+            limit: v.get("limit").and_then(|x| x.as_u64()).map(|n| n as usize),
+        }),
+        "local_docs_search" => Ok(GuiAction::LocalDocsSearch {
+            query: v.get("query").and_then(|x| x.as_str()).map(String::from),
+            subdir: v.get("subdir").and_then(|x| x.as_str()).map(String::from),
+            limit: v.get("limit").and_then(|x| x.as_u64()).map(|n| n as usize),
+        }),
+        "local_docs_read" => Ok(GuiAction::LocalDocsRead {
+            path: get_str("path")?,
+            page: get_u32("page"),
+            max_chars: v.get("max_chars").and_then(|x| x.as_u64()).map(|n| n as usize),
+        }),
+        "scheduler_list" => Ok(GuiAction::SchedulerList),
+        "scheduler_upsert" => {
+            let event_rule_json = match v.get("event_rule_json") {
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(other) if !other.is_null() => Some(other.to_string()),
+                _ => v.get("event_rule").and_then(|x| if x.is_null() { None } else { Some(x.to_string()) }),
+            };
+            Ok(GuiAction::SchedulerUpsert {
+                id: v.get("id").and_then(|x| x.as_str()).map(String::from),
+                name: get_str("name")?,
+                trigger_type: get_str("trigger_type")?,
+                cron_expr: v.get("cron_expr").and_then(|x| x.as_str()).map(String::from),
+                missed_policy: v.get("missed_policy").and_then(|x| x.as_str()).map(String::from),
+                event_rule_json,
+                prompt: get_str("prompt")?,
+                profile: v.get("profile").and_then(|x| x.as_str()).map(String::from),
+                display_target: v.get("display_target").and_then(|x| x.as_str()).map(String::from),
+                policy_mode: v.get("policy_mode").and_then(|x| x.as_str()).map(String::from),
+                cooldown_secs: v.get("cooldown_secs").and_then(|x| x.as_u64()),
+                quiet_hours: v.get("quiet_hours").and_then(|x| x.as_str()).map(String::from),
+                max_runs_per_day: get_u32("max_runs_per_day"),
+                max_prompt_tokens: v.get("max_prompt_tokens").and_then(|x| x.as_u64()),
+                approval_timeout_secs: v.get("approval_timeout_secs").and_then(|x| x.as_u64()),
+                enabled: v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true),
+            })
+        }
+        "scheduler_delete" => Ok(GuiAction::SchedulerDelete {
+            id: get_str("id")?,
+        }),
+        "scheduler_toggle" => Ok(GuiAction::SchedulerToggle {
+            id: get_str("id")?,
+            enabled: v
+                .get("enabled")
+                .and_then(|x| x.as_bool())
+                .ok_or_else(|| anyhow!("scheduler_toggle missing bool field 'enabled'"))?,
+        }),
         other => Err(anyhow!("unknown tool '{}'", other)),
     }
 }
@@ -1755,5 +1988,157 @@ mod tests {
         assert!(!child_tools.iter().any(|t| t.function.name == "delegate_subagent"));
         assert!(child_tools.iter().any(|t| t.function.name == "update_todo"));
         assert!(child_tools.iter().any(|t| t.function.name == "mcp_list_tools"));
+    }
+
+    #[test]
+    fn m3_v06_personal_data_tools_respect_profile_and_parse_args() {
+        let full = build_tools_for_profile(HarnessProfile::Full, true, true, true, true, true, true);
+        let asst = build_tools_for_profile(
+            HarnessProfile::Assistant,
+            false,
+            false,
+            true,
+            true,
+            true,
+            true,
+        );
+        let gui = build_tools_for_profile(
+            HarnessProfile::GuiMinimal,
+            true,
+            false,
+            true,
+            true,
+            true,
+            true,
+        );
+
+        for name in [
+            "calendar_list_events",
+            "contacts_search",
+            "local_docs_search",
+            "local_docs_read",
+            "scheduler_list",
+            "scheduler_upsert",
+            "scheduler_delete",
+            "scheduler_toggle",
+        ] {
+            assert!(full.iter().any(|t| t.function.name == name), "full missing {}", name);
+            assert!(asst.iter().any(|t| t.function.name == name), "asst missing {}", name);
+            assert!(!gui.iter().any(|t| t.function.name == name), "gui should omit {}", name);
+        }
+
+        assert!(matches!(
+            parse_tool_call(
+                "calendar_list_events",
+                r#"{"start":"2026-12-01","end":"2026-12-15","query":"standup","limit":10}"#,
+            )
+            .unwrap(),
+            GuiAction::CalendarListEvents { limit: Some(10), .. }
+        ));
+        assert!(matches!(
+            parse_tool_call("contacts_search", r#"{"query":"Alice","limit":5}"#).unwrap(),
+            GuiAction::ContactsSearch { limit: Some(5), .. }
+        ));
+        assert!(matches!(
+            parse_tool_call(
+                "local_docs_search",
+                r#"{"query":"budget","subdir":"/sdcard/Documents"}"#,
+            )
+            .unwrap(),
+            GuiAction::LocalDocsSearch { .. }
+        ));
+        assert!(matches!(
+            parse_tool_call(
+                "local_docs_read",
+                r#"{"path":"/sdcard/Documents/report.pdf","page":2,"max_chars":4000}"#,
+            )
+            .unwrap(),
+            GuiAction::LocalDocsRead {
+                page: Some(2),
+                max_chars: Some(4000),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_tool_call("scheduler_list", "{}").unwrap(),
+            GuiAction::SchedulerList
+        ));
+        assert!(matches!(
+            parse_tool_call(
+                "scheduler_upsert",
+                r#"{"name":"Pickup","trigger_type":"notification","event_rule":{"keywords":["取件码"]},"prompt":"Check pickup","cooldown_secs":120}"#,
+            )
+            .unwrap(),
+            GuiAction::SchedulerUpsert {
+                cooldown_secs: Some(120),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_tool_call("scheduler_toggle", r#"{"id":"j1","enabled":false}"#).unwrap(),
+            GuiAction::SchedulerToggle { enabled: false, .. }
+        ));
+        assert!(matches!(
+            parse_tool_call("scheduler_delete", r#"{"id":"j1"}"#).unwrap(),
+            GuiAction::SchedulerDelete { .. }
+        ));
+    }
+
+    #[test]
+    fn m6_personal_data_and_scheduler_tool_validation_errors() {
+        assert!(parse_tool_call("contacts_search", "{}").is_err());
+        assert!(parse_tool_call("local_docs_read", "{}").is_err());
+        assert!(parse_tool_call("scheduler_toggle", r#"{"id":"j1"}"#).is_err());
+        assert!(parse_tool_call("scheduler_delete", "{}").is_err());
+        assert!(parse_tool_call(
+            "scheduler_upsert",
+            r#"{"name":"Job","trigger_type":"cron"}"#,
+        )
+        .is_err());
+        assert!(parse_tool_call("nonexistent_tool", "{}").is_err());
+    }
+
+    #[test]
+    fn m6_scheduler_upsert_accepts_string_and_object_event_rule_json() {
+        let with_str = parse_tool_call(
+            "scheduler_upsert",
+            r#"{"name":"USB Watch","trigger_type":"usb","event_rule_json":"{\"usb_action\":\"add\"}","prompt":"Inspect USB"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            with_str,
+            GuiAction::SchedulerUpsert {
+                event_rule_json: Some(ref s),
+                enabled: true,
+                ..
+            } if s.contains("usb_action")
+        ));
+
+        let with_obj = parse_tool_call(
+            "scheduler_upsert",
+            r#"{"name":"Bat Watch","trigger_type":"battery","event_rule":{"battery_below":15},"prompt":"Enable saver","enabled":false}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            with_obj,
+            GuiAction::SchedulerUpsert {
+                event_rule_json: Some(ref s),
+                enabled: false,
+                ..
+            } if s.contains("battery_below")
+        ));
+
+        let mem_cons = parse_tool_call(
+            "memory_consolidate",
+            r#"{"mode":"maintain","dry_run":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            mem_cons,
+            GuiAction::MemoryConsolidate {
+                dry_run: true,
+                ..
+            }
+        ));
     }
 }

@@ -387,6 +387,79 @@ impl DeviceBridgeClient {
             .context("invalid base64 image from camera_capture")?;
         Ok((bytes, mime, width, height))
     }
+
+    pub async fn calendar_list_events(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<Value> {
+        let mut req = json!({
+            "op": "calendar_list_events",
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "limit": limit.clamp(1, 30)
+        });
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            req["query"] = json!(q);
+        }
+        self.call(req, 6000).await
+    }
+
+    pub async fn contacts_search(&self, query: &str, limit: usize) -> Result<Value> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Err(anyhow!(
+                "contacts_search requires a non-empty query; full contacts export is forbidden"
+            ));
+        }
+        self.call(
+            json!({
+                "op": "contacts_search",
+                "query": q,
+                "limit": limit.clamp(1, 10)
+            }),
+            6000,
+        )
+        .await
+    }
+
+    pub async fn pdf_render_page(
+        &self,
+        file_path: &str,
+        page_index: u32,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<(Vec<u8>, String, u32, u32)> {
+        let v = self
+            .call(
+                json!({
+                    "op": "pdf_render_page",
+                    "file_path": file_path,
+                    "page_index": page_index,
+                    "max_width": max_width,
+                    "quality": quality
+                }),
+                10000,
+            )
+            .await?;
+        let b64 = v
+            .get("b64")
+            .and_then(|s| s.as_str())
+            .ok_or_else(|| anyhow!("missing b64 in pdf_render_page"))?;
+        let mime = v
+            .get("mime")
+            .and_then(|s| s.as_str())
+            .unwrap_or("image/jpeg")
+            .to_string();
+        let width = v.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let height = v.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .context("invalid base64 image from pdf_render_page")?;
+        Ok((bytes, mime, width, height))
+    }
 }
 
 fn parse_vdisplay_info(v: &Value) -> Result<VirtualDisplayInfo> {

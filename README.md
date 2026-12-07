@@ -2,10 +2,10 @@
 
 # MinHarness
 
-Lightweight Rust AI GUI & Root/KernelSU Automation Harness for Rooted Android (Android 11–16 / KernelSU), inspired by DeepSeek Harness (`dsh`).
+Lightweight Rust AI GUI & Root/KernelSU Automation Harness for Rooted Android (Android 11–17 / KernelSU), inspired by DeepSeek Harness (`dsh`).
 
 [![Release](https://img.shields.io/github/v/release/givsk983/MinHarness?style=flat-square&label=Release)](https://github.com/givsk983/MinHarness/releases/latest)
-[![Android](https://img.shields.io/badge/Android-11--16%20%7C%20Root%20%2F%20KernelSU-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/givsk983/MinHarness/releases/latest)
+[![Android](https://img.shields.io/badge/Android-11--17%20%7C%20Root%20%2F%20KernelSU-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/givsk983/MinHarness/releases/latest)
 [![Rust](https://img.shields.io/badge/Engine-Rust-DEA584?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![Telegram](https://img.shields.io/badge/Telegram-Channel-26A5E4?style=flat-square&logo=telegram&logoColor=white)](https://t.me/mbazhuan)
 
@@ -15,12 +15,23 @@ Lightweight Rust AI GUI & Root/KernelSU Automation Harness for Rooted Android (A
 
 ## Highlights
 
-- **Scenario Profiles, Spill Storage & Prefix-Cache-Safe Checkpoint Compaction**:
-  - 5 scenario profiles (`full`, `gui_minimal`, `lspilot`, `kvm`, `dev`) dynamically prune exposed tool schemas and system prompt sections (`gui_minimal` saves ~58% step-1 prompt tokens in on-device benchmarks).
-  - Oversized system, forensics, and reverse-engineering outputs automatically spill to session disk (`spills/spill_*.txt`) with `read_spilled_output` slice/keyword retrieval; per-step `checkpoints.jsonl` powers `sessions fork` branching and `/compact` (`llm_checkpoint` with deterministic fallback) without invalidating KV prefix cache.
-- **Persistent Device & App Memory ("手机小本本") + Interactive Task UX**:
-  - Atomic `MemoryStore` (`memory_save` / `memory_search` / `memory_delete`, CLI `memory`, `/api/memories`) injects task-matched hardware/app notes into the turn preamble while keeping `messages[0]` immutable, guarded against poisoning by `mh_policy::audit_persisted_text`.
-  - Live `update_todo` checklist (rendered inline in Android App & Web UI and synced to Android 16 Live Updates progress), `ask_user(options)` quick-reply chips, session-scoped approval (`allow_session_scope` / one-turn same-scope allow), and `done(action_cards)` follow-up pills.
+- **Lazy-Observe `assistant` Profile, Mid-Run Steering & True Dual-Display Concurrency**:
+  - 6 scenario profiles (`full`, `assistant`, `gui_minimal`, `lspilot`, `kvm`, `dev`) plus `observe_mode` (`auto | always | lazy`) and on-demand `observe_screen`: pure Q&A, web, memory, and personal-data turns skip initial screen capture for instant low-token responses while keeping full Root/GUI tools reachable on demand.
+  - Real-time mid-run steering (`POST /api/tasks/:session_id/steer`, `HarnessEvent::UserSteered`) lets you inject corrections from the chat box, Floating Overlay, or Web UI without aborting the running task.
+  - Parameterized `DisplayTarget::{Main, Virtual(u32)}` and 4-lane hardware locks (`main_display_lock`, `virtual_display_lock`, `clipboard_lock`, `kvm_lock`) unlock simultaneous **Main Display GUI + Background VirtualDisplay GUI + N Chat/Web/Memory/MCP sessions**, complete with foreground same-package collision protection.
+- **SQLite + FTS5 Second-Brain Memory (`MemoryStore`) & Prefix-Cache-Safe Compaction**:
+  - Upgraded to WAL-mode `memory.db` with automatic atomic migration from legacy `memories.json`, bilingual English/Chinese FTS5 search (`unicode61` + CJK n-grams), frequency (`hit_count`) and exponential time-decay ranking, local `maintain` cleanup, and LLM-assisted `memory_consolidate` — keeping `messages[0]` immutable and guarded by `mh_policy::audit_persisted_text`.
+  - Oversized system, forensics, and reverse-engineering outputs spill to session disk (`spills/spill_*.txt`) with `read_spilled_output` slice/keyword retrieval; per-step `checkpoints.jsonl` powers `sessions fork` branching and `/compact` (`llm_checkpoint` with deterministic fallback).
+- **Native Web Search/Fetch, Privacy Guardrails & Sandboxed Personal Data Tools**:
+  - Built-in `web_fetch` (HTML-to-text with `SpillStore` overflow) and `web_search` (Tavily / Brave / SearXNG / keyless DuckDuckGo fallback), strictly hardened in `mh-policy` against SSRF across loopback, private IPv4/IPv6 ranges, DNS resolutions, and HTTP redirects.
+  - Privacy guardrails block UI-tree/screenshot uploads (and notification sentinel forwarding) on `privacy_blocked_packages` (password managers, 2FA authenticators, banking apps) and support optional `redact_pii_before_llm` redaction for API keys, Bearer tokens, SMS OTP codes, card numbers, and ID numbers.
+  - Read-only structured personal data tools: `calendar_list_events` (recurring `CalendarContract.Instances` expansion), keyword-only `contacts_search`, and `local_docs_search` / `local_docs_read` (pure-Rust `.docx`/`.xlsx`/`.epub` extraction, native `PdfRenderer` PDF page rendering, and canonicalized allowlist sandboxing).
+- **Persistent Scheduler & Zero-Token Local Sentinels (`mh-scheduler`)**:
+  - SQLite-backed 5-field Cron scheduler (`scheduler.db`, Linux `timerfd` `CLOCK_BOOTTIME_ALARM` Deep Doze wakeup + Android `AlarmManager` fallback) and 4 zero-token local sentinels (**Notification** with anti-self-loop & privacy blacklist filtering, **Battery/Thermal**, **USB uevent**, and **Wi-Fi SSID**), executing autonomously inside a background `VirtualDisplay` under cooldown, quiet-hours, daily run-cap, and token-budget guardrails (`scheduler_*` tools + `SchedulerSheet`).
+- **Multimodal Attachments, System-Level Android Entries & Floating Voice/Screen Overlay**:
+  - Streamlined `+` composer menu (`Camera` / `Photo` / `File`) attaches images (`MessageContent::Parts`) and text/code/logs (`SpillStore`) with automatic `vision_model` fallback when the primary model lacks vision.
+  - System-wide zero-friction entry points: Android `ACTION_SEND` / `ACTION_SEND_MULTIPLE` & `ACTION_PROCESS_TEXT` (`ShareIntentRouter`), Quick Settings `QuickAskTileService`, and an upgraded Floating Capsule / Dynamic Island featuring hold-to-speak (`SpeechRecognizer`) and one-tap **Ask Current Screen** with automatic overlay hiding.
+  - Live `update_todo` checklist (synced to Android 16+ Live Updates chips), `ask_user(options)` quick-reply chips, session-scoped approval (`allow_session_scope`), and `done(action_cards)` follow-up pills.
 - **Background Jobs, Subagent Delegation & External MCP Client Fleet**:
   - Async `JobManager` (`job_start` / `job_status` / `job_cancel`, `/api/jobs`), bounded `delegate_subagent` (supporting `profile`, `subagent_model`, and `virtual_display`), and external HTTP/SSE JSON-RPC 2.0 `McpClientStore` (`mcp_list_tools` / `mcp_call_tool`, CLI `mcp-clients`, `/api/mcp/clients`).
 - **LSPilot · Root AI Reverse Analysis & Dynamic Hook Co-Pilot**:
@@ -43,17 +54,18 @@ Lightweight Rust AI GUI & Root/KernelSU Automation Harness for Rooted Android (A
 - **Self-Cultivating Skill System (`mh-core` Skill Workshop) & Smart HITL Safety (`mh-policy`)**:
   - Standard `SKILL.md` + `meta.json` + immutable version history (`history/vN.md`), cultivating skills from real trajectories, one-sentence AI bootstrap, practice mode + coaching critiques, or manual authoring, with XP progression (`Lv.1`–`Lv.4`) and prompt-injection auditing.
   - Quote-aware static Shell analyzer (`Low` read-only vs `High`/`Critical` mutating/Root) with collapsible command previews across Android App, Web UI, and touch-passthrough Floating Overlay.
-- **All-in-One Native Android APK (`MinHarness.apk`) + Android 16 Live Updates**:
-  - Bundles the stripped ARM64 Rust daemon (`libminharness.so`), auto-detects KernelSU global mount namespace (`su -M`) for full `/data/data` visibility, seamlessly restarts on upgrade, and ships dark/light Chat UI, Android 16 (`API 36`) `LiveUpdateNotifier`, Floating Overlay, AI-First LSPilot/KVM sheets, and Web Console.
+- **All-in-One Native Android APK (`MinHarness.apk`) + Android 16+ Live Updates**:
+  - Bundles the 16 KB page-aligned stripped ARM64 Rust daemon (`libminharness.so`), targets Android 17 (`API 37`), auto-detects KernelSU global mount namespace (`su -M`) for full `/data/data` visibility, seamlessly restarts on upgrade, and ships dark/light Chat UI, Android 16+ (`API 36–37`) `LiveUpdateNotifier`, Floating Overlay, AI-First LSPilot/KVM sheets, and Web Console.
 
 ## Architecture
 
-- **`crates/mh-android`**: Dual-transport Android backend (`adb` / `local`), persistent `DeviceBridge` RPC client (including VirtualDisplay & multi-display UiAutomation), `quick-xml` UI tree pruner, pure-Rust DEX/ARSC analyzer (`dex_analyzer.rs`), `LSPilot` (`pilot.rs`), `L3 Physical AI KVM` (`usb_kvm.rs`), on-device Method A builder (`dev_builder.rs`), Root/KSU & forensics probes, and `AsyncFd` hardware kill switch.
-- **`crates/mh-policy`**: 3-tier safety engine (`observe_only` / `safe_gui` / `full_auto`), 4-tier risk classification (`low` / `medium` / `high` / `critical`), quote-aware read-only shell analyzer, anti-bypass & Skill/Memory persistence auditing, sensitive URI/element/package interception (including LSPilot, KVM & external MCP gating), and HITL gating.
+- **`crates/mh-android`**: Dual-transport Android backend (`adb` / `local`, parameterized `DisplayTarget`), persistent `DeviceBridge` RPC client (including VirtualDisplay, multi-display UiAutomation, and calendar/contacts/PDF `PersonalDataBridge`), `quick-xml` UI tree pruner, pure-Rust DEX/ARSC & sandboxed `local_docs` analyzer, `LSPilot` (`pilot`), `L3 Physical AI KVM` (`kvm`), on-device Method A builder (`dev`), Root/KSU & forensics probes, and `AsyncFd` hardware kill switch.
+- **`crates/mh-policy`**: 3-tier safety engine (`observe_only` / `safe_gui` / `full_auto`), 4-tier risk classification (`low` / `medium` / `high` / `critical`), quote-aware read-only shell analyzer, SSRF validator, privacy package guard & PII redactor, anti-bypass & Skill/Memory/Scheduler persistence auditing, personal-data & sensitive UI interception, and HITL gating.
 - **`crates/mh-model`**: Multi-protocol AI engine (`rustls`, zero OpenSSL) supporting `openai_chat`, `openai_responses`, `codex_oauth`, `anthropic`, and `gemini`, with SSE streaming, vision, `sanitize_tool_call_history`, exponential backoff retry, OAuth renewal, and remote model discovery.
-- **`crates/mh-core`**: Multi-turn Agent Loop (with `HarnessProfile` pruning, `SpillStore` disk spilling, prefix-cache-safe `compaction.rs`, `MemoryStore`, `JobManager`, bounded `delegate_subagent`, `McpClientStore`, automatic VirtualDisplay routing, LSPilot/KVM tools, and atomic sibling `tool_result` recovery), `SkillStore` & `SkillCultivator`, cycle/stuck escalation, `ApprovalBroker` (with session-scope grants), and atomic JSONL `TrajectoryStore` (with `checkpoints.jsonl` & `fork_session`).
-- **`crates/mh-daemon`**: Single-binary CLI + authenticated Axum HTTP/SSE/WebSocket daemon with `validate_server_bind`, standard JSON-RPC 2.0 MCP Server (`12` tools over HTTP `/mcp` & `stdio`), Memory / Jobs / Fork / Compact / MCP Client REST endpoints, and embedded Web UI (including LSPilot, KVM, Memory & MCP Client modals).
-- **`android-app/`**: Pure Android SDK (zero Gradle/Maven bloat) native app + `DeviceBridge` + `PilotHookEntry`/`PilotBridge`/`PilotShimDex` + `CameraCaptureHelper` + `UiSheets` + `su -M` `DaemonManager` + `FloatingControlService` (Todo progress, `options` chips, session-scope approval & `action_cards`) + Android 16 `LiveUpdateNotifier`.
+- **`crates/mh-core`**: Multi-turn Agent Loop (with `HarnessProfile` pruning, `ObserveMode`, mid-run steering, `DeviceResourceLocks`, `SpillStore`, prefix-cache-safe `compaction.rs`, SQLite + FTS5 `MemoryStore`, `web_tools`, `JobManager`, bounded `delegate_subagent`, `McpClientStore`, automatic VirtualDisplay routing, LSPilot/KVM/personal-data/scheduler tools, and atomic sibling `tool_result` recovery), `SkillStore` & `SkillCultivator`, `ApprovalBroker` (with session-scope grants), and atomic JSONL `TrajectoryStore` (`checkpoints.jsonl` & `fork_session`).
+- **`crates/mh-scheduler`**: SQLite-backed persistent 5-field Cron scheduler (`cron.rs`), zero-token local sentinel evaluator (`sentinel.rs`: Notification, Battery/Thermal, USB uevent, Wi-Fi), and Linux `timerfd` / `NETLINK_KOBJECT_UEVENT` wakeup monitors (`wakeup.rs`) with cooldown, quiet-hours, and budget guardrails.
+- **`crates/mh-daemon`**: Single-binary CLI + authenticated Axum HTTP/SSE/WebSocket daemon with `validate_server_bind`, standard JSON-RPC 2.0 MCP Server (`12` tools over HTTP `/mcp` & `stdio`), concurrent task/steering/scheduler/sentinel/memory/jobs/fork/compact/MCP client REST endpoints, background `scheduler_runner`, and embedded Web UI.
+- **`android-app/`**: Pure Android SDK (zero Gradle/Maven bloat) native app + `DeviceBridge` + `PersonalDataBridge` + `ShareIntentRouter` + `QuickAskTileService` + `MinHarnessNotificationListener` + `SentinelMonitor` + `SchedulerTickReceiver` + `SchedulerSheet` + `ComposerController` + `AttachmentHelper` + `AssistantTurnView` + `PilotHookEntry`/`PilotBridge`/`PilotShimDex` + `CameraCaptureHelper` + `UiSheets` + `su -M` `DaemonManager` + `FloatingControlService` + Android 16+ `LiveUpdateNotifier`.
 
 ## Quick Start
 

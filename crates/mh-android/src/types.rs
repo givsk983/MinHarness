@@ -1,6 +1,35 @@
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayTarget {
+    #[default]
+    Main,
+    Virtual(u32),
+}
+
+impl DisplayTarget {
+    pub fn display_id(self) -> u32 {
+        match self {
+            Self::Main => 0,
+            Self::Virtual(id) => id,
+        }
+    }
+
+    pub fn is_virtual(self) -> bool {
+        matches!(self, Self::Virtual(id) if id > 0)
+    }
+
+    pub fn from_display_id(display_id: u32) -> Self {
+        if display_id > 0 {
+            Self::Virtual(display_id)
+        } else {
+            Self::Main
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScreenSize {
     pub width: u32,
@@ -167,6 +196,42 @@ impl UiSnapshot {
         }
     }
 
+    pub fn empty_unobserved() -> Self {
+        Self {
+            foreground_package: "unobserved".to_string(),
+            foreground_activity: String::new(),
+            screen: ScreenSize::default(),
+            display_id: 0,
+            rotation: 0,
+            screen_on: true,
+            screen_locked: false,
+            keyboard_visible: false,
+            nodes: Vec::new(),
+            state_hash: "unobserved".to_string(),
+            capture_ms: 0,
+            screenshot_png: None,
+            screenshot_mime: None,
+        }
+    }
+
+    pub fn privacy_blocked(package: &str) -> Self {
+        Self {
+            foreground_package: package.to_string(),
+            foreground_activity: "[PRIVACY_BLOCKED]".to_string(),
+            screen: ScreenSize::default(),
+            display_id: 0,
+            rotation: 0,
+            screen_on: true,
+            screen_locked: false,
+            keyboard_visible: false,
+            nodes: Vec::new(),
+            state_hash: format!("privacy_blocked:{}", package),
+            capture_ms: 0,
+            screenshot_png: None,
+            screenshot_mime: None,
+        }
+    }
+
     pub fn screenshot_mime_type(&self) -> &str {
         self.screenshot_mime.as_deref().unwrap_or("image/png")
     }
@@ -223,6 +288,12 @@ impl UiSnapshot {
 
     /// Render a token-efficient structured text representation optimized for LLM reasoning.
     pub fn to_llm_text(&self) -> String {
+        if self.state_hash.starts_with("privacy_blocked:") {
+            return format!(
+                "[Privacy Guard Active] App '{}' is in `privacy_blocked_packages`. Screen UI hierarchy and screenshots are blocked from leaving this device. Ask the user directly or switch away from this protected app.",
+                self.foreground_package
+            );
+        }
         let mut out = String::with_capacity(self.nodes.len() * 72 + 200);
         let ime = if self.keyboard_visible {
             "visible"
@@ -431,6 +502,10 @@ pub enum GuiAction {
         key: AndroidKey,
     },
     WakeScreen,
+    ObserveScreen {
+        #[serde(default)]
+        reason: Option<String>,
+    },
     InspectVisual {
         #[serde(default)]
         reason: String,
@@ -451,6 +526,16 @@ pub enum GuiAction {
         reason: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         options: Vec<String>,
+    },
+    WebFetch {
+        url: String,
+        #[serde(default)]
+        max_chars: Option<usize>,
+    },
+    WebSearch {
+        query: String,
+        #[serde(default)]
+        count: Option<u32>,
     },
     Done {
         summary: String,
@@ -765,6 +850,81 @@ pub enum GuiAction {
     MemoryDelete {
         id: String,
     },
+    MemoryConsolidate {
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    CalendarListEvents {
+        #[serde(default)]
+        start: Option<String>,
+        #[serde(default)]
+        end: Option<String>,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    ContactsSearch {
+        query: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    LocalDocsSearch {
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        subdir: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    LocalDocsRead {
+        path: String,
+        #[serde(default)]
+        page: Option<u32>,
+        #[serde(default)]
+        max_chars: Option<usize>,
+    },
+    SchedulerList,
+    SchedulerUpsert {
+        #[serde(default)]
+        id: Option<String>,
+        name: String,
+        trigger_type: String,
+        #[serde(default)]
+        cron_expr: Option<String>,
+        #[serde(default)]
+        missed_policy: Option<String>,
+        #[serde(default)]
+        event_rule_json: Option<String>,
+        prompt: String,
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        display_target: Option<String>,
+        #[serde(default)]
+        policy_mode: Option<String>,
+        #[serde(default)]
+        cooldown_secs: Option<u64>,
+        #[serde(default)]
+        quiet_hours: Option<String>,
+        #[serde(default)]
+        max_runs_per_day: Option<u32>,
+        #[serde(default)]
+        max_prompt_tokens: Option<u64>,
+        #[serde(default)]
+        approval_timeout_secs: Option<u64>,
+        #[serde(default = "default_true_bool")]
+        enabled: bool,
+    },
+    SchedulerDelete {
+        id: String,
+    },
+    SchedulerToggle {
+        id: String,
+        enabled: bool,
+    },
     UpdateTodo {
         items: Vec<TodoItem>,
     },
@@ -865,6 +1025,10 @@ fn default_memory_category() -> String {
     "note".to_string()
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
 impl GuiAction {
     /// Returns true for non-GUI system/root tools that do not mutate the screen hierarchy,
     /// so the agent loop can skip settle sleep & UI dump and avoid false stuck-GUI warnings.
@@ -911,6 +1075,15 @@ impl GuiAction {
                 | GuiAction::MemorySave { .. }
                 | GuiAction::MemorySearch { .. }
                 | GuiAction::MemoryDelete { .. }
+                | GuiAction::MemoryConsolidate { .. }
+                | GuiAction::CalendarListEvents { .. }
+                | GuiAction::ContactsSearch { .. }
+                | GuiAction::LocalDocsSearch { .. }
+                | GuiAction::LocalDocsRead { .. }
+                | GuiAction::SchedulerList
+                | GuiAction::SchedulerUpsert { .. }
+                | GuiAction::SchedulerDelete { .. }
+                | GuiAction::SchedulerToggle { .. }
                 | GuiAction::UpdateTodo { .. }
                 | GuiAction::JobStart { .. }
                 | GuiAction::JobStatus { .. }
@@ -918,6 +1091,8 @@ impl GuiAction {
                 | GuiAction::DelegateSubagent { .. }
                 | GuiAction::McpListTools { .. }
                 | GuiAction::McpCallTool { .. }
+                | GuiAction::WebFetch { .. }
+                | GuiAction::WebSearch { .. }
         )
     }
 
@@ -987,6 +1162,7 @@ impl GuiAction {
             GuiAction::TypeText { text, .. } => format!("type:{}", text.len()),
             GuiAction::PressKey { key } => format!("key:{:?}", key),
             GuiAction::Wait { .. } => "wait".to_string(),
+            GuiAction::ObserveScreen { .. } => "observe_screen".to_string(),
             GuiAction::InspectVisual { .. } => "visual".to_string(),
             GuiAction::WakeScreen => "wake".to_string(),
             GuiAction::ReadNotifications { .. } => "notifs".to_string(),
@@ -1079,6 +1255,31 @@ impl GuiAction {
                 query, category, ..
             } => format!("memory:search:{:?}:{:?}", category, query),
             GuiAction::MemoryDelete { id } => format!("memory:delete:{}", id),
+            GuiAction::MemoryConsolidate { mode, dry_run } => format!(
+                "memory:consolidate:{}:{}",
+                mode.as_deref().unwrap_or("local"),
+                dry_run
+            ),
+            GuiAction::CalendarListEvents {
+                start, end, query, ..
+            } => format!("personal:calendar:{:?}:{:?}:{:?}", start, end, query),
+            GuiAction::ContactsSearch { query, .. } => {
+                format!("personal:contacts:{}", query.trim().len())
+            }
+            GuiAction::LocalDocsSearch { query, subdir, .. } => {
+                format!("personal:docs_search:{:?}:{:?}", subdir, query)
+            }
+            GuiAction::LocalDocsRead { path, page, .. } => {
+                format!("personal:docs_read:{}:{:?}", path.trim(), page)
+            }
+            GuiAction::SchedulerList => "scheduler:list".to_string(),
+            GuiAction::SchedulerUpsert {
+                name, trigger_type, ..
+            } => format!("scheduler:upsert:{}:{}", trigger_type, name.trim()),
+            GuiAction::SchedulerDelete { id } => format!("scheduler:delete:{}", id.trim()),
+            GuiAction::SchedulerToggle { id, enabled } => {
+                format!("scheduler:toggle:{}:{}", id.trim(), enabled)
+            }
             GuiAction::UpdateTodo { items } => format!("todo:update:{}", items.len()),
             GuiAction::JobStart { kind, label, .. } => format!("job:start:{}:{:?}", kind, label),
             GuiAction::JobStatus { job_id, .. } => format!("job:status:{:?}", job_id),
@@ -1096,6 +1297,8 @@ impl GuiAction {
                 ..
             } => format!("mcp:call:{}:{}", server_id, tool_name),
             GuiAction::AskUser { .. } => "ask_user".to_string(),
+            GuiAction::WebFetch { url, .. } => format!("web:fetch:{}", url),
+            GuiAction::WebSearch { query, .. } => format!("web:search:{}", query),
             GuiAction::Done { .. } => "done".to_string(),
             GuiAction::Fail { .. } => "fail".to_string(),
         }

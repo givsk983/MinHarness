@@ -5,19 +5,19 @@ import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ObjectAnimator;
 import android.app.Activity;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.provider.MediaStore;
 import android.provider.Settings;
-import android.text.Editable;
 import android.text.TextUtils;
-import android.text.TextWatcher;
 import android.util.Base64;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -26,7 +26,6 @@ import android.view.WindowInsets;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -46,12 +45,23 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
     private static final int REQ_OVERLAY = 2001;
     private static final int REQ_NOTIF = 2002;
+    private static final int REQ_LOCAL_NETWORK = 2003;
+    private static final int REQ_PICK_ATTACHMENT = 2004;
+    private static final int REQ_AUDIO = 2005;
+    private static final int REQ_CAMERA_ATTACH_PERM = 2006;
+    private static final int REQ_CAPTURE_PHOTO = 2007;
+    private static final int REQ_PICK_IMAGE = 2008;
+    private static final String PERM_ACCESS_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK";
+    public static final String ACTION_QUICK_ASK = "com.minharness.app.ACTION_QUICK_ASK";
+    public static final String EXTRA_QUICK_ASK = "extra_quick_ask";
+    public static final String EXTRA_REQUEST_AUDIO_PERM = "extra_request_audio_perm";
 
     private final ExecutorService io = Executors.newFixedThreadPool(4);
     private final List<Bitmap> trackedBitmaps = new ArrayList<>();
     private final HashSet<String> appliedEventKeys = new HashSet<>();
 
     // Top bar
+    private View topBar;
     private View statusDot;
     private TextView modelPillText;
     private ImageView overlayHeaderIcon;
@@ -59,19 +69,15 @@ public class MainActivity extends Activity {
     // Main content layers
     private ScrollView welcomeScroll;
     private LinearLayout welcomeLayer;
+    private TextView welcomeGreetingTitle;
+    private TextView welcomeGreetingSub;
     private TextView deviceSubtext;
     private ScrollView chatScroll;
     private LinearLayout chatContainer;
 
     // Bottom composer pill
-    private EditText composerInput;
-    private TextView modeChip;
-    private TextView thinkingChip;
-    private TextView skillChip;
-    private TextView kvmChip;
-    private TextView overlayChip;
-    private FrameLayout sendBtnCircle;
-    private ImageView sendBtnIcon;
+    private ComposerController composer;
+    private Uri pendingCameraUri = null;
 
     // Persistent top USB-C KVM safety banner
     private LinearLayout kvmActiveBanner;
@@ -91,6 +97,40 @@ public class MainActivity extends Activity {
     // Active turn state
     private AssistantTurnView activeTurn;
     private AssistantTurnView lastPausedTurn = null;
+    private final AssistantTurnView.Host turnHost = new AssistantTurnView.Host() {
+        @Override
+        public void scrollToBottom(boolean delayed) {
+            MainActivity.this.scrollToBottom();
+            if (delayed) {
+                chatScroll.postDelayed(() -> chatScroll.fullScroll(View.FOCUS_DOWN), 80);
+            }
+        }
+
+        @Override
+        public boolean isTaskRunning() {
+            return taskRunning;
+        }
+
+        @Override
+        public void onToast(String msg) {
+            toast(msg);
+        }
+
+        @Override
+        public void onSendActionCardPrompt(String prompt) {
+            sendTask(prompt);
+        }
+
+        @Override
+        public void onContinuePausedSession(String sessionId, Integer overrideMaxSteps) {
+            continuePausedSession(sessionId, overrideMaxSteps);
+        }
+
+        @Override
+        public void onOpenSkillCultivate(String sessionId) {
+            openSkillCultivate(sessionId);
+        }
+    };
     private boolean activeTurnHasEvents = false;
     private volatile boolean initialBootDone = false;
     private volatile boolean taskLaunchInFlight = false;
@@ -123,6 +163,7 @@ public class MainActivity extends Activity {
     private JSONArray cachedProviders = new JSONArray();
     private String cachedCodexAuthPath = "";
     private JSONArray cachedSkills = new JSONArray();
+    private int greetingSeed = new java.util.Random().nextInt(100000);
     private String selectedSkillId = null;
     private String selectedSkillName = null;
 
@@ -145,10 +186,92 @@ public class MainActivity extends Activity {
         Theme.applySystemBars(getWindow(), false);
         refreshModelModePills();
         requestNotifPermissionIfNeeded();
+        SentinelMonitor.start(getApplicationContext());
         bootDaemonAndConnect();
         if (savedInstanceState != null && activeSessionId != null && !activeSessionId.isEmpty()) {
             final String restoreSid = activeSessionId;
             chatScroll.postDelayed(() -> replaySessionInChat(restoreSid), 350);
+        }
+        handleIncomingIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIncomingIntent(intent);
+    }
+
+    private void handleIncomingIntent(Intent intent) {
+        if (intent == null) return;
+        if (intent.getBooleanExtra(EXTRA_REQUEST_AUDIO_PERM, false)) {
+            intent.removeExtra(EXTRA_REQUEST_AUDIO_PERM);
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_AUDIO);
+            }
+            return;
+        }
+        if (ACTION_QUICK_ASK.equals(intent.getAction()) || intent.getBooleanExtra(EXTRA_QUICK_ASK, false)) {
+            intent.removeExtra(EXTRA_QUICK_ASK);
+            if (composer != null) {
+                composer.focusInput();
+            }
+            return;
+        }
+        if (ShareIntentRouter.isShareOrProcessIntent(intent)) {
+            ShareIntentRouter.handleIncoming(this, intent, io, new ShareIntentRouter.Callbacks() {
+                @Override
+                public void onRunShareTask(String prompt, JSONArray attachments, boolean preferAssistantProfile) {
+                    if (taskRunning) {
+                        toast("已有任务运行中，内容已填入输入框可供插话或稍后发送");
+                        if (composer != null) {
+                            composer.setInputText(prompt);
+                        }
+                        return;
+                    }
+                    String prof = preferAssistantProfile ? "assistant" : null;
+                    String obs = preferAssistantProfile ? "lazy" : null;
+                    sendTaskWithPractice(prompt, null, null, attachments, prof, obs);
+                }
+
+                @Override
+                public void onFillComposer(String text, JSONArray attachments) {
+                    if (composer != null) {
+                        if (text != null && !text.isEmpty()) {
+                            composer.setInputText(text);
+                        }
+                        if (attachments != null) {
+                            for (int i = 0; i < attachments.length(); i++) {
+                                composer.addAttachment(attachments.optJSONObject(i));
+                            }
+                        }
+                        composer.focusInput();
+                    }
+                }
+
+                @Override
+                public void onToast(String msg) {
+                    toast(msg);
+                }
+            });
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_AUDIO) {
+            boolean granted = grantResults != null && grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            toast(granted ? "已授予麦克风权限，可长按悬浮窗说话按钮输入" : "未授予麦克风权限，语音输入不可用");
+        } else if (requestCode == REQ_CAMERA_ATTACH_PERM) {
+            boolean granted = grantResults != null && grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (granted) {
+                launchCameraCapture();
+            } else {
+                toast("未授予相机权限，无法拍照");
+            }
         }
     }
 
@@ -172,6 +295,9 @@ public class MainActivity extends Activity {
         super.onResume();
         isInForeground = true;
         syncOverlayIndicators();
+        if (welcomeScroll != null && welcomeScroll.getVisibility() == View.VISIBLE) {
+            refreshHomeGreeting();
+        }
         if (initialBootDone) {
             HarnessEventHub.ensureHealthy();
             io.execute(this::syncDaemonState);
@@ -222,6 +348,170 @@ public class MainActivity extends Activity {
             } else {
                 toast("未授予悬浮窗权限");
             }
+        } else if (requestCode == REQ_CAPTURE_PHOTO) {
+            final Uri capturedUri = pendingCameraUri;
+            pendingCameraUri = null;
+            if (resultCode == RESULT_OK) {
+                io.execute(() -> {
+                    JSONObject att = null;
+                    if (capturedUri != null) {
+                        att = AttachmentHelper.fromUri(this, capturedUri);
+                    }
+                    if (att == null && data != null && data.getExtras() != null) {
+                        Object thumb = data.getExtras().get("data");
+                        if (thumb instanceof Bitmap) {
+                            att = AttachmentHelper.fromBitmap((Bitmap) thumb, "camera_photo.jpg");
+                        }
+                    }
+                    if (att != null) {
+                        final JSONObject finalAtt = att;
+                        runOnUiThread(() -> {
+                            if (composer != null) composer.addAttachment(finalAtt);
+                        });
+                    } else {
+                        runOnUiThread(() -> toast("未能读取拍摄的照片"));
+                    }
+                });
+            } else if (capturedUri != null) {
+                try {
+                    getContentResolver().delete(capturedUri, null, null);
+                } catch (Exception ignored) {
+                }
+            }
+        } else if ((requestCode == REQ_PICK_ATTACHMENT || requestCode == REQ_PICK_IMAGE)
+            && resultCode == RESULT_OK && data != null) {
+            List<Uri> picked = new ArrayList<>();
+            if (data.getClipData() != null) {
+                for (int i = 0; i < data.getClipData().getItemCount(); i++) {
+                    Uri u = data.getClipData().getItemAt(i).getUri();
+                    if (u != null) picked.add(u);
+                }
+            } else if (data.getData() != null) {
+                picked.add(data.getData());
+            }
+            if (!picked.isEmpty()) {
+                io.execute(() -> {
+                    int added = 0;
+                    for (Uri u : picked) {
+                        JSONObject att = AttachmentHelper.fromUri(this, u);
+                        if (att != null) {
+                            added++;
+                            final JSONObject finalAtt = att;
+                            runOnUiThread(() -> {
+                                if (composer != null) composer.addAttachment(finalAtt);
+                            });
+                        }
+                    }
+                    if (added == 0) {
+                        runOnUiThread(() -> toast("所选文件暂不支持读取（支持图片与文本/代码/日志）"));
+                    }
+                });
+            }
+        }
+    }
+
+    private void showAttachmentPickerSheet() {
+        UiSheets.BottomSheetHost host = new UiSheets.BottomSheetHost(this);
+        UiSheets.addHandle(this, host.sheet);
+        UiSheets.addSheetTitle(this, host.sheet, "添加附件");
+
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+
+        View cameraRow = UiSheets.makeActionRow(this, "📷  拍照", "调用系统相机拍摄照片并附带发送");
+        cameraRow.setOnClickListener(v -> {
+            host.dialog.dismiss();
+            capturePhotoClicked();
+        });
+        body.addView(cameraRow);
+
+        View imageRow = UiSheets.makeActionRow(this, "🖼️  图片", "从相册选择一张或多张图片");
+        imageRow.setOnClickListener(v -> {
+            host.dialog.dismiss();
+            pickImagesClicked();
+        });
+        UiSheets.addWithTopMargin(body, imageRow, 8);
+
+        View fileRow = UiSheets.makeActionRow(this, "📄  文件", "选择文档、代码、日志等本机文件");
+        fileRow.setOnClickListener(v -> {
+            host.dialog.dismiss();
+            pickFilesClicked();
+        });
+        UiSheets.addWithTopMargin(body, fileRow, 8);
+
+        UiSheets.addWithTopMargin(host.sheet, body, 12);
+        host.show();
+    }
+
+    private void capturePhotoClicked() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA_ATTACH_PERM);
+            return;
+        }
+        launchCameraCapture();
+    }
+
+    private void launchCameraCapture() {
+        Intent cam = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+        pendingCameraUri = null;
+        try {
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.Images.Media.DISPLAY_NAME, "minharness_" + System.currentTimeMillis() + ".jpg");
+            cv.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+            cv.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/MinHarness");
+            Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+            if (uri != null) {
+                pendingCameraUri = uri;
+                cam.putExtra(MediaStore.EXTRA_OUTPUT, uri);
+                cam.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            startActivityForResult(cam, REQ_CAPTURE_PHOTO);
+        } catch (Exception e) {
+            if (pendingCameraUri != null) {
+                try {
+                    getContentResolver().delete(pendingCameraUri, null, null);
+                } catch (Exception ignored) {
+                }
+                pendingCameraUri = null;
+            }
+            toast("无法打开系统相机: " + e.getMessage());
+        }
+    }
+
+    private void pickImagesClicked() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                Intent pick = new Intent(MediaStore.ACTION_PICK_IMAGES);
+                pick.setType("image/*");
+                pick.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, 6);
+                startActivityForResult(pick, REQ_PICK_IMAGE);
+                return;
+            } catch (Exception ignored) {
+            }
+        }
+        Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("image/*");
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try {
+            startActivityForResult(i, REQ_PICK_IMAGE);
+        } catch (Exception e) {
+            toast("无法打开图片选择器: " + e.getMessage());
+        }
+    }
+
+    private void pickFilesClicked() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try {
+            startActivityForResult(i, REQ_PICK_ATTACHMENT);
+        } catch (Exception e) {
+            toast("无法打开文件选择器: " + e.getMessage());
         }
     }
 
@@ -234,11 +524,11 @@ public class MainActivity extends Activity {
         mainCol.setOrientation(LinearLayout.VERTICAL);
         mainCol.setBackgroundColor(Theme.BG);
 
-        // Edge-to-edge Android 16 insets (status bar + nav bar + keyboard)
+        // Edge-to-edge Android 16/17 insets (status bar + nav bar + cutout + keyboard)
         mainCol.setOnApplyWindowInsetsListener((v, insets) -> {
             if (Build.VERSION.SDK_INT >= 30) {
                 android.graphics.Insets sb = insets.getInsets(
-                    WindowInsets.Type.systemBars() | WindowInsets.Type.ime()
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.ime() | WindowInsets.Type.displayCutout()
                 );
                 v.setPadding(sb.left, sb.top, sb.right, sb.bottom);
             }
@@ -279,7 +569,14 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
         ));
 
-        mainCol.addView(buildBottomComposer());
+        composer = new ComposerController(this, new ComposerController.Callbacks() {
+            @Override public void onPickAttachment() { showAttachmentPickerSheet(); }
+            @Override public void onOpenModelMode() { openModelModeSheet(); }
+            @Override public void onSendText(String text) { sendTask(text); }
+            @Override public void onSteerText(String text) { steerCurrentTask(text); }
+            @Override public void onStopTask() { stopCurrentTask(); }
+        });
+        mainCol.addView(composer.getView());
 
         rootFrame.addView(mainCol, new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
@@ -316,6 +613,7 @@ public class MainActivity extends Activity {
 
     private View buildTopBar() {
         FrameLayout bar = new FrameLayout(this);
+        topBar = bar;
         bar.setPadding(Theme.dp(this, 10), Theme.dp(this, 8), Theme.dp(this, 10), Theme.dp(this, 8));
 
         ImageView menuBtn = Theme.iconButton(this, R.drawable.ic_menu, 40, 8);
@@ -421,16 +719,6 @@ public class MainActivity extends Activity {
                 kvmBannerText.setText("⌨️ 物理 KVM 已接管 USB-C · " + desc);
             }
         }
-        if (kvmChip != null) {
-            kvmChip.setText(kvmActive ? "⌨️ KVM·已接管" : "⌨️ 物理KVM");
-            kvmChip.setTextColor(kvmActive ? Theme.AMBER : Theme.TEXT_SOFT);
-            kvmChip.setBackground(Theme.rounded(
-                this,
-                kvmActive ? Theme.AMBER_BG : Theme.SURFACE_2,
-                kvmActive ? Theme.AMBER : 0,
-                99
-            ));
-        }
     }
 
     private void restoreKvmUsbSafely() {
@@ -473,17 +761,30 @@ public class MainActivity extends Activity {
         ));
         box.addView(logoWrap, new LinearLayout.LayoutParams(Theme.dp(this, 58), Theme.dp(this, 58)));
 
-        TextView greeting = new TextView(this);
-        greeting.setText("今天想让手机做什么？");
-        greeting.setTextColor(Theme.TEXT);
-        greeting.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23);
-        greeting.setTypeface(Typeface.DEFAULT_BOLD);
-        greeting.setGravity(Gravity.CENTER);
+        welcomeGreetingTitle = new TextView(this);
+        welcomeGreetingTitle.setTextColor(Theme.TEXT);
+        welcomeGreetingTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
+        welcomeGreetingTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        welcomeGreetingTitle.setGravity(Gravity.CENTER);
+        welcomeGreetingTitle.setLineSpacing(0f, 1.2f);
         LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        gLp.topMargin = Theme.dp(this, 18);
-        box.addView(greeting, gLp);
+        gLp.topMargin = Theme.dp(this, 20);
+        box.addView(welcomeGreetingTitle, gLp);
+
+        welcomeGreetingSub = new TextView(this);
+        welcomeGreetingSub.setTextColor(Theme.TEXT_SOFT);
+        welcomeGreetingSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        welcomeGreetingSub.setGravity(Gravity.CENTER);
+        welcomeGreetingSub.setLineSpacing(0f, 1.35f);
+        int subHPad = Theme.dp(this, 12);
+        welcomeGreetingSub.setPadding(subHPad, 0, subHPad, 0);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        subLp.topMargin = Theme.dp(this, 10);
+        box.addView(welcomeGreetingSub, subLp);
 
         deviceSubtext = new TextView(this);
         deviceSubtext.setText("正在连接本机 Rust Root 引擎…");
@@ -493,200 +794,20 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        sLp.topMargin = Theme.dp(this, 6);
-        sLp.bottomMargin = Theme.dp(this, 28);
+        sLp.topMargin = Theme.dp(this, 18);
+        sLp.bottomMargin = Theme.dp(this, 8);
         box.addView(deviceSubtext, sLp);
 
-        // 2x2 geek + everyday quick task cards
-        String[][] cards = {
-            {
-                "真实电池寿命",
-                "直读电量计与循环",
-                "跨过厂商限制，直接探测内核电池电量计的真实满充容量、设计容量、循环次数、SOH 与当前电压温度，分析我这块电池的真实寿命"
-            },
-            {
-                "定制调度模块",
-                "按本机 SoC 生成 ZIP",
-                "先探测本机 SoC、CPU 各丛集频点、GPU 与温控节点，然后针对我的硬件生成一份稳妥均衡的性能调度 KernelSU/Magisk 模块 ZIP（先只打包保存，不自动刷入）"
-            },
-            {
-                "检查 KSU 模块",
-                "查看 Zygisk 与模块",
-                "检查我当前的 KernelSU 版本、已安装模块清单、Zygisk 与 LSPosed 状态，并总结当前环境与可优化项"
-            },
-            {
-                "打开微信查消息",
-                "读取最新未读聊天",
-                "帮我打开微信，看看聊天列表里最新有哪些未读消息并总结"
-            }
-        };
-
-        for (int r = 0; r < 2; r++) {
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            for (int c = 0; c < 2; c++) {
-                final String[] item = cards[r * 2 + c];
-                LinearLayout card = new LinearLayout(this);
-                card.setOrientation(LinearLayout.VERTICAL);
-                card.setGravity(Gravity.CENTER_VERTICAL);
-                card.setBackground(Theme.rounded(this, Theme.SURFACE, Theme.HAIRLINE, 18));
-                int p = Theme.dp(this, 14);
-                card.setPadding(p, Theme.dp(this, 13), p, Theme.dp(this, 13));
-                card.setMinimumHeight(Theme.dp(this, 74));
-
-                TextView t1 = new TextView(this);
-                t1.setText(item[0]);
-                t1.setTextColor(Theme.TEXT);
-                t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-                t1.setTypeface(Typeface.DEFAULT_BOLD);
-                card.addView(t1);
-
-                TextView t2 = new TextView(this);
-                t2.setText(item[1]);
-                t2.setTextColor(Theme.MUTED);
-                t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-                t2.setSingleLine(true);
-                t2.setEllipsize(TextUtils.TruncateAt.END);
-                LinearLayout.LayoutParams t2Lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-                );
-                t2Lp.topMargin = Theme.dp(this, 4);
-                card.addView(t2, t2Lp);
-
-                card.setOnClickListener(v -> {
-                    if ("__OBSERVE__".equals(item[2])) {
-                        runLiveObserveInChat();
-                    } else {
-                        sendTask(item[2]);
-                    }
-                });
-
-                LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.MATCH_PARENT, 1f
-                );
-                if (c == 1) cLp.leftMargin = Theme.dp(this, 10);
-                row.addView(card, cLp);
-            }
-            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            if (r == 1) rLp.topMargin = Theme.dp(this, 10);
-            box.addView(row, rLp);
-        }
+        refreshHomeGreeting();
 
         return box;
     }
 
-    private View buildBottomComposer() {
-        LinearLayout outer = new LinearLayout(this);
-        outer.setOrientation(LinearLayout.VERTICAL);
-        outer.setPadding(Theme.dp(this, 12), Theme.dp(this, 6), Theme.dp(this, 12), Theme.dp(this, 10));
-
-        // Signature ChatGPT / Claude floating pill composer
-        LinearLayout pill = new LinearLayout(this);
-        pill.setOrientation(LinearLayout.VERTICAL);
-        pill.setBackground(Theme.rounded(this, Theme.SURFACE, Theme.HAIRLINE, 26));
-        pill.setPadding(Theme.dp(this, 16), Theme.dp(this, 10), Theme.dp(this, 10), Theme.dp(this, 8));
-
-        composerInput = new EditText(this);
-        composerInput.setHint("给 MinHarness 发消息，替你操作手机…");
-        composerInput.setHintTextColor(Theme.MUTED);
-        composerInput.setTextColor(Theme.TEXT);
-        composerInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        composerInput.setBackground(null);
-        composerInput.setMaxLines(4);
-        composerInput.setPadding(0, Theme.dp(this, 4), Theme.dp(this, 6), Theme.dp(this, 8));
-        composerInput.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
-            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { updateSendButtonState(); }
-            @Override public void afterTextChanged(Editable s) {}
-        });
-        pill.addView(composerInput);
-
-        // Inner micro-toolbar inside the composer pill
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-
-        HorizontalScrollView chipScroll = new HorizontalScrollView(this);
-        chipScroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout chipRow = new LinearLayout(this);
-        chipRow.setOrientation(LinearLayout.HORIZONTAL);
-        chipRow.setGravity(Gravity.CENTER_VERTICAL);
-
-        modeChip = Theme.pillChip(this, "安全模式", Theme.SURFACE_2, 0, Theme.TEXT_SOFT);
-        modeChip.setOnClickListener(v -> openModelModeSheet());
-        chipRow.addView(modeChip);
-
-        thinkingChip = Theme.pillChip(this, "思考:深", Theme.SURFACE_2, Theme.BRAND, Theme.BRAND);
-        thinkingChip.setOnClickListener(v -> openModelModeSheet());
-        LinearLayout.LayoutParams tcLp = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        );
-        tcLp.leftMargin = Theme.dp(this, 6);
-        chipRow.addView(thinkingChip, tcLp);
-
-        skillChip = Theme.pillChip(this, "Skill", Theme.SURFACE_2, 0, Theme.TEXT_SOFT);
-        skillChip.setOnClickListener(v -> openSkillsHub());
-        LinearLayout.LayoutParams skLp = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        );
-        skLp.leftMargin = Theme.dp(this, 6);
-        chipRow.addView(skillChip, skLp);
-
-        kvmChip = Theme.pillChip(this, "⌨️ 物理KVM", Theme.SURFACE_2, 0, Theme.TEXT_SOFT);
-        kvmChip.setOnClickListener(v -> openKvmSheet(false));
-        LinearLayout.LayoutParams kvLp = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        );
-        kvLp.leftMargin = Theme.dp(this, 6);
-        chipRow.addView(kvmChip, kvLp);
-
-        overlayChip = Theme.pillChip(
-            this,
-            FloatingControlService.isIslandStyle(this) ? "灵动岛" : "悬浮控",
-            Theme.SURFACE_2,
-            0,
-            Theme.MUTED
-        );
-        overlayChip.setOnClickListener(v -> toggleOverlay());
-        LinearLayout.LayoutParams ocLp = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        );
-        ocLp.leftMargin = Theme.dp(this, 6);
-        chipRow.addView(overlayChip, ocLp);
-
-        chipScroll.addView(chipRow);
-        LinearLayout.LayoutParams csLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        csLp.rightMargin = Theme.dp(this, 8);
-        bar.addView(chipScroll, csLp);
-
-        // Iconic circular white Send / Stop button
-        sendBtnCircle = new FrameLayout(this);
-        sendBtnCircle.setBackground(Theme.circle(Theme.SURFACE_2));
-        sendBtnIcon = new ImageView(this);
-        sendBtnIcon.setImageResource(R.drawable.ic_send);
-        int ip = Theme.dp(this, 7);
-        sendBtnIcon.setPadding(ip, ip, ip, ip);
-        sendBtnCircle.addView(sendBtnIcon, new FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
-        ));
-        sendBtnCircle.setOnClickListener(v -> {
-            if (taskRunning) {
-                stopCurrentTask();
-            } else {
-                String txt = composerInput.getText().toString().trim();
-                if (!txt.isEmpty()) {
-                    composerInput.setText("");
-                    sendTask(txt);
-                }
-            }
-        });
-        bar.addView(sendBtnCircle, new LinearLayout.LayoutParams(Theme.dp(this, 36), Theme.dp(this, 36)));
-
-        pill.addView(bar);
-        outer.addView(pill);
-        return outer;
+    private void refreshHomeGreeting() {
+        if (welcomeGreetingTitle == null || welcomeGreetingSub == null) return;
+        HomeGreeting.Greeting g = HomeGreeting.resolve(java.util.Calendar.getInstance(), greetingSeed);
+        welcomeGreetingTitle.setText(g.title);
+        welcomeGreetingSub.setText(g.subtitle);
     }
 
     private LinearLayout buildDrawerPanel() {
@@ -740,24 +861,6 @@ public class MainActivity extends Activity {
         divLp.topMargin = Theme.dp(this, 10);
         divLp.bottomMargin = Theme.dp(this, 12);
         panel.addView(div, divLp);
-
-        // Quick Skill Workshop entry in drawer
-        TextView skillDrawerBtn = new TextView(this);
-        skillDrawerBtn.setText("🌱  Skill 工坊与自主培养");
-        skillDrawerBtn.setTextColor(Theme.TEXT);
-        skillDrawerBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        skillDrawerBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        skillDrawerBtn.setBackground(Theme.rounded(this, Theme.SURFACE, Theme.HAIRLINE, 14));
-        skillDrawerBtn.setPadding(Theme.dp(this, 14), Theme.dp(this, 11), Theme.dp(this, 14), Theme.dp(this, 11));
-        skillDrawerBtn.setOnClickListener(v -> {
-            closeDrawer();
-            openSkillsHub();
-        });
-        LinearLayout.LayoutParams sdLp = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        );
-        sdLp.bottomMargin = Theme.dp(this, 8);
-        panel.addView(skillDrawerBtn, sdLp);
 
         // Single clean Settings hub entry at drawer footer (all non-chat features live inside Settings)
         LinearLayout settingsEntry = new LinearLayout(this);
@@ -870,6 +973,8 @@ public class MainActivity extends Activity {
         recycleTrackedBitmaps();
         chatScroll.setVisibility(View.GONE);
         welcomeScroll.setVisibility(View.VISIBLE);
+        greetingSeed++;
+        refreshHomeGreeting();
     }
 
     private void showChatLayer() {
@@ -889,6 +994,17 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+            }
+        }
+    }
+
+    private void requestLocalNetworkPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 37) {
+            try {
+                if (checkSelfPermission(PERM_ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[]{PERM_ACCESS_LOCAL_NETWORK}, REQ_LOCAL_NETWORK);
+                }
+            } catch (Throwable ignored) {
             }
         }
     }
@@ -961,9 +1077,31 @@ public class MainActivity extends Activity {
             kvmActive = status.optBoolean("kvm_active", false);
             kvmProfileSummary = status.optString("kvm_profile_summary", "");
             boolean hasKey = status.optBoolean("has_api_key", false);
-            boolean running = status.optBoolean("running", false);
+            boolean runningAny = status.optBoolean("running", false);
+            JSONArray runningTasks = status.optJSONArray("running_tasks");
             String runningSid = status.optString("active_session_id", "");
             String lastSid = status.optString("last_session_id", "");
+            String activeChatSid = (activeSessionId != null && !activeSessionId.isEmpty() && !"null".equals(activeSessionId))
+                ? activeSessionId
+                : null;
+            boolean sessionRunning = false;
+            if (runningTasks != null && runningTasks.length() > 0) {
+                for (int i = 0; i < runningTasks.length(); i++) {
+                    JSONObject rt = runningTasks.optJSONObject(i);
+                    if (rt == null) continue;
+                    String rsid = rt.optString("session_id", "");
+                    if (activeChatSid != null && activeChatSid.equals(rsid)) {
+                        sessionRunning = true;
+                        break;
+                    }
+                }
+                if (activeChatSid == null && !runningSid.isEmpty() && !"null".equals(runningSid)) {
+                    sessionRunning = runningAny;
+                }
+            } else {
+                sessionRunning = runningAny && (activeChatSid == null || activeChatSid.equals(runningSid));
+            }
+            final boolean running = sessionRunning;
 
             String devLine = dev != null
                 ? dev.optString("model") + " · Android " + dev.optString("android_version")
@@ -978,7 +1116,8 @@ public class MainActivity extends Activity {
                 if (!taskLaunchInFlight) {
                     setTaskRunning(running);
                     // Re-hydrate active running session if UI reconnected/recreated mid-task or missed events
-                    if (running && !runningSid.isEmpty() && !"null".equals(runningSid)) {
+                    if (running && !runningSid.isEmpty() && !"null".equals(runningSid)
+                        && (activeChatSid == null || activeChatSid.equals(runningSid))) {
                         if (activeTurn == null || !runningSid.equals(activeSessionId) || !activeTurnHasEvents) {
                             activeSessionId = runningSid;
                             hydrateLiveSession(runningSid, true);
@@ -1159,59 +1298,25 @@ public class MainActivity extends Activity {
 
     private void refreshModelModePills() {
         modelPillText.setText(formatModelDisplay(currentModel) + "  ▾");
-        modeChip.setText(formatModeDisplay(currentMode));
-        if (thinkingChip != null) {
+        if (composer != null) {
+            composer.updateModeChip(formatModeDisplay(currentMode));
             boolean isOff = "off".equals(currentThinking) || "none".equals(currentThinking);
-            thinkingChip.setText(formatThinkingChip(currentThinking));
-            thinkingChip.setTextColor(isOff ? Theme.MUTED : Theme.BRAND);
-            thinkingChip.setBackground(Theme.rounded(
-                this,
-                isOff ? Theme.SURFACE_2 : Theme.GREEN_BG,
-                isOff ? 0 : Theme.BRAND,
-                99
-            ));
-        }
-        if (skillChip != null) {
-            boolean hasSel = selectedSkillId != null && !selectedSkillId.isEmpty();
-            String label = hasSel
-                ? ("🌱 " + (selectedSkillName != null ? selectedSkillName : selectedSkillId))
-                : ("🌱 Skill" + (cachedSkills.length() > 0 ? ("·" + cachedSkills.length()) : ""));
-            if (label.length() > 14) label = label.substring(0, 13) + "…";
-            skillChip.setText(label);
-            skillChip.setTextColor(hasSel ? Theme.BRAND : Theme.TEXT_SOFT);
-            skillChip.setBackground(Theme.rounded(
-                this,
-                hasSel ? Theme.GREEN_BG : Theme.SURFACE_2,
-                hasSel ? Theme.BRAND : 0,
-                99
-            ));
+            composer.updateThinkingChip(formatThinkingChip(currentThinking), isOff);
         }
         updateKvmIndicators();
     }
 
     private void updateSendButtonState() {
-        if (taskRunning) {
-            sendBtnCircle.setBackground(Theme.circle(Theme.RED));
-            sendBtnIcon.setImageResource(R.drawable.ic_stop);
-            sendBtnIcon.setColorFilter(Color.WHITE);
-            sendBtnIcon.setAlpha(1f);
-            return;
-        }
-        boolean hasText = composerInput.getText() != null && !composerInput.getText().toString().trim().isEmpty();
-        sendBtnCircle.setBackground(Theme.circle(hasText ? Theme.PRIMARY_BTN : Theme.SURFACE_2));
-        sendBtnIcon.setImageResource(R.drawable.ic_send);
-        if (hasText) {
-            sendBtnIcon.setColorFilter(Theme.PRIMARY_BTN_TEXT);
-            sendBtnIcon.setAlpha(1f);
-        } else {
-            sendBtnIcon.setColorFilter(Theme.MUTED);
-            sendBtnIcon.setAlpha(0.8f);
+        if (composer != null) {
+            composer.updateSendButtonState();
         }
     }
 
     private void setTaskRunning(boolean running) {
         taskRunning = running;
-        updateSendButtonState();
+        if (composer != null) {
+            composer.setTaskRunning(running);
+        }
     }
 
     // === Actions ===
@@ -1233,12 +1338,43 @@ public class MainActivity extends Activity {
             toast("已有任务运行中");
             return;
         }
+        JSONArray composerAtts = composer != null ? composer.consumeAttachments() : new JSONArray();
+        sendTaskWithPractice(task, practiceSkillId, overrideMaxSteps, composerAtts, null, null);
+    }
+
+    private void sendTaskWithPractice(
+        String task,
+        String practiceSkillId,
+        Integer overrideMaxSteps,
+        JSONArray explicitAttachments,
+        String overrideProfile,
+        String overrideObserveMode
+    ) {
+        if (!daemonAlive) {
+            toast("本机引擎未就绪，请打开左侧菜单点「重启」");
+            return;
+        }
+        if (taskRunning) {
+            toast("已有任务运行中");
+            return;
+        }
         if (lastPausedTurn != null) {
             lastPausedTurn.hideContinueCard();
             lastPausedTurn = null;
         }
+        final JSONArray attsToSend = (explicitAttachments != null && explicitAttachments.length() > 0)
+            ? explicitAttachments
+            : null;
+        StringBuilder bubbleText = new StringBuilder(task);
+        if (attsToSend != null) {
+            bubbleText.append("\n");
+            for (int i = 0; i < attsToSend.length(); i++) {
+                bubbleText.append(i == 0 ? "📎 " : " · ")
+                    .append(AttachmentHelper.formatChipLabel(attsToSend.optJSONObject(i)));
+            }
+        }
         showChatLayer();
-        appendUserBubble(task);
+        appendUserBubble(bubbleText.toString());
         activeTurn = appendAssistantTurn();
         activeTurnHasEvents = false;
         pendingLaunchTask = task;
@@ -1247,7 +1383,7 @@ public class MainActivity extends Activity {
         activeTurn.setRunningStatus(
             useVDisplay
                 ? ("正在后台虚拟屏连接 " + UiSheets.shortProviderLabel(currentProviderName) + "…")
-                : ("正在连接 " + UiSheets.shortProviderLabel(currentProviderName) + " 并感知屏幕…")
+                : ("正在连接 " + UiSheets.shortProviderLabel(currentProviderName) + "…")
         );
         setTaskRunning(true);
         scrollToBottom();
@@ -1276,7 +1412,10 @@ public class MainActivity extends Activity {
                     chosenSkillId,
                     practiceSkillId,
                     overrideMaxSteps,
-                    useVDisplay
+                    useVDisplay,
+                    overrideProfile,
+                    overrideObserveMode,
+                    attsToSend
                 );
                 taskLaunchInFlight = false;
                 if (!r.optBoolean("ok", false)) {
@@ -1290,6 +1429,14 @@ public class MainActivity extends Activity {
                         }
                     });
                 } else {
+                    String returnedSid = r.optString("session_id", "");
+                    if (!returnedSid.isEmpty() && !"null".equals(returnedSid)) {
+                        runOnUiThread(() -> {
+                            if (activeTurn == launchedTurn) {
+                                activeSessionId = returnedSid;
+                            }
+                        });
+                    }
                     // Safety net: if SSE was momentarily reconnecting and missed initial events, reconcile automatically
                     chatScroll.postDelayed(() -> {
                         if (activeTurn == launchedTurn && !activeTurnHasEvents && !taskLaunchInFlight) {
@@ -1330,10 +1477,36 @@ public class MainActivity extends Activity {
         sendTaskWithPractice(prompt, null, overrideMaxSteps);
     }
 
-    private void stopCurrentTask() {
+    private void steerCurrentTask(String text) {
+        if (text == null || text.trim().isEmpty()) return;
+        String sid = activeSessionId;
+        if (sid == null || sid.isEmpty() || "null".equals(sid)) {
+            toast("当前会话尚未分配 ID，请稍等一秒再插话");
+            return;
+        }
+        final String clean = text.trim();
+        appendUserBubble("💬 " + clean);
+        scrollToBottom();
         io.execute(() -> {
             try {
-                HarnessApi.stopTask();
+                JSONObject r = HarnessApi.steerTask(sid, clean);
+                if (!r.optBoolean("ok", false)) {
+                    String err = r.optString("error", "插话发送失败");
+                    runOnUiThread(() -> toast(err));
+                }
+            } catch (Exception e) {
+                runOnUiThread(() -> toast("插话失败: " + e.getMessage()));
+            }
+        });
+    }
+
+    private void stopCurrentTask() {
+        final String targetSid = (activeSessionId != null && !activeSessionId.isEmpty() && !"null".equals(activeSessionId))
+            ? activeSessionId
+            : null;
+        io.execute(() -> {
+            try {
+                HarnessApi.stopTask(targetSid);
                 runOnUiThread(() -> toast("已发送急停"));
             } catch (Exception ignored) {
             }
@@ -1888,7 +2061,7 @@ public class MainActivity extends Activity {
                 st.skillsEnabled = cfg.optBoolean("enable_skills", true);
                 st.daemonAlive = daemonAlive;
                 st.overlayRunning = FloatingControlService.isRunning;
-                st.overlayStyle = FloatingControlService.getOverlayStyle(this);
+                st.overlayStyle = FloatingControlService.resolveEffectiveStyle(this);
                 st.liveUpdatesEnabled = FloatingControlService.isLiveUpdatesEnabled(this);
                 st.liveUpdatesSupported = LiveUpdateNotifier.isSupported();
                 st.liveUpdatesGranted = LiveUpdateNotifier.canPostPromoted(this);
@@ -1907,6 +2080,11 @@ public class MainActivity extends Activity {
                     @Override
                     public void onOpenSkillsHub() {
                         openSkillsHub();
+                    }
+
+                    @Override
+                    public void onOpenScheduler() {
+                        SchedulerSheet.show(MainActivity.this, io, MainActivity.this::toast);
                     }
 
                     @Override
@@ -1994,6 +2172,11 @@ public class MainActivity extends Activity {
                     }
 
                     @Override
+                    public void onOpenPrivacyWebSettings() {
+                        openPrivacyWebSettingsSheet();
+                    }
+
+                    @Override
                     public void onOpenKvm() {
                         openKvmSheet(false);
                     }
@@ -2016,21 +2199,36 @@ public class MainActivity extends Activity {
                     @Override
                     public void onOverlayStyleSelected(String style) {
                         FloatingControlService.setOverlayStyle(MainActivity.this, style);
-                        syncOverlayIndicators();
                         boolean isIsland = FloatingControlService.STYLE_ISLAND.equals(style);
+                        // Island and system Live Update chip both occupy the status bar: keep them mutually exclusive
+                        boolean liveAutoOff = isIsland
+                            && LiveUpdateNotifier.isSupported()
+                            && FloatingControlService.isLiveUpdatesEnabled(MainActivity.this);
+                        if (liveAutoOff) {
+                            FloatingControlService.setLiveUpdatesEnabled(MainActivity.this, false);
+                        }
+                        syncOverlayIndicators();
+                        String suffix = liveAutoOff ? "（已自动关闭系统实况胶囊，避免顶部重叠）" : "";
                         if (FloatingControlService.isRunning) {
                             Intent i = new Intent(MainActivity.this, FloatingControlService.class);
                             i.setAction(FloatingControlService.ACTION_REFRESH_CONFIG);
                             startService(i);
-                            toast(isIsland ? "已切换为顶部灵动岛" : "已切换为悬浮胶囊");
+                            toast((isIsland ? "已切换为顶部灵动岛" : "已切换为悬浮胶囊") + suffix);
                         } else {
-                            toast(isIsland ? "已设为顶部灵动岛，开启悬浮控制后生效" : "已设为悬浮胶囊，开启悬浮控制后生效");
+                            toast((isIsland ? "已设为顶部灵动岛，开启悬浮控制后生效" : "已设为悬浮胶囊，开启悬浮控制后生效") + suffix);
                         }
                     }
 
                     @Override
                     public void onToggleLiveUpdates(boolean enabled) {
                         FloatingControlService.setLiveUpdatesEnabled(MainActivity.this, enabled);
+                        boolean islandAutoOff = enabled
+                            && LiveUpdateNotifier.isSupported()
+                            && FloatingControlService.STYLE_ISLAND.equals(FloatingControlService.getOverlayStyle(MainActivity.this));
+                        if (islandAutoOff) {
+                            FloatingControlService.setOverlayStyle(MainActivity.this, FloatingControlService.STYLE_CAPSULE);
+                            syncOverlayIndicators();
+                        }
                         if (FloatingControlService.isRunning) {
                             Intent i = new Intent(MainActivity.this, FloatingControlService.class);
                             i.setAction(FloatingControlService.ACTION_REFRESH_CONFIG);
@@ -2039,8 +2237,10 @@ public class MainActivity extends Activity {
                         if (enabled && LiveUpdateNotifier.isSupported() && !LiveUpdateNotifier.canPostPromoted(MainActivity.this)) {
                             toast("已开启，请在系统设置中允许「实时更新」通知");
                             LiveUpdateNotifier.openPromotionSettings(MainActivity.this);
+                        } else if (islandAutoOff) {
+                            toast("已开启系统实况胶囊，悬浮窗自动改为侧边胶囊（避免与顶部灵动岛重叠）");
                         } else {
-                            toast(enabled ? "已开启 Android 16 系统实况胶囊" : "已关闭系统实况胶囊");
+                            toast(enabled ? "已开启 Android 16+ 系统实况胶囊" : "已关闭系统实况胶囊");
                         }
                     }
 
@@ -2073,6 +2273,135 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void openPrivacyWebSettingsSheet() {
+        io.execute(() -> {
+            JSONObject cfgObj;
+            try {
+                JSONObject res = HarnessApi.getConfig();
+                cfgObj = res.optJSONObject("config");
+            } catch (Exception e) {
+                cfgObj = null;
+            }
+            final JSONObject cfg = cfgObj != null ? cfgObj : new JSONObject();
+            runOnUiThread(() -> {
+                UiSheets.BottomSheetHost host = new UiSheets.BottomSheetHost(this);
+                UiSheets.addHandle(this, host.sheet);
+                UiSheets.addSheetTitle(this, host.sheet, "隐私护栏与联网搜索");
+
+                UiSheets.BoundedScrollView sv = new UiSheets.BoundedScrollView(this);
+                LinearLayout body = new LinearLayout(this);
+                body.setOrientation(LinearLayout.VERTICAL);
+
+                final boolean[] redactOn = {cfg.optBoolean("redact_pii_before_llm", false)};
+                UiSheets.ToggleRowHolder redactRow = UiSheets.makeToggleRow(
+                    this,
+                    "上云前自动脱敏 PII 与密钥",
+                    "隐藏 sk-/ghp_/Bearer 令牌、银行卡号、身份证号及短信验证码",
+                    redactOn[0]
+                );
+                redactRow.row.setOnClickListener(v -> {
+                    redactOn[0] = !redactOn[0];
+                    redactRow.setChecked(redactOn[0]);
+                });
+                UiSheets.addWithTopMargin(body, redactRow.row, 10);
+
+                JSONArray pkgArr = cfg.optJSONArray("privacy_blocked_packages");
+                StringBuilder pkgSb = new StringBuilder();
+                if (pkgArr != null) {
+                    for (int i = 0; i < pkgArr.length(); i++) {
+                        String p = pkgArr.optString(i, "").trim();
+                        if (!p.isEmpty()) {
+                            if (pkgSb.length() > 0) pkgSb.append('\n');
+                            pkgSb.append(p);
+                        }
+                    }
+                }
+                EditText pkgsEt = UiSheets.addDarkMultilineField(
+                    this,
+                    body,
+                    "隐私黑名单包名（每行一个，支持通配 *；命中时阻断 UI 树与截屏上云）",
+                    pkgSb.toString(),
+                    "com.agilebits.onepassword\ncom.icbc",
+                    4
+                );
+
+                EditText searchProvEt = UiSheets.addDarkField(
+                    this,
+                    body,
+                    "联网搜索提供商（留空默认 DuckDuckGo 免 Key；可选 tavily / brave / searxng）",
+                    cfg.optString("web_search_provider", ""),
+                    "duckduckgo / tavily / brave / searxng",
+                    android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI
+                );
+                EditText searchEndpointEt = UiSheets.addDarkField(
+                    this,
+                    body,
+                    "SearXNG 实例地址（仅 provider=searxng 时填写）",
+                    cfg.optString("web_search_endpoint", ""),
+                    "https://search.example.com",
+                    android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI
+                );
+                boolean hasSearchKey = cfg.optBoolean("has_web_search_api_key", false);
+                EditText searchKeyEt = UiSheets.addDarkField(
+                    this,
+                    body,
+                    "搜索 API Key（Tavily / Brave）",
+                    "",
+                    hasSearchKey ? "已保存（留空保持不变）" : "留空则使用免 Key 搜索",
+                    android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                );
+                EditText visionModelEt = UiSheets.addDarkField(
+                    this,
+                    body,
+                    "视觉兜底模型（主模型不支持识图时自动切换，如 openai:gpt-5.4 / gemini-2.5-pro）",
+                    cfg.optString("vision_model", ""),
+                    "留空则仅用当前主模型",
+                    android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI
+                );
+
+                sv.addView(body, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
+                ));
+                host.setScrollBody(sv, 0);
+
+                TextView saveBtn = UiSheets.makePrimaryAction(this, "保存设置");
+                saveBtn.setOnClickListener(v -> {
+                    try {
+                        JSONObject req = new JSONObject();
+                        req.put("redact_pii_before_llm", redactOn[0]);
+                        JSONArray outPkgs = new JSONArray();
+                        String rawPkgs = pkgsEt.getText() != null ? pkgsEt.getText().toString() : "";
+                        for (String part : rawPkgs.split("[,\\n\\r]+")) {
+                            String trimmed = part.trim();
+                            if (!trimmed.isEmpty()) outPkgs.put(trimmed);
+                        }
+                        req.put("privacy_blocked_packages", outPkgs);
+                        req.put("web_search_provider", searchProvEt.getText() != null ? searchProvEt.getText().toString().trim() : "");
+                        req.put("web_search_endpoint", searchEndpointEt.getText() != null ? searchEndpointEt.getText().toString().trim() : "");
+                        String rawKey = searchKeyEt.getText() != null ? searchKeyEt.getText().toString().trim() : "";
+                        if (!rawKey.isEmpty()) {
+                            req.put("web_search_api_key", rawKey);
+                        }
+                        req.put("vision_model", visionModelEt.getText() != null ? visionModelEt.getText().toString().trim() : "");
+                        host.dialog.dismiss();
+                        io.execute(() -> {
+                            try {
+                                JSONObject r = HarnessApi.saveConfigJson(req);
+                                runOnUiThread(() -> toast(r.optBoolean("ok", false) ? "已保存隐私与联网设置" : r.optString("error", "保存失败")));
+                            } catch (Exception ex) {
+                                runOnUiThread(() -> toast("保存失败: " + ex.getMessage()));
+                            }
+                        });
+                    } catch (Exception ex) {
+                        toast("参数错误: " + ex.getMessage());
+                    }
+                });
+                UiSheets.addWithTopMargin(host.sheet, saveBtn, 14);
+                host.show();
+            });
+        });
+    }
+
     private void openAboutSheet() {
         io.execute(() -> {
             UiSheets.AboutInfo info = new UiSheets.AboutInfo();
@@ -2082,7 +2411,7 @@ public class MainActivity extends Activity {
                 long verCode = Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
                 info.appVersion = pi.versionName + " (" + verCode + ")";
             } catch (Exception e) {
-                info.appVersion = "0.4.0";
+                info.appVersion = "0.5.1";
             }
 
             String manufacturer = Build.MANUFACTURER != null ? Build.MANUFACTURER : "";
@@ -2273,7 +2602,11 @@ public class MainActivity extends Activity {
             this,
             DaemonManager.getBindHost(this),
             DaemonManager.getPort(this),
-            (host, port) -> io.execute(() -> {
+            (host, port) -> {
+                if ("0.0.0.0".equals(host)) {
+                    runOnUiThread(this::requestLocalNetworkPermissionIfNeeded);
+                }
+                io.execute(() -> {
                 try {
                     DaemonManager.setServerBind(this, host, port);
                     updateEngineStatus(false, "正在切换端口至 " + DaemonManager.getBindAddr(this) + " 并重启引擎…");
@@ -2289,7 +2622,8 @@ public class MainActivity extends Activity {
                 } catch (Exception e) {
                     runOnUiThread(() -> UiSheets.showTextSheet(this, "端口切换失败", e.getMessage()));
                 }
-            })
+            });
+            }
         );
     }
 
@@ -2595,7 +2929,9 @@ public class MainActivity extends Activity {
         if (FloatingControlService.isRunning) {
             stopService(new Intent(this, FloatingControlService.class));
             toast(FloatingControlService.isIslandStyle(this) ? "已关闭灵动岛" : "已关闭悬浮控");
-            overlayChip.postDelayed(this::syncOverlayIndicators, 220);
+            if (overlayHeaderIcon != null) {
+                overlayHeaderIcon.postDelayed(this::syncOverlayIndicators, 220);
+            }
             return;
         }
         if (!Settings.canDrawOverlays(this)) {
@@ -2617,23 +2953,20 @@ public class MainActivity extends Activity {
         } else {
             startService(svc);
         }
-        overlayChip.postDelayed(this::syncOverlayIndicators, 220);
+        if (overlayHeaderIcon != null) {
+            overlayHeaderIcon.postDelayed(this::syncOverlayIndicators, 220);
+        }
     }
 
     private void syncOverlayIndicators() {
         boolean on = FloatingControlService.isRunning;
         boolean island = FloatingControlService.isIslandStyle(this);
-        if (overlayChip != null) {
-            if (island) {
-                overlayChip.setText(on ? "灵动岛 · 开" : "灵动岛");
-            } else {
-                overlayChip.setText(on ? "悬浮控 · 开" : "悬浮控");
-            }
-            overlayChip.setTextColor(on ? Theme.GREEN : Theme.MUTED);
-            overlayChip.setBackground(Theme.rounded(this, on ? Theme.GREEN_BG : Theme.SURFACE_2, 0, 99));
-        }
         if (overlayHeaderIcon != null) {
             overlayHeaderIcon.setAlpha(on ? 1.0f : 0.55f);
+        }
+        if (topBar != null) {
+            int extraTop = (on && island) ? Theme.dp(this, 36) : 0;
+            topBar.setPadding(Theme.dp(this, 10), Theme.dp(this, 8) + extraTop, Theme.dp(this, 10), Theme.dp(this, 8));
         }
     }
 
@@ -2757,9 +3090,18 @@ public class MainActivity extends Activity {
     // === Conversational Event Mapping ===
 
     private void handleLiveEvent(JSONObject ev) {
-        String sid = ev.optString("session_id");
-        if (sid != null && !sid.isEmpty()) {
-            activeSessionId = sid;
+        String sid = ev.optString("session_id", "");
+        if ("null".equals(sid)) sid = "";
+        if (activeSessionId != null && !activeSessionId.isEmpty() && !"null".equals(activeSessionId)) {
+            if (!sid.isEmpty() && !sid.equals(activeSessionId)) {
+                return;
+            }
+        } else if (!sid.isEmpty()) {
+            if (taskLaunchInFlight || activeTurn != null) {
+                activeSessionId = sid;
+            } else {
+                return;
+            }
         }
         applyEventToChat(ev, sid, false);
     }
@@ -2959,6 +3301,16 @@ public class MainActivity extends Activity {
                 );
             }
         } else if ("job_updated".equals(type)) {
+            if ("scheduler".equals(ev.optString("kind"))) {
+                String st = ev.optString("status");
+                if ("completed".equals(st) || "failed".equals(st) || "max_steps".equals(st) || "cancelled".equals(st)) {
+                    LiveUpdateNotifier.postAutonomyResultNotification(
+                        this,
+                        "[" + st + "] " + ev.optString("label"),
+                        ev.optString("output_preview", "")
+                    );
+                }
+            }
             if (activeTurn != null) {
                 activeTurnHasEvents = true;
                 String preview = ev.optString("output_preview", "");
@@ -2975,6 +3327,15 @@ public class MainActivity extends Activity {
                     "子Agent #" + ev.optInt("step") + " [" + ev.optString("status") + "]",
                     ev.optString("model") + " · " + ev.optString("profile"),
                     ev.optString("summary", "")
+                );
+            }
+        } else if ("user_steered".equals(type)) {
+            if (activeTurn != null) {
+                activeTurnHasEvents = true;
+                activeTurn.addStepRow(
+                    "💬 运行中插话 #" + ev.optInt("step"),
+                    "已注入",
+                    ev.optString("text", "")
                 );
             }
         } else if ("session_forked".equals(type)) {
@@ -3086,770 +3447,13 @@ public class MainActivity extends Activity {
     }
 
     private AssistantTurnView appendAssistantTurn() {
-        AssistantTurnView turn = new AssistantTurnView();
+        AssistantTurnView turn = new AssistantTurnView(this, io, turnHost);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
         lp.bottomMargin = Theme.dp(this, 22);
         chatContainer.addView(turn.root, lp);
         return turn;
-    }
-
-    /**
-     * One ChatGPT/Claude-style Assistant turn:
-     * - Minimal spark header
-     * - Collapsible "Agent Steps / 思考轨迹" accordion pill
-     * - Optional inline HITL approval card
-     * - Spacious clean Markdown-like final response text
-     */
-    private final class AssistantTurnView {
-        final LinearLayout root;
-        final View liveDot;
-        final TextView accordionTitle;
-        final TextView accordionArrow;
-        final LinearLayout stepsContainer;
-        final LinearLayout todoCard;
-        final TextView todoHeader;
-        final LinearLayout todoList;
-        final HorizontalScrollView screenshotStrip;
-        final LinearLayout screenshotRow;
-        final LinearLayout approvalCard;
-        final ImageView approvalShield;
-        final TextView approvalTitle;
-        final TextView approvalRiskPill;
-        final TextView approvalText;
-        final TextView approvalActionDetail;
-        final TextView approvalExpandHint;
-        final LinearLayout approvalOptionsBox;
-        final EditText approvalNote;
-        final TextView approvalScopeBtn;
-        final TextView streamPreview;
-        final TextView answerView;
-        final LinearLayout actionCardsContainer;
-        final LinearLayout continueCard;
-        final TextView continueText;
-        final TextView continueBtn;
-        final TextView continueUnlimitedBtn;
-        final TextView cultivateBtn;
-
-        boolean stepsExpanded = false;
-        String pendingReqId = null;
-        String pendingFullReason = "";
-        String pendingFullActionDetail = "";
-        String pendingScopeKey = null;
-        long promptTokens = 0;
-        long cacheHitTokens = 0;
-        int thumbCount = 0;
-        final StringBuilder streamBuf = new StringBuilder();
-
-        AssistantTurnView() {
-            root = new LinearLayout(MainActivity.this);
-            root.setOrientation(LinearLayout.VERTICAL);
-
-            // Subtle header: MinHarness brand mark + name
-            LinearLayout head = new LinearLayout(MainActivity.this);
-            head.setOrientation(LinearLayout.HORIZONTAL);
-            head.setGravity(Gravity.CENTER_VERTICAL);
-            ImageView icon = new ImageView(MainActivity.this);
-            icon.setImageResource(Theme.brandIconRes());
-            LinearLayout.LayoutParams iLp = new LinearLayout.LayoutParams(Theme.dp(MainActivity.this, 16), Theme.dp(MainActivity.this, 16));
-            iLp.rightMargin = Theme.dp(MainActivity.this, 7);
-            head.addView(icon, iLp);
-
-            TextView name = new TextView(MainActivity.this);
-            name.setText("MinHarness");
-            name.setTextColor(Theme.MUTED);
-            name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            name.setTypeface(Typeface.DEFAULT_BOLD);
-            head.addView(name);
-            root.addView(head);
-
-            // Collapsible Thinking/Steps Accordion Pill (Claude/Gemini style!)
-            LinearLayout accHead = new LinearLayout(MainActivity.this);
-            accHead.setOrientation(LinearLayout.HORIZONTAL);
-            accHead.setGravity(Gravity.CENTER_VERTICAL);
-            accHead.setBackground(Theme.rounded(MainActivity.this, Theme.SURFACE, Theme.HAIRLINE, 14));
-            accHead.setPadding(Theme.dp(MainActivity.this, 12), Theme.dp(MainActivity.this, 9), Theme.dp(MainActivity.this, 12), Theme.dp(MainActivity.this, 9));
-
-            liveDot = new View(MainActivity.this);
-            liveDot.setBackground(Theme.circle(Theme.ACCENT));
-            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(Theme.dp(MainActivity.this, 7), Theme.dp(MainActivity.this, 7));
-            dlp.rightMargin = Theme.dp(MainActivity.this, 8);
-            accHead.addView(liveDot, dlp);
-
-            accordionTitle = new TextView(MainActivity.this);
-            accordionTitle.setText("正在准备…");
-            accordionTitle.setTextColor(Theme.TEXT_SOFT);
-            accordionTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            accordionTitle.setSingleLine(true);
-            accordionTitle.setEllipsize(TextUtils.TruncateAt.END);
-            accHead.addView(accordionTitle, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-            accordionArrow = new TextView(MainActivity.this);
-            accordionArrow.setText("›");
-            accordionArrow.setTextColor(Theme.MUTED);
-            accordionArrow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-            accHead.addView(accordionArrow);
-
-            LinearLayout.LayoutParams accLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            accLp.topMargin = Theme.dp(MainActivity.this, 8);
-            root.addView(accHead, accLp);
-
-            // Expandable steps detail container
-            stepsContainer = new LinearLayout(MainActivity.this);
-            stepsContainer.setOrientation(LinearLayout.VERTICAL);
-            stepsContainer.setBackground(Theme.rounded(MainActivity.this, Theme.CODE_BG, Theme.HAIRLINE, 14));
-            int sp = Theme.dp(MainActivity.this, 12);
-            stepsContainer.setPadding(sp, sp, sp, sp);
-            stepsContainer.setVisibility(View.GONE);
-
-            screenshotStrip = new HorizontalScrollView(MainActivity.this);
-            screenshotStrip.setHorizontalScrollBarEnabled(false);
-            screenshotStrip.setVisibility(View.GONE);
-            screenshotRow = new LinearLayout(MainActivity.this);
-            screenshotRow.setOrientation(LinearLayout.HORIZONTAL);
-            screenshotStrip.addView(screenshotRow);
-            LinearLayout.LayoutParams ssLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            ssLp.bottomMargin = Theme.dp(MainActivity.this, 8);
-            stepsContainer.addView(screenshotStrip, ssLp);
-
-            LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            scLp.topMargin = Theme.dp(MainActivity.this, 6);
-            root.addView(stepsContainer, scLp);
-
-            accHead.setOnClickListener(v -> {
-                stepsExpanded = !stepsExpanded;
-                stepsContainer.setVisibility(stepsExpanded ? View.VISIBLE : View.GONE);
-                accordionArrow.setText(stepsExpanded ? "⌄" : "›");
-            });
-
-            // Inline Todo Checklist Card
-            todoCard = new LinearLayout(MainActivity.this);
-            todoCard.setOrientation(LinearLayout.VERTICAL);
-            todoCard.setBackground(Theme.rounded(MainActivity.this, Theme.SURFACE, Theme.HAIRLINE, 14));
-            todoCard.setPadding(sp, sp, sp, sp);
-            todoCard.setVisibility(View.GONE);
-
-            todoHeader = new TextView(MainActivity.this);
-            todoHeader.setTextColor(Theme.TEXT);
-            todoHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            todoHeader.setTypeface(Typeface.DEFAULT_BOLD);
-            todoCard.addView(todoHeader);
-
-            todoList = new LinearLayout(MainActivity.this);
-            todoList.setOrientation(LinearLayout.VERTICAL);
-            LinearLayout.LayoutParams tlLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            tlLp.topMargin = Theme.dp(MainActivity.this, 6);
-            todoCard.addView(todoList, tlLp);
-
-            LinearLayout.LayoutParams tdCardLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            tdCardLp.topMargin = Theme.dp(MainActivity.this, 8);
-            root.addView(todoCard, tdCardLp);
-
-            // Inline HITL Approval Card
-            approvalCard = new LinearLayout(MainActivity.this);
-            approvalCard.setOrientation(LinearLayout.VERTICAL);
-            approvalCard.setBackground(Theme.rounded(MainActivity.this, Theme.AMBER_BG, Theme.AMBER, 16));
-            approvalCard.setPadding(sp, sp, sp, sp);
-            approvalCard.setVisibility(View.GONE);
-
-            LinearLayout apprHead = new LinearLayout(MainActivity.this);
-            apprHead.setOrientation(LinearLayout.HORIZONTAL);
-            apprHead.setGravity(Gravity.CENTER_VERTICAL);
-            approvalShield = new ImageView(MainActivity.this);
-            approvalShield.setImageResource(R.drawable.ic_shield);
-            approvalShield.setColorFilter(Theme.AMBER);
-            LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(Theme.dp(MainActivity.this, 18), Theme.dp(MainActivity.this, 18));
-            shLp.rightMargin = Theme.dp(MainActivity.this, 8);
-            apprHead.addView(approvalShield, shLp);
-
-            approvalTitle = new TextView(MainActivity.this);
-            approvalTitle.setText("需要你确认或手动接管");
-            approvalTitle.setTextColor(Theme.AMBER);
-            approvalTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            approvalTitle.setTypeface(Typeface.DEFAULT_BOLD);
-            apprHead.addView(approvalTitle, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-            approvalRiskPill = Theme.pillChip(MainActivity.this, "", Theme.SURFACE, Theme.AMBER, Theme.AMBER);
-            approvalRiskPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-            approvalRiskPill.setTypeface(Typeface.DEFAULT_BOLD);
-            approvalRiskPill.setPadding(Theme.dp(MainActivity.this, 9), Theme.dp(MainActivity.this, 3), Theme.dp(MainActivity.this, 9), Theme.dp(MainActivity.this, 3));
-            approvalRiskPill.setVisibility(View.GONE);
-            LinearLayout.LayoutParams rpLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            rpLp.leftMargin = Theme.dp(MainActivity.this, 8);
-            apprHead.addView(approvalRiskPill, rpLp);
-            approvalCard.addView(apprHead);
-
-            approvalText = new TextView(MainActivity.this);
-            approvalText.setTextColor(Theme.TEXT);
-            approvalText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-            approvalText.setLineSpacing(0f, 1.32f);
-            approvalText.setMaxLines(8);
-            approvalText.setEllipsize(TextUtils.TruncateAt.END);
-            approvalText.setOnClickListener(v -> {
-                if (pendingFullReason != null && pendingFullReason.length() > 160) {
-                    UiSheets.showTextSheet(MainActivity.this, "操作确认说明", pendingFullReason);
-                }
-            });
-            LinearLayout.LayoutParams atLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            atLp.topMargin = Theme.dp(MainActivity.this, 7);
-            approvalCard.addView(approvalText, atLp);
-
-            approvalActionDetail = new TextView(MainActivity.this);
-            approvalActionDetail.setTextColor(Theme.TEXT_SOFT);
-            approvalActionDetail.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            approvalActionDetail.setTypeface(Typeface.MONOSPACE);
-            approvalActionDetail.setBackground(Theme.rounded(MainActivity.this, Theme.CODE_BG, Theme.HAIRLINE, 10));
-            approvalActionDetail.setPadding(Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 7), Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 7));
-            approvalActionDetail.setMaxLines(5);
-            approvalActionDetail.setEllipsize(TextUtils.TruncateAt.END);
-            approvalActionDetail.setVisibility(View.GONE);
-            View.OnClickListener openDetailSheet = v -> {
-                if (pendingFullActionDetail != null && !pendingFullActionDetail.isEmpty()) {
-                    UiSheets.showTextSheet(MainActivity.this, "完整操作命令 / 参数", pendingFullActionDetail);
-                }
-            };
-            approvalActionDetail.setOnClickListener(openDetailSheet);
-            LinearLayout.LayoutParams adLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            adLp.topMargin = Theme.dp(MainActivity.this, 7);
-            approvalCard.addView(approvalActionDetail, adLp);
-
-            approvalExpandHint = new TextView(MainActivity.this);
-            approvalExpandHint.setTextColor(Theme.BRAND);
-            approvalExpandHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            approvalExpandHint.setPadding(Theme.dp(MainActivity.this, 2), Theme.dp(MainActivity.this, 4), 0, 0);
-            approvalExpandHint.setVisibility(View.GONE);
-            approvalExpandHint.setOnClickListener(openDetailSheet);
-            approvalCard.addView(approvalExpandHint);
-
-            approvalOptionsBox = new LinearLayout(MainActivity.this);
-            approvalOptionsBox.setOrientation(LinearLayout.VERTICAL);
-            approvalOptionsBox.setVisibility(View.GONE);
-            LinearLayout.LayoutParams optLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            optLp.topMargin = Theme.dp(MainActivity.this, 7);
-            approvalCard.addView(approvalOptionsBox, optLp);
-
-            approvalNote = new EditText(MainActivity.this);
-            approvalNote.setHint("可选说明（如：已输入验证码，请继续）");
-            approvalNote.setHintTextColor(Theme.MUTED);
-            approvalNote.setTextColor(Theme.TEXT);
-            approvalNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            approvalNote.setBackground(Theme.rounded(MainActivity.this, Theme.CODE_BG, Theme.HAIRLINE, 10));
-            approvalNote.setPadding(Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 8), Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 8));
-            LinearLayout.LayoutParams anLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            anLp.topMargin = Theme.dp(MainActivity.this, 8);
-            approvalCard.addView(approvalNote, anLp);
-
-            LinearLayout apprBtns = new LinearLayout(MainActivity.this);
-            apprBtns.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams abLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            abLp.topMargin = Theme.dp(MainActivity.this, 10);
-
-            TextView okBtn = Theme.pillChip(MainActivity.this, "批准并继续", Theme.PRIMARY_BTN, 0, Theme.PRIMARY_BTN_TEXT);
-            okBtn.setTypeface(Typeface.DEFAULT_BOLD);
-            okBtn.setPadding(Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 9), Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 9));
-            okBtn.setOnClickListener(v -> submitApproval(true));
-
-            TextView noBtn = Theme.pillChip(MainActivity.this, "取消", Theme.SURFACE_2, Theme.HAIRLINE, Theme.TEXT_SOFT);
-            noBtn.setPadding(Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 9), Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 9));
-            noBtn.setOnClickListener(v -> submitApproval(false));
-
-            apprBtns.addView(okBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-            LinearLayout.LayoutParams noLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            noLp.leftMargin = Theme.dp(MainActivity.this, 8);
-            apprBtns.addView(noBtn, noLp);
-            approvalCard.addView(apprBtns, abLp);
-
-            approvalScopeBtn = Theme.pillChip(MainActivity.this, "本轮同类免确认", Theme.SURFACE_2, Theme.ACCENT, Theme.ACCENT);
-            approvalScopeBtn.setTypeface(Typeface.DEFAULT_BOLD);
-            approvalScopeBtn.setGravity(Gravity.CENTER);
-            approvalScopeBtn.setPadding(Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 8), Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 8));
-            approvalScopeBtn.setVisibility(View.GONE);
-            approvalScopeBtn.setOnClickListener(v -> submitApproval(true, true, null));
-            LinearLayout.LayoutParams scBtnLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            scBtnLp.topMargin = Theme.dp(MainActivity.this, 8);
-            approvalCard.addView(approvalScopeBtn, scBtnLp);
-
-            LinearLayout.LayoutParams acLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            acLp.topMargin = Theme.dp(MainActivity.this, 10);
-            root.addView(approvalCard, acLp);
-
-            // Live streaming thinking preview (hidden once turn completes)
-            streamPreview = new TextView(MainActivity.this);
-            streamPreview.setTextColor(Theme.MUTED);
-            streamPreview.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-            streamPreview.setLineSpacing(0f, 1.3f);
-            streamPreview.setMaxLines(4);
-            streamPreview.setEllipsize(TextUtils.TruncateAt.START);
-            streamPreview.setVisibility(View.GONE);
-            LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            spLp.topMargin = Theme.dp(MainActivity.this, 8);
-            root.addView(streamPreview, spLp);
-
-            // Clean final assistant text (Markdown rendered, borderless like ChatGPT / Claude / Gemini)
-            answerView = new TextView(MainActivity.this);
-            answerView.setTextColor(Theme.TEXT);
-            answerView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
-            answerView.setLineSpacing(0f, 1.38f);
-            answerView.setTextIsSelectable(true);
-            answerView.setVisibility(View.GONE);
-            LinearLayout.LayoutParams ansLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            ansLp.topMargin = Theme.dp(MainActivity.this, 10);
-            root.addView(answerView, ansLp);
-
-            // Follow-up Action Cards Container (Phase 2 done action_cards)
-            actionCardsContainer = new LinearLayout(MainActivity.this);
-            actionCardsContainer.setOrientation(LinearLayout.VERTICAL);
-            actionCardsContainer.setVisibility(View.GONE);
-            LinearLayout.LayoutParams accsLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            accsLp.topMargin = Theme.dp(MainActivity.this, 8);
-            root.addView(actionCardsContainer, accsLp);
-
-            // Inline Max-Steps Pause Card with Continue buttons
-            continueCard = new LinearLayout(MainActivity.this);
-            continueCard.setOrientation(LinearLayout.VERTICAL);
-            continueCard.setBackground(Theme.rounded(MainActivity.this, Theme.AMBER_BG, Theme.AMBER, 16));
-            continueCard.setPadding(sp, sp, sp, sp);
-            continueCard.setVisibility(View.GONE);
-
-            TextView contTitle = new TextView(MainActivity.this);
-            contTitle.setText("⏸ 已达到步数上限，任务已暂停");
-            contTitle.setTextColor(Theme.AMBER);
-            contTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            contTitle.setTypeface(Typeface.DEFAULT_BOLD);
-            continueCard.addView(contTitle);
-
-            continueText = new TextView(MainActivity.this);
-            continueText.setTextColor(Theme.TEXT);
-            continueText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-            continueText.setLineSpacing(0f, 1.35f);
-            LinearLayout.LayoutParams ctLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            ctLp.topMargin = Theme.dp(MainActivity.this, 6);
-            continueCard.addView(continueText, ctLp);
-
-            LinearLayout contBtns = new LinearLayout(MainActivity.this);
-            contBtns.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams cbsLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            cbsLp.topMargin = Theme.dp(MainActivity.this, 10);
-
-            continueBtn = Theme.pillChip(MainActivity.this, "▶ 继续执行", Theme.PRIMARY_BTN, 0, Theme.PRIMARY_BTN_TEXT);
-            continueBtn.setTypeface(Typeface.DEFAULT_BOLD);
-            continueBtn.setGravity(Gravity.CENTER);
-            continueBtn.setPadding(Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 9), Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 9));
-
-            continueUnlimitedBtn = Theme.pillChip(MainActivity.this, "∞ 无限制继续", Theme.SURFACE, Theme.AMBER, Theme.AMBER);
-            continueUnlimitedBtn.setTypeface(Typeface.DEFAULT_BOLD);
-            continueUnlimitedBtn.setGravity(Gravity.CENTER);
-            continueUnlimitedBtn.setPadding(Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 9), Theme.dp(MainActivity.this, 10), Theme.dp(MainActivity.this, 9));
-
-            contBtns.addView(continueBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-            LinearLayout.LayoutParams cuLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            cuLp.leftMargin = Theme.dp(MainActivity.this, 8);
-            contBtns.addView(continueUnlimitedBtn, cuLp);
-            continueCard.addView(contBtns, cbsLp);
-
-            TextView contHint = new TextView(MainActivity.this);
-            contHint.setText("也可直接在下方输入补充要求，或在「设置 → 高级参数」中开启无限制步数");
-            contHint.setTextColor(Theme.MUTED);
-            contHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            contHint.setLineSpacing(0f, 1.25f);
-            LinearLayout.LayoutParams chLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            chLp.topMargin = Theme.dp(MainActivity.this, 7);
-            continueCard.addView(contHint, chLp);
-
-            LinearLayout.LayoutParams ccLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            ccLp.topMargin = Theme.dp(MainActivity.this, 10);
-            root.addView(continueCard, ccLp);
-
-            // Subtle one-tap "Distill into Skill" action pill shown after task completion
-            cultivateBtn = Theme.pillChip(MainActivity.this, "🌱 提炼为可复用 Skill", Theme.SURFACE, Theme.HAIRLINE, Theme.BRAND);
-            cultivateBtn.setVisibility(View.GONE);
-            LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            );
-            cbLp.topMargin = Theme.dp(MainActivity.this, 10);
-            root.addView(cultivateBtn, cbLp);
-        }
-
-        void setRunningStatus(String text) {
-            liveDot.setBackground(Theme.circle(Theme.ACCENT));
-            accordionTitle.setText(text);
-        }
-
-        void addUsage(long prompt, long cacheHit) {
-            promptTokens += prompt;
-            cacheHitTokens += cacheHit;
-        }
-
-        void updateTodo(JSONArray items, int completed, int total, String activeTitle) {
-            String act = (activeTitle == null || "null".equals(activeTitle)) ? "" : activeTitle.trim();
-            String header = "📋 任务清单 " + completed + "/" + total
-                + (act.isEmpty() ? "" : (" · " + act));
-            todoHeader.setText(header);
-            todoList.removeAllViews();
-            int len = items != null ? items.length() : 0;
-            for (int i = 0; i < len; i++) {
-                JSONObject it = items.optJSONObject(i);
-                if (it == null) continue;
-                String st = it.optString("status", "pending").toLowerCase();
-                String icon;
-                int color;
-                if ("completed".equals(st)) {
-                    icon = "✅ ";
-                    color = Theme.GREEN;
-                } else if ("in_progress".equals(st)) {
-                    icon = "🔄 ";
-                    color = Theme.ACCENT;
-                } else if ("failed".equals(st) || "cancelled".equals(st)) {
-                    icon = "❌ ";
-                    color = Theme.RED;
-                } else {
-                    icon = "⬜ ";
-                    color = Theme.MUTED;
-                }
-                TextView tv = new TextView(MainActivity.this);
-                tv.setText(icon + it.optString("title", ""));
-                tv.setTextColor(color);
-                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-                tv.setLineSpacing(0f, 1.25f);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-                );
-                if (i > 0) lp.topMargin = Theme.dp(MainActivity.this, 3);
-                todoList.addView(tv, lp);
-            }
-            todoCard.setVisibility(len > 0 || total > 0 ? View.VISIBLE : View.GONE);
-        }
-
-        void addStepRow(String headline, String meta, String inspectableDetail) {
-            LinearLayout row = new LinearLayout(MainActivity.this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(0, Theme.dp(MainActivity.this, 4), 0, Theme.dp(MainActivity.this, 4));
-
-            TextView t1 = new TextView(MainActivity.this);
-            t1.setText("• " + headline);
-            t1.setTextColor(Theme.TEXT_SOFT);
-            t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            row.addView(t1, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-            if (meta != null && !meta.isEmpty()) {
-                TextView t2 = new TextView(MainActivity.this);
-                t2.setText(meta);
-                t2.setTextColor(Theme.DIM);
-                t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-                LinearLayout.LayoutParams t2Lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-                );
-                t2Lp.leftMargin = Theme.dp(MainActivity.this, 8);
-                row.addView(t2, t2Lp);
-            }
-
-            if (inspectableDetail != null && !inspectableDetail.isEmpty()) {
-                row.setOnClickListener(v -> UiSheets.showTextSheet(MainActivity.this, headline, inspectableDetail));
-            }
-            stepsContainer.addView(row);
-        }
-
-        boolean canAddScreenshot() {
-            return thumbCount < 12;
-        }
-
-        void addScreenshot(Bitmap bmp) {
-            if (thumbCount >= 12) return;
-            thumbCount++;
-            screenshotStrip.setVisibility(View.VISIBLE);
-            ImageView iv = new ImageView(MainActivity.this);
-            iv.setImageBitmap(bmp);
-            iv.setAdjustViewBounds(true);
-            iv.setMaxHeight(Theme.dp(MainActivity.this, 120));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, Theme.dp(MainActivity.this, 120)
-            );
-            lp.rightMargin = Theme.dp(MainActivity.this, 8);
-            screenshotRow.addView(iv, lp);
-        }
-
-        void appendStreamingDelta(String reasoningDelta, String contentDelta) {
-            if (reasoningDelta != null && !reasoningDelta.isEmpty()) {
-                streamBuf.append(reasoningDelta);
-            }
-            if (contentDelta != null && !contentDelta.isEmpty()) {
-                streamBuf.append(contentDelta);
-            }
-            if (streamBuf.length() > 360) {
-                streamBuf.delete(0, streamBuf.length() - 360);
-            }
-            if (streamBuf.length() > 0) {
-                streamPreview.setText("思考中：" + streamBuf.toString().replace('\n', ' '));
-                streamPreview.setVisibility(View.VISIBLE);
-            }
-        }
-
-        void clearStreamingPreview() {
-            streamBuf.setLength(0);
-            streamPreview.setVisibility(View.GONE);
-        }
-
-        void showApproval(String reqId, int step, String reason, String risk, JSONObject actionObj) {
-            showApproval(reqId, step, reason, risk, actionObj, null, null);
-        }
-
-        void showApproval(
-            String reqId,
-            int step,
-            String reason,
-            String risk,
-            JSONObject actionObj,
-            JSONArray options,
-            String scopeKey
-        ) {
-            pendingReqId = reqId;
-            pendingFullReason = reason == null ? "" : reason;
-            pendingScopeKey = (scopeKey != null && !scopeKey.trim().isEmpty() && !"null".equals(scopeKey.trim()))
-                ? scopeKey.trim()
-                : null;
-            String r = risk == null ? "" : risk.toLowerCase();
-            if ("low".equals(r)) {
-                liveDot.setBackground(Theme.circle(Theme.GREEN));
-                approvalCard.setBackground(Theme.rounded(MainActivity.this, Theme.GREEN_BG, Theme.GREEN, 16));
-                approvalShield.setColorFilter(Theme.GREEN);
-                approvalTitle.setText("只读探测 · 请确认");
-                approvalTitle.setTextColor(Theme.GREEN);
-                approvalRiskPill.setText("低危 · 只读");
-                approvalRiskPill.setTextColor(Theme.GREEN);
-                approvalRiskPill.setBackground(Theme.rounded(MainActivity.this, Theme.SURFACE, Theme.GREEN, 99));
-                approvalRiskPill.setVisibility(View.VISIBLE);
-            } else if ("critical".equals(r)) {
-                liveDot.setBackground(Theme.circle(Theme.RED));
-                approvalCard.setBackground(Theme.rounded(MainActivity.this, Theme.RED_BG, Theme.RED, 16));
-                approvalShield.setColorFilter(Theme.RED);
-                approvalTitle.setText("高权限变更 · 请仔细核对");
-                approvalTitle.setTextColor(Theme.RED);
-                approvalRiskPill.setText("极高危");
-                approvalRiskPill.setTextColor(Theme.RED);
-                approvalRiskPill.setBackground(Theme.rounded(MainActivity.this, Theme.SURFACE, Theme.RED, 99));
-                approvalRiskPill.setVisibility(View.VISIBLE);
-            } else if ("high".equals(r) || "medium".equals(r)) {
-                liveDot.setBackground(Theme.circle(Theme.AMBER));
-                approvalCard.setBackground(Theme.rounded(MainActivity.this, Theme.AMBER_BG, Theme.AMBER, 16));
-                approvalShield.setColorFilter(Theme.AMBER);
-                approvalTitle.setText("需要你确认后继续");
-                approvalTitle.setTextColor(Theme.AMBER);
-                approvalRiskPill.setText("high".equals(r) ? "高危" : "中危");
-                approvalRiskPill.setTextColor(Theme.AMBER);
-                approvalRiskPill.setBackground(Theme.rounded(MainActivity.this, Theme.SURFACE, Theme.AMBER, 99));
-                approvalRiskPill.setVisibility(View.VISIBLE);
-            } else {
-                liveDot.setBackground(Theme.circle(Theme.AMBER));
-                approvalCard.setBackground(Theme.rounded(MainActivity.this, Theme.AMBER_BG, Theme.AMBER, 16));
-                approvalShield.setColorFilter(Theme.AMBER);
-                approvalTitle.setText("需要你确认或手动接管");
-                approvalTitle.setTextColor(Theme.AMBER);
-                approvalRiskPill.setVisibility(View.GONE);
-            }
-
-            approvalText.setText("第 " + step + " 步：" + pendingFullReason);
-            String detail = formatApprovalActionPreview(actionObj);
-            pendingFullActionDetail = detail;
-            if (!detail.isEmpty()) {
-                approvalActionDetail.setText(detail);
-                approvalActionDetail.setVisibility(View.VISIBLE);
-                if (detail.length() > 110 || detail.indexOf('\n') >= 0) {
-                    approvalExpandHint.setText("点击查看完整命令（共 " + detail.length() + " 字）›");
-                    approvalExpandHint.setVisibility(View.VISIBLE);
-                } else {
-                    approvalExpandHint.setVisibility(View.GONE);
-                }
-            } else {
-                approvalActionDetail.setVisibility(View.GONE);
-                approvalExpandHint.setVisibility(View.GONE);
-            }
-            approvalOptionsBox.removeAllViews();
-            int optLen = options != null ? options.length() : 0;
-            int added = 0;
-            for (int i = 0; i < optLen; i++) {
-                String opt = options.optString(i, "").trim();
-                if (opt.isEmpty()) continue;
-                TextView chip = Theme.pillChip(MainActivity.this, opt, Theme.SURFACE_2, Theme.ACCENT, Theme.TEXT);
-                chip.setSingleLine(false);
-                chip.setPadding(Theme.dp(MainActivity.this, 12), Theme.dp(MainActivity.this, 8), Theme.dp(MainActivity.this, 12), Theme.dp(MainActivity.this, 8));
-                LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-                );
-                if (added > 0) cLp.topMargin = Theme.dp(MainActivity.this, 6);
-                final String picked = opt;
-                chip.setOnClickListener(v -> submitApproval(true, false, picked));
-                approvalOptionsBox.addView(chip, cLp);
-                added++;
-            }
-            approvalOptionsBox.setVisibility(added > 0 ? View.VISIBLE : View.GONE);
-            approvalScopeBtn.setVisibility(pendingScopeKey != null ? View.VISIBLE : View.GONE);
-
-            approvalNote.setText("");
-            approvalCard.setVisibility(View.VISIBLE);
-            scrollToBottom();
-            chatScroll.postDelayed(() -> chatScroll.fullScroll(View.FOCUS_DOWN), 80);
-        }
-
-        void hideApproval() {
-            pendingReqId = null;
-            pendingScopeKey = null;
-            approvalCard.setVisibility(View.GONE);
-        }
-
-        void submitApproval(boolean approved) {
-            submitApproval(approved, false, null);
-        }
-
-        void submitApproval(boolean approved, boolean allowSessionScope, String overrideNote) {
-            String id = pendingReqId;
-            if (id == null) return;
-            String inputNote = approvalNote.getText().toString().trim();
-            final String effectiveNote = overrideNote != null ? overrideNote.trim() : inputNote;
-            final boolean scopeAllow = approved && allowSessionScope && pendingScopeKey != null;
-            hideApproval();
-            io.execute(() -> {
-                try {
-                    HarnessApi.resolveApproval(id, approved, effectiveNote, scopeAllow);
-                } catch (Exception ignored) {
-                }
-            });
-        }
-
-        void finishSuccess(String summary, int steps, long totalPrompt, long totalCacheHit) {
-            finishSuccess(summary, steps, totalPrompt, totalCacheHit, null, null);
-        }
-
-        void finishSuccess(String summary, int steps, long totalPrompt, long totalCacheHit, String sid) {
-            finishSuccess(summary, steps, totalPrompt, totalCacheHit, sid, null);
-        }
-
-        void finishSuccess(
-            String summary,
-            int steps,
-            long totalPrompt,
-            long totalCacheHit,
-            String sid,
-            JSONArray actionCards
-        ) {
-            clearStreamingPreview();
-            continueCard.setVisibility(View.GONE);
-            long p = totalPrompt > 0 ? totalPrompt : promptTokens;
-            long c = totalCacheHit > 0 ? totalCacheHit : cacheHitTokens;
-            String cacheStr = p > 0 ? (" · 缓存命中 " + Math.round((c * 100.0) / p) + "%") : "";
-            liveDot.setBackground(Theme.circle(Theme.GREEN));
-            accordionTitle.setText("已完成 " + steps + " 步手机操作" + cacheStr);
-            answerView.setText(MarkdownRenderer.render(summary));
-            answerView.setTextColor(Theme.TEXT);
-            answerView.setVisibility(View.VISIBLE);
-
-            actionCardsContainer.removeAllViews();
-            int cardLen = actionCards != null ? actionCards.length() : 0;
-            int addedCards = 0;
-            for (int i = 0; i < cardLen; i++) {
-                JSONObject card = actionCards.optJSONObject(i);
-                if (card == null) continue;
-                String label = card.optString("label", "").trim();
-                String prompt = card.optString("prompt", "").trim();
-                if (label.isEmpty() || prompt.isEmpty()) continue;
-                TextView pill = Theme.pillChip(MainActivity.this, "✨ " + label, Theme.SURFACE_2, Theme.ACCENT, Theme.TEXT);
-                pill.setSingleLine(false);
-                pill.setPadding(Theme.dp(MainActivity.this, 12), Theme.dp(MainActivity.this, 8), Theme.dp(MainActivity.this, 12), Theme.dp(MainActivity.this, 8));
-                LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-                );
-                if (addedCards > 0) pLp.topMargin = Theme.dp(MainActivity.this, 6);
-                final String cardPrompt = prompt;
-                pill.setOnClickListener(v -> {
-                    if (taskRunning) {
-                        toast("已有任务运行中");
-                    } else {
-                        sendTask(cardPrompt);
-                    }
-                });
-                actionCardsContainer.addView(pill, pLp);
-                addedCards++;
-            }
-            actionCardsContainer.setVisibility(addedCards > 0 ? View.VISIBLE : View.GONE);
-
-            if (sid != null && !sid.isEmpty() && !"null".equals(sid)) {
-                cultivateBtn.setVisibility(View.VISIBLE);
-                cultivateBtn.setOnClickListener(v -> openSkillCultivate(sid));
-            }
-        }
-
-        void finishMaxStepsReached(String notice, int steps, long totalPrompt, long totalCacheHit, String sid) {
-            clearStreamingPreview();
-            long p = totalPrompt > 0 ? totalPrompt : promptTokens;
-            long c = totalCacheHit > 0 ? totalCacheHit : cacheHitTokens;
-            String cacheStr = p > 0 ? (" · 缓存命中 " + Math.round((c * 100.0) / p) + "%") : "";
-            liveDot.setBackground(Theme.circle(Theme.AMBER));
-            accordionTitle.setText("已执行 " + steps + " 步 · 达到步数上限（点击查看步骤）" + cacheStr);
-            answerView.setVisibility(View.GONE);
-            continueText.setText(notice);
-            continueBtn.setOnClickListener(v -> continuePausedSession(sid, null));
-            continueUnlimitedBtn.setOnClickListener(v -> continuePausedSession(sid, 0));
-            continueCard.setVisibility(View.VISIBLE);
-            if (sid != null && !sid.isEmpty() && !"null".equals(sid)) {
-                cultivateBtn.setVisibility(View.VISIBLE);
-                cultivateBtn.setOnClickListener(v -> openSkillCultivate(sid));
-            }
-        }
-
-        void hideContinueCard() {
-            continueCard.setVisibility(View.GONE);
-        }
-
-        void finishError(String msg) {
-            clearStreamingPreview();
-            continueCard.setVisibility(View.GONE);
-            liveDot.setBackground(Theme.circle(Theme.RED));
-            accordionTitle.setText("任务未完成（点击查看步骤）");
-            answerView.setText(msg);
-            answerView.setTextColor(Theme.RED);
-            answerView.setVisibility(View.VISIBLE);
-        }
     }
 
     static String formatMaxStepsNotice(String rawSummary, int totalSteps) {
@@ -3972,7 +3576,10 @@ public class MainActivity extends Activity {
                     if ("ENTER".equals(k)) return "按下回车";
                     return "按键 " + k;
                 case "wake_screen": return "唤醒手机屏幕";
+                case "observe_screen": return "按需查看当前屏幕";
                 case "inspect_screen_visual": return "视觉识别当前屏幕";
+                case "web_fetch": return "抓取网页 " + a.optString("url");
+                case "web_search": return "联网搜索「" + a.optString("query") + "」";
                 case "read_notifications": return "读取系统通知栏";
                 case "clipboard":
                     return "get".equals(a.optString("operation")) ? "读取剪贴板" : "写入剪贴板";

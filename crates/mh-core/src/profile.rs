@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 pub enum HarnessProfile {
     #[default]
     Full,
+    Assistant,
     GuiMinimal,
     Lspilot,
     Kvm,
@@ -17,6 +18,7 @@ impl HarnessProfile {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "full" | "all" | "default" => Some(Self::Full),
+            "assistant" | "chat" | "daily" | "lite" => Some(Self::Assistant),
             "gui_minimal" | "gui-minimal" | "gui" | "minimal" => Some(Self::GuiMinimal),
             "lspilot" | "pilot" | "re" | "hook" => Some(Self::Lspilot),
             "kvm" | "usb_kvm" | "hid" => Some(Self::Kvm),
@@ -28,6 +30,7 @@ impl HarnessProfile {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Full => "full",
+            Self::Assistant => "assistant",
             Self::GuiMinimal => "gui_minimal",
             Self::Lspilot => "lspilot",
             Self::Kvm => "kvm",
@@ -38,11 +41,30 @@ impl HarnessProfile {
     pub fn label_zh(&self) -> &'static str {
         match self {
             Self::Full => "全能模式 (Full)",
+            Self::Assistant => "日常助手 (Assistant)",
             Self::GuiMinimal => "轻量日常 GUI",
             Self::Lspilot => "LSPilot 逆向与 Hook",
             Self::Kvm => "L3 物理 AI KVM",
             Self::Dev => "端上 App / 模块开发",
         }
+    }
+
+    /// Whether this profile skips initial screen observation on startup unless forced.
+    pub fn prefers_lazy_observe(&self) -> bool {
+        matches!(self, Self::Assistant)
+    }
+
+    /// Whether native web search & fetch tools are exposed.
+    pub fn include_web_tools(&self) -> bool {
+        matches!(
+            self,
+            Self::Full | Self::Assistant | Self::Dev | Self::Lspilot
+        )
+    }
+
+    /// Whether read-only structured personal data tools (calendar, contacts, local_docs) are exposed.
+    pub fn include_personal_data(&self) -> bool {
+        matches!(self, Self::Full | Self::Assistant)
     }
 
     /// Whether generic Root `shell` and hardware/forensics probes are included.
@@ -85,7 +107,7 @@ impl HarnessProfile {
         match self {
             Self::Full | Self::Dev => cfg_dev,
             Self::Lspilot => cfg_shell || cfg_dev,
-            Self::GuiMinimal | Self::Kvm => false,
+            Self::Assistant | Self::GuiMinimal | Self::Kvm => false,
         }
     }
 
@@ -102,6 +124,8 @@ mod tests {
     #[test]
     fn parses_profile_aliases_and_scopes_capabilities() {
         assert_eq!(HarnessProfile::parse("full"), Some(HarnessProfile::Full));
+        assert_eq!(HarnessProfile::parse("assistant"), Some(HarnessProfile::Assistant));
+        assert_eq!(HarnessProfile::parse("chat"), Some(HarnessProfile::Assistant));
         assert_eq!(HarnessProfile::parse("GUI"), Some(HarnessProfile::GuiMinimal));
         assert_eq!(
             HarnessProfile::parse("gui-minimal"),
@@ -112,7 +136,17 @@ mod tests {
         assert_eq!(HarnessProfile::parse("studio"), Some(HarnessProfile::Dev));
         assert_eq!(HarnessProfile::parse("unknown"), None);
 
+        let asst = HarnessProfile::Assistant;
+        assert!(asst.prefers_lazy_observe());
+        assert!(asst.include_personal_data());
+        assert!(!asst.include_root_shell(true));
+        assert!(!asst.include_kvm(true));
+        assert!(!asst.include_lspilot(true));
+        assert!(!asst.include_dev_studio(true));
+        assert!(!asst.include_dev_inspect_and_logcat(true, true));
+
         let gui = HarnessProfile::GuiMinimal;
+        assert!(!gui.include_personal_data());
         assert!(!gui.include_root_shell(true));
         assert!(!gui.include_kvm(true));
         assert!(!gui.include_lspilot(true));

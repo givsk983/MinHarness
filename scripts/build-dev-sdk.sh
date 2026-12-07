@@ -3,21 +3,33 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SDK_DIR="${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}"
-if [[ -d "$SDK_DIR/build-tools/36.0.0" ]]; then
-  BUILD_TOOLS="$SDK_DIR/build-tools/36.0.0"
-elif [[ -d "$SDK_DIR/build-tools/35.0.0" ]]; then
-  BUILD_TOOLS="$SDK_DIR/build-tools/35.0.0"
-else
-  echo "ERROR: Missing Android SDK build-tools (36.0.0 or 35.0.0) under $SDK_DIR/build-tools" >&2
+BUILD_TOOLS="${ANDROID_BUILD_TOOLS:-}"
+if [[ -z "$BUILD_TOOLS" && -d "$SDK_DIR/build-tools" ]]; then
+  while IFS= read -r ver; do
+    [[ -n "$ver" ]] || continue
+    cand="$SDK_DIR/build-tools/$ver"
+    if [[ -f "$cand/lib/d8.jar" && -f "$cand/lib/apksigner.jar" && -f "$cand/core-lambda-stubs.jar" ]]; then
+      BUILD_TOOLS="$cand"
+      break
+    fi
+  done < <(ls -1 "$SDK_DIR/build-tools" 2>/dev/null | grep -E '^(37|36|35)\.' | sort -Vr || true)
+fi
+if [[ -z "$BUILD_TOOLS" ]]; then
+  echo "ERROR: Missing Android SDK build-tools (37.x, 36.x, or 35.x) under $SDK_DIR/build-tools" >&2
   exit 1
 fi
 
-if [[ -f "$SDK_DIR/platforms/android-36/android.jar" ]]; then
-  PLATFORM_JAR="$SDK_DIR/platforms/android-36/android.jar"
-elif [[ -f "$SDK_DIR/platforms/android-35/android.jar" ]]; then
-  PLATFORM_JAR="$SDK_DIR/platforms/android-35/android.jar"
-else
-  echo "ERROR: Missing android.jar under $SDK_DIR/platforms" >&2
+PLATFORM_JAR="${ANDROID_PLATFORM_JAR:-}"
+if [[ -z "$PLATFORM_JAR" ]]; then
+  for api in 37 36 35; do
+    if [[ -f "$SDK_DIR/platforms/android-$api/android.jar" ]]; then
+      PLATFORM_JAR="$SDK_DIR/platforms/android-$api/android.jar"
+      break
+    fi
+  done
+fi
+if [[ -z "$PLATFORM_JAR" || ! -f "$PLATFORM_JAR" ]]; then
+  echo "ERROR: Missing android.jar (37, 36, or 35) under $SDK_DIR/platforms" >&2
   exit 1
 fi
 
