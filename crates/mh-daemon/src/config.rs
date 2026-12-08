@@ -134,6 +134,9 @@ pub struct AgentConfigFile {
     pub web_search_api_key: String,
     pub web_search_endpoint: String,
     pub vision_model: String,
+    pub planner_model: String,
+    pub executor_model: String,
+    pub enable_som_overlay: bool,
 }
 
 impl Default for AgentConfigFile {
@@ -162,6 +165,9 @@ impl Default for AgentConfigFile {
             web_search_api_key: String::new(),
             web_search_endpoint: String::new(),
             vision_model: String::new(),
+            planner_model: String::new(),
+            executor_model: String::new(),
+            enable_som_overlay: d.enable_som_overlay,
         }
     }
 }
@@ -441,6 +447,21 @@ impl AppConfig {
                 cfg.agent.memory_dir = md;
             }
         }
+        if let Ok(pm) = std::env::var("MH_PLANNER_MODEL") {
+            if !pm.trim().is_empty() {
+                cfg.agent.planner_model = pm.trim().to_string();
+            }
+        }
+        if let Ok(em) = std::env::var("MH_EXECUTOR_MODEL") {
+            if !em.trim().is_empty() {
+                cfg.agent.executor_model = em.trim().to_string();
+            }
+        }
+        if let Ok(vm) = std::env::var("MH_VISION_MODEL") {
+            if !vm.trim().is_empty() {
+                cfg.agent.vision_model = vm.trim().to_string();
+            }
+        }
         if let Ok(tok) = std::env::var("MH_AUTH_TOKEN") {
             if !tok.trim().is_empty() {
                 cfg.server.auth_token = tok;
@@ -684,6 +705,10 @@ impl AppConfig {
         Path::new(&self.agent.data_dir).join("mcp_clients")
     }
 
+    pub fn ssh_hosts_dir_path(&self) -> PathBuf {
+        Path::new(&self.agent.data_dir).join("ssh_hosts")
+    }
+
     pub fn to_device_config(&self) -> DeviceConfig {
         DeviceConfig {
             transport: self.device.transport,
@@ -738,6 +763,9 @@ impl AppConfig {
                 endpoint: self.agent.web_search_endpoint.clone(),
             },
             vision_model: self.agent.vision_model.clone(),
+            planner_model: self.agent.planner_model.clone(),
+            executor_model: self.agent.executor_model.clone(),
+            enable_som_overlay: self.agent.enable_som_overlay,
             approval_timeout_secs: 0,
         }
     }

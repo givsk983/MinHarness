@@ -235,6 +235,18 @@ async fn execute_scheduled_job(
                     .update_job_last_status(&job.id, "failed")
                     .await;
                 broadcast_scheduler_update(&state, &job, "failed", &msg);
+                state
+                    .channels
+                    .dispatch_proactive_report(
+                        &state,
+                        &job.id,
+                        &job.name,
+                        trigger_source,
+                        "failed",
+                        &msg,
+                        None,
+                    )
+                    .await;
                 return;
             }
             Ok((sid_slot, join_handle)) => {
@@ -291,6 +303,18 @@ async fn execute_scheduled_job(
                     .update_job_last_status(&job.id, status_str)
                     .await;
                 broadcast_scheduler_update(&state, &job, status_str, &summary);
+                state
+                    .channels
+                    .dispatch_proactive_report(
+                        &state,
+                        &job.id,
+                        &job.name,
+                        trigger_source,
+                        status_str,
+                        &summary,
+                        sid.as_deref(),
+                    )
+                    .await;
                 return;
             }
         }

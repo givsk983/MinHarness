@@ -1,16 +1,19 @@
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
+use chrono::Utc;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::fs;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
+use tokio::task::JoinSet;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+const TOOL_CACHE_TTL: Duration = Duration::from_secs(120);
 
 fn default_true() -> bool {
     true
@@ -35,15 +38,156 @@ pub struct McpServerConfig {
     pub timeout_secs: u64,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub tool_allowlist: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpRemoteTool {
     pub server_id: String,
     pub server_name: String,
+    #[serde(default)]
+    pub server_group: String,
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpProbeReport {
+    pub server_id: String,
+    pub server_name: String,
+    pub group: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub tools_count: usize,
+    pub filtered_out_count: usize,
+    #[serde(default)]
+    pub tools: Vec<McpRemoteTool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub probed_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedMcpTools {
+    tools: Vec<McpRemoteTool>,
+    cached_at: Instant,
+    probed_at_ms: i64,
+    latency_ms: u64,
+}
+
+pub fn effective_group_label(group: &str) -> &str {
+    let g = group.trim();
+    if g.is_empty() {
+        "server"
+    } else {
+        g
+    }
+}
+
+pub fn normalize_group_label(raw: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(32)
+        .collect();
+    clean
+}
+
+pub fn normalize_tags(raw: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        let t = item.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let clipped: String = t.chars().take(32).collect();
+        let key = clipped.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(clipped);
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn normalize_tool_allowlist(raw: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        let t = item.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let clipped: String = t.chars().take(128).collect();
+        if seen.insert(clipped.clone()) {
+            out.push(clipped);
+            if out.len() >= 128 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Check whether `tool_name` passes `allowlist` (empty allowlist allows all tools; supports `*` and `prefix*`).
+pub fn is_tool_allowed(allowlist: &[String], tool_name: &str) -> bool {
+    if allowlist.is_empty() {
+        return true;
+    }
+    let name = tool_name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    allowlist.iter().any(|raw| {
+        let pat = raw.trim();
+        if pat.is_empty() {
+            false
+        } else if pat == "*" {
+            true
+        } else if let Some(prefix) = pat.strip_suffix('*') {
+            name.starts_with(prefix)
+        } else {
+            name == pat
+        }
+    })
+}
+
+fn server_matches_filters(
+    cfg: &McpServerConfig,
+    server_id: Option<&str>,
+    group: Option<&str>,
+    tag: Option<&str>,
+) -> bool {
+    if let Some(id) = server_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if cfg.id != id {
+            return false;
+        }
+    }
+    if let Some(g) = group.map(str::trim).filter(|s| !s.is_empty()) {
+        let eff = effective_group_label(&cfg.group);
+        if !eff.eq_ignore_ascii_case(g) {
+            return false;
+        }
+    }
+    if let Some(t) = tag.map(str::trim).filter(|s| !s.is_empty()) {
+        if !cfg.tags.iter().any(|ct| ct.eq_ignore_ascii_case(t)) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Pluggable HTTP JSON-RPC transport for [`McpClientStore`].
@@ -116,6 +260,7 @@ pub struct McpClientStore {
     file_path: PathBuf,
     lock: Arc<Mutex<()>>,
     transport: Arc<dyn McpHttpTransport>,
+    cache: Arc<RwLock<HashMap<String, CachedMcpTools>>>,
 }
 
 impl std::fmt::Debug for McpClientStore {
@@ -137,6 +282,7 @@ impl McpClientStore {
             file_path: root_dir.as_ref().join("mcp_servers.json"),
             lock: Arc::new(Mutex::new(())),
             transport,
+            cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -204,6 +350,9 @@ impl McpClientStore {
             cfg.name = cfg.name.trim().to_string();
         }
         cfg.timeout_secs = cfg.timeout_secs.clamp(3, 180);
+        cfg.group = normalize_group_label(&cfg.group);
+        cfg.tags = normalize_tags(cfg.tags);
+        cfg.tool_allowlist = normalize_tool_allowlist(cfg.tool_allowlist);
 
         let _guard = self.lock.lock().await;
         let mut servers = self.read_all_locked().await?;
@@ -216,6 +365,7 @@ impl McpClientStore {
             servers.push(cfg.clone());
         }
         self.write_all_locked(&servers).await?;
+        self.cache.write().await.remove(&cfg.id);
         Ok(cfg)
     }
 
@@ -229,7 +379,15 @@ impl McpClientStore {
             return Ok(false);
         }
         self.write_all_locked(&servers).await?;
+        self.cache.write().await.remove(needle);
         Ok(true)
+    }
+
+    pub async fn cached_status(&self, server_id: &str) -> Option<(i64, u64, usize)> {
+        let guard = self.cache.read().await;
+        guard
+            .get(server_id.trim())
+            .map(|c| (c.probed_at_ms, c.latency_ms, c.tools.len()))
     }
 
     pub async fn get_server(&self, id: &str) -> Result<McpServerConfig> {
@@ -241,86 +399,215 @@ impl McpClientStore {
             .ok_or_else(|| anyhow!("MCP server '{}' not found", needle))
     }
 
-    pub async fn probe_server(&self, cfg: &McpServerConfig) -> Result<Vec<McpRemoteTool>> {
-        let _init = self
-            .send_jsonrpc(
-                cfg,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": MCP_PROTOCOL_VERSION,
-                        "capabilities": {},
-                        "clientInfo": { "name": "MinHarness", "version": env!("CARGO_PKG_VERSION") }
-                    }
-                }),
-            )
-            .await
-            .with_context(|| format!("MCP initialize failed for '{}'", cfg.id))?;
+    pub async fn probe_server_detailed(&self, cfg: &McpServerConfig) -> McpProbeReport {
+        let t0 = Instant::now();
+        let probed_at_ms = Utc::now().timestamp_millis();
+        let eff_group = effective_group_label(&cfg.group).to_string();
 
-        let list_resp = self
-            .send_jsonrpc(
-                cfg,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/list",
-                    "params": {}
-                }),
-            )
-            .await
-            .with_context(|| format!("MCP tools/list failed for '{}'", cfg.id))?;
+        let res: Result<(Vec<McpRemoteTool>, usize)> = async {
+            let _init = self
+                .send_jsonrpc(
+                    cfg,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": MCP_PROTOCOL_VERSION,
+                            "capabilities": {},
+                            "clientInfo": { "name": "MinHarness", "version": env!("CARGO_PKG_VERSION") }
+                        }
+                    }),
+                )
+                .await
+                .with_context(|| format!("MCP initialize failed for '{}'", cfg.id))?;
 
-        let tools_arr = list_resp
-            .get("result")
-            .and_then(|r| r.get("tools"))
-            .and_then(|t| t.as_array())
-            .ok_or_else(|| anyhow!("MCP server '{}' returned invalid tools/list payload", cfg.id))?;
+            let list_resp = self
+                .send_jsonrpc(
+                    cfg,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/list",
+                        "params": {}
+                    }),
+                )
+                .await
+                .with_context(|| format!("MCP tools/list failed for '{}'", cfg.id))?;
 
-        let mut out = Vec::with_capacity(tools_arr.len());
-        for t in tools_arr {
-            let Some(name) = t.get("name").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            out.push(McpRemoteTool {
+            let tools_arr = list_resp
+                .get("result")
+                .and_then(|r| r.get("tools"))
+                .and_then(|t| t.as_array())
+                .ok_or_else(|| anyhow!("MCP server '{}' returned invalid tools/list payload", cfg.id))?;
+
+            let mut out = Vec::with_capacity(tools_arr.len());
+            let mut filtered_out = 0usize;
+            for t in tools_arr {
+                let Some(name) = t.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if !is_tool_allowed(&cfg.tool_allowlist, name) {
+                    filtered_out += 1;
+                    continue;
+                }
+                out.push(McpRemoteTool {
+                    server_id: cfg.id.clone(),
+                    server_name: cfg.name.clone(),
+                    server_group: eff_group.clone(),
+                    name: name.to_string(),
+                    description: t
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    input_schema: t
+                        .get("inputSchema")
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "type": "object" })),
+                });
+            }
+            Ok((out, filtered_out))
+        }
+        .await;
+
+        let latency_ms = t0.elapsed().as_millis() as u64;
+        match res {
+            Ok((tools, filtered_out_count)) => {
+                let tools_count = tools.len();
+                self.cache.write().await.insert(
+                    cfg.id.clone(),
+                    CachedMcpTools {
+                        tools: tools.clone(),
+                        cached_at: Instant::now(),
+                        probed_at_ms,
+                        latency_ms,
+                    },
+                );
+                McpProbeReport {
+                    server_id: cfg.id.clone(),
+                    server_name: cfg.name.clone(),
+                    group: eff_group,
+                    tags: cfg.tags.clone(),
+                    ok: true,
+                    latency_ms,
+                    tools_count,
+                    filtered_out_count,
+                    tools,
+                    error: None,
+                    probed_at_ms,
+                }
+            }
+            Err(err) => McpProbeReport {
                 server_id: cfg.id.clone(),
                 server_name: cfg.name.clone(),
-                name: name.to_string(),
-                description: t
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                input_schema: t
-                    .get("inputSchema")
-                    .cloned()
-                    .unwrap_or_else(|| json!({ "type": "object" })),
-            });
+                group: eff_group,
+                tags: cfg.tags.clone(),
+                ok: false,
+                latency_ms,
+                tools_count: 0,
+                filtered_out_count: 0,
+                tools: Vec::new(),
+                error: Some(format!("{:#}", err)),
+                probed_at_ms,
+            },
         }
-        Ok(out)
     }
 
-    pub async fn list_tools(&self, server_id: Option<&str>) -> Result<(Vec<McpRemoteTool>, Vec<String>)> {
+    pub async fn probe_server(&self, cfg: &McpServerConfig) -> Result<Vec<McpRemoteTool>> {
+        let report = self.probe_server_detailed(cfg).await;
+        if report.ok {
+            Ok(report.tools)
+        } else {
+            Err(anyhow!(report
+                .error
+                .unwrap_or_else(|| format!("MCP probe failed for '{}'", cfg.id))))
+        }
+    }
+
+    pub async fn probe_fleet(
+        &self,
+        group: Option<&str>,
+        tag: Option<&str>,
+    ) -> Result<Vec<McpProbeReport>> {
         let servers = self.list_servers().await?;
-        let targets: Vec<McpServerConfig> = match server_id.map(str::trim).filter(|s| !s.is_empty())
-        {
-            Some(id) => servers
-                .into_iter()
-                .filter(|s| s.id == id && s.enabled)
-                .collect(),
-            None => servers.into_iter().filter(|s| s.enabled).collect(),
-        };
+        let targets: Vec<McpServerConfig> = servers
+            .into_iter()
+            .filter(|s| s.enabled && server_matches_filters(s, None, group, tag))
+            .collect();
+
+        let mut join_set = JoinSet::new();
+        for srv in targets {
+            let store = self.clone();
+            join_set.spawn(async move { store.probe_server_detailed(&srv).await });
+        }
+
+        let mut reports = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(report) = res {
+                reports.push(report);
+            }
+        }
+        reports.sort_by(|a, b| a.server_id.cmp(&b.server_id));
+        Ok(reports)
+    }
+
+    pub async fn list_tools_filtered(
+        &self,
+        server_id: Option<&str>,
+        group: Option<&str>,
+        tag: Option<&str>,
+        force_refresh: bool,
+    ) -> Result<(Vec<McpRemoteTool>, Vec<String>)> {
+        let servers = self.list_servers().await?;
+        let targets: Vec<McpServerConfig> = servers
+            .into_iter()
+            .filter(|s| s.enabled && server_matches_filters(s, server_id, group, tag))
+            .collect();
 
         let mut tools = Vec::new();
         let mut errors = Vec::new();
-        for srv in targets {
-            match self.probe_server(&srv).await {
-                Ok(mut list) => tools.append(&mut list),
-                Err(err) => errors.push(format!("{}: {:#}", srv.id, err)),
+        let mut to_probe = Vec::new();
+
+        if force_refresh {
+            to_probe = targets;
+        } else {
+            let cache_guard = self.cache.read().await;
+            for srv in targets {
+                if let Some(entry) = cache_guard.get(&srv.id) {
+                    if entry.cached_at.elapsed() < TOOL_CACHE_TTL {
+                        tools.extend(entry.tools.clone());
+                        continue;
+                    }
+                }
+                to_probe.push(srv);
             }
         }
+
+        if !to_probe.is_empty() {
+            let mut join_set = JoinSet::new();
+            for srv in to_probe {
+                let store = self.clone();
+                join_set.spawn(async move { store.probe_server_detailed(&srv).await });
+            }
+            while let Some(res) = join_set.join_next().await {
+                if let Ok(report) = res {
+                    if report.ok {
+                        tools.extend(report.tools);
+                    } else if let Some(err) = report.error {
+                        errors.push(format!("{}: {}", report.server_id, err));
+                    }
+                }
+            }
+        }
+
+        tools.sort_by(|a, b| a.server_id.cmp(&b.server_id).then_with(|| a.name.cmp(&b.name)));
+        errors.sort();
         Ok((tools, errors))
+    }
+
+    pub async fn list_tools(&self, server_id: Option<&str>) -> Result<(Vec<McpRemoteTool>, Vec<String>)> {
+        self.list_tools_filtered(server_id, None, None, false).await
     }
 
     pub async fn call_tool(
@@ -332,6 +619,13 @@ impl McpClientStore {
         let cfg = self.get_server(server_id).await?;
         if !cfg.enabled {
             return Err(anyhow!("MCP server '{}' is disabled", cfg.id));
+        }
+        if !is_tool_allowed(&cfg.tool_allowlist, tool_name) {
+            return Err(anyhow!(
+                "MCP tool '{}' is not allowed by tool_allowlist for server '{}'",
+                tool_name,
+                cfg.id
+            ));
         }
         let resp = self
             .send_jsonrpc(
@@ -524,6 +818,9 @@ mod tests {
                 enabled: true,
                 timeout_secs: 10,
                 description: "Remote OCR helper".into(),
+                group: "server".into(),
+                tags: vec!["ocr".into()],
+                tool_allowlist: Vec::new(),
             })
             .await
             .unwrap();
@@ -544,6 +841,9 @@ mod tests {
                 enabled: true,
                 timeout_secs: 10,
                 description: "Remote OCR helper".into(),
+                group: "server".into(),
+                tags: vec!["ocr".into()],
+                tool_allowlist: Vec::new(),
             })
             .await
             .unwrap();
@@ -551,7 +851,8 @@ mod tests {
         let (tools, errs) = store.list_tools(None).await.unwrap();
         assert!(errs.is_empty(), "unexpected mcp probe errs: {:?}", errs);
         assert_eq!(tools.len(), 2);
-        assert_eq!(tools[0].name, "ocr_extract");
+        assert!(tools.iter().any(|t| t.name == "ocr_extract"));
+        assert!(tools.iter().any(|t| t.name == "bad_tool"));
 
         let res = store
             .call_tool("ocr_remote", "ocr_extract", json!({ "image_hint": "bios_menu" }))
@@ -567,6 +868,189 @@ mod tests {
 
         assert!(store.delete_server("ocr_remote").await.unwrap());
         assert!(store.list_servers().await.unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    struct CountingFleetTransport {
+        probe_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl McpHttpTransport for CountingFleetTransport {
+        async fn post_jsonrpc(
+            &self,
+            cfg: &McpServerConfig,
+            payload: &Value,
+        ) -> Result<(u16, String, String)> {
+            if cfg.id == "offline_nas" {
+                return Err(anyhow!("connection refused"));
+            }
+            let id = payload.get("id").cloned().unwrap_or(json!(1));
+            let method = payload.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            match method {
+                "initialize" => Ok((
+                    200,
+                    "application/json".into(),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": MCP_PROTOCOL_VERSION }
+                    })
+                    .to_string(),
+                )),
+                "tools/list" => {
+                    self.probe_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let tools = if cfg.id == "desktop_mac" {
+                        json!([
+                            { "name": "fs_read", "description": "Read file", "inputSchema": { "type": "object" } },
+                            { "name": "fs_list", "description": "List dir", "inputSchema": { "type": "object" } },
+                            { "name": "shell_danger", "description": "Run local shell", "inputSchema": { "type": "object" } }
+                        ])
+                    } else {
+                        json!([
+                            { "name": "nas_status", "description": "NAS health", "inputSchema": { "type": "object" } }
+                        ])
+                    };
+                    Ok((
+                        200,
+                        "application/json".into(),
+                        json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools } }).to_string(),
+                    ))
+                }
+                "tools/call" => {
+                    let name = payload["params"]["name"].as_str().unwrap_or("");
+                    Ok((
+                        200,
+                        "application/json".into(),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "content": [{ "type": "text", "text": format!("ok:{}", name) }] }
+                        })
+                        .to_string(),
+                    ))
+                }
+                _ => Ok((404, "text/plain".into(), "not found".into())),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn m2_mcp_fleet_groups_tags_allowlist_cache_and_probe() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = std::env::temp_dir().join(format!("mh_mcp_m2_{}", Uuid::new_v4()));
+        let transport = Arc::new(CountingFleetTransport {
+            probe_calls: AtomicUsize::new(0),
+        });
+        let store = McpClientStore::with_transport(&tmp, transport.clone());
+
+        store
+            .upsert_server(McpServerConfig {
+                id: "desktop_mac".into(),
+                name: "Mac Studio".into(),
+                endpoint: "https://desktop.local/mcp".into(),
+                bearer_token: String::new(),
+                headers: HashMap::new(),
+                enabled: true,
+                timeout_secs: 10,
+                description: "Desktop dev tools".into(),
+                group: "Desktop".into(),
+                tags: vec!["macos".into(), "work".into(), "MACOS".into()],
+                tool_allowlist: vec!["fs_*".into()],
+            })
+            .await
+            .unwrap();
+
+        store
+            .upsert_server(McpServerConfig {
+                id: "nas_synology".into(),
+                name: "Home NAS".into(),
+                endpoint: "https://nas.local/mcp".into(),
+                bearer_token: String::new(),
+                headers: HashMap::new(),
+                enabled: true,
+                timeout_secs: 10,
+                description: "NAS tools".into(),
+                group: "nas".into(),
+                tags: vec!["storage".into()],
+                tool_allowlist: vec![],
+            })
+            .await
+            .unwrap();
+
+        store
+            .upsert_server(McpServerConfig {
+                id: "offline_nas".into(),
+                name: "Offline NAS".into(),
+                endpoint: "https://offline.local/mcp".into(),
+                bearer_token: String::new(),
+                headers: HashMap::new(),
+                enabled: true,
+                timeout_secs: 5,
+                description: "Unreachable node".into(),
+                group: "nas".into(),
+                tags: vec!["backup".into()],
+                tool_allowlist: vec![],
+            })
+            .await
+            .unwrap();
+
+        // 1. Group filter & allowlist filter on probe_server
+        let (desktop_tools, desktop_errs) = store
+            .list_tools_filtered(None, Some("desktop"), None, false)
+            .await
+            .unwrap();
+        assert!(desktop_errs.is_empty());
+        assert_eq!(desktop_tools.len(), 2);
+        assert!(desktop_tools.iter().all(|t| t.name.starts_with("fs_") && t.server_group == "desktop"));
+        assert_eq!(transport.probe_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Second query hits TTL cache without re-probing transport
+        let (cached_tools, _) = store
+            .list_tools_filtered(None, None, Some("work"), false)
+            .await
+            .unwrap();
+        assert_eq!(cached_tools.len(), 2);
+        assert_eq!(transport.probe_calls.load(Ordering::SeqCst), 1);
+        assert!(store.cached_status("desktop_mac").await.is_some());
+
+        // 3. Force refresh triggers live probe again
+        let _ = store
+            .list_tools_filtered(Some("desktop_mac"), None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(transport.probe_calls.load(Ordering::SeqCst), 2);
+
+        // 4. call_tool enforces tool_allowlist
+        let ok_call = store.call_tool("desktop_mac", "fs_read", json!({})).await.unwrap();
+        assert_eq!(ok_call, "ok:fs_read");
+        let denied_call = store
+            .call_tool("desktop_mac", "shell_danger", json!({}))
+            .await
+            .unwrap_err();
+        assert!(denied_call.to_string().contains("tool_allowlist"));
+
+        // 5. probe_fleet handles mixed online/offline NAS nodes gracefully
+        let nas_reports = store.probe_fleet(Some("nas"), None).await.unwrap();
+        assert_eq!(nas_reports.len(), 2);
+        let online_rep = nas_reports.iter().find(|r| r.server_id == "nas_synology").unwrap();
+        let offline_rep = nas_reports.iter().find(|r| r.server_id == "offline_nas").unwrap();
+        assert!(online_rep.ok);
+        assert_eq!(online_rep.tools_count, 1);
+        assert!(!offline_rep.ok);
+        assert!(offline_rep.error.as_deref().unwrap_or("").contains("connection refused"));
+
+        // 6. Legacy JSON without new fields deserializes cleanly
+        let legacy: McpServerConfig = serde_json::from_str(
+            r#"{"id":"legacy1","name":"Legacy","endpoint":"http://127.0.0.1:9000/mcp"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.group, "");
+        assert!(legacy.tags.is_empty());
+        assert!(legacy.tool_allowlist.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

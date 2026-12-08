@@ -63,6 +63,7 @@ pub struct ToolBuildFlags {
     pub enable_spill: bool,
     pub enable_subagent: bool,
     pub enable_mcp_clients: bool,
+    pub enable_ssh_hosts: bool,
 }
 
 /// Build the profile-scoped tool definitions passed to the LLM (`dsh-official-bundles` style).
@@ -85,6 +86,7 @@ pub fn build_tools_for_profile(
         enable_spill,
         enable_subagent: false,
         enable_mcp_clients: false,
+        enable_ssh_hosts: false,
     })
 }
 
@@ -995,17 +997,20 @@ pub fn build_tools_with_flags(flags: ToolBuildFlags) -> Vec<ToolDefinition> {
     if flags.enable_mcp_clients {
         tools.push(tool(
             "mcp_list_tools",
-            "Discover tools exposed by external MCP servers registered in MinHarness (e.g. remote PC tools, DeepSeek-OCR-2 service, HomeAssistant).",
+            "Discover tools exposed by external MCP servers registered in MinHarness (e.g. Desktop, NAS, Server tools, remote OCR). Supports filtering by server_id, group, or tag, and uses a short TTL cache unless refresh=true.",
             json!({
                 "type": "object",
                 "properties": {
-                    "server_id": { "type": "string", "description": "Optional server_id filter; omit to probe all enabled external MCP servers." }
+                    "server_id": { "type": "string", "description": "Optional server_id filter." },
+                    "group": { "type": "string", "description": "Optional host group filter (e.g. desktop, nas, server)." },
+                    "tag": { "type": "string", "description": "Optional tag filter." },
+                    "refresh": { "type": "boolean", "default": false, "description": "Set true to bypass cache and probe live servers." }
                 }
             }),
         ));
         tools.push(tool(
             "mcp_call_tool",
-            "Invoke a tool on a registered external MCP server (subject to safety policy approval in safe_gui mode).",
+            "Invoke a tool on a registered external MCP server (subject to tool_allowlist and safety policy approval in safe_gui mode).",
             json!({
                 "type": "object",
                 "properties": {
@@ -1014,6 +1019,34 @@ pub fn build_tools_with_flags(flags: ToolBuildFlags) -> Vec<ToolDefinition> {
                     "arguments_json": { "type": "string", "default": "{}", "description": "JSON object string of arguments for the remote MCP tool." }
                 },
                 "required": ["server_id", "tool_name"]
+            }),
+        ));
+    }
+
+    if flags.enable_ssh_hosts {
+        tools.push(tool(
+            "ssh_list_hosts",
+            "List pre-registered remote Desktop/NAS/Server SSH hosts configured for key-only BatchMode access (never exposes secrets).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "group": { "type": "string", "description": "Optional group filter (desktop, nas, server)." },
+                    "tag": { "type": "string", "description": "Optional tag filter." }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "ssh_exec",
+            "Execute a shell command on a pre-registered SSH host using public-key BatchMode=yes (audited by shell_audit; read-only diagnostics allow session approval, writes/sudo require per-call confirmation, destructive commands are blocked). Provide a clear Chinese `purpose`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "host_id": { "type": "string", "description": "Target SSH host ID from ssh_list_hosts." },
+                    "command": { "type": "string", "description": "Shell command to run on the remote host." },
+                    "timeout_secs": { "type": "integer", "minimum": 3, "maximum": 300, "description": "Optional timeout override in seconds (3..300)." },
+                    "purpose": { "type": "string", "description": "Plain-language explanation (default Chinese) of what this command checks or changes." }
+                },
+                "required": ["host_id", "command"]
             }),
         ));
     }
@@ -1182,6 +1215,11 @@ pub fn parse_tool_call(name: &str, raw_args: &str) -> Result<GuiAction> {
             .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f.round() as u64)))
             .map(|n| n as u32)
     };
+    let get_element_id = || -> Option<u32> {
+        get_u32("element_id")
+            .or_else(|| get_u32("mark_id"))
+            .or_else(|| get_u32("id"))
+    };
 
     match name {
         "launch_app" => Ok(GuiAction::LaunchApp {
@@ -1190,8 +1228,8 @@ pub fn parse_tool_call(name: &str, raw_args: &str) -> Result<GuiAction> {
         "open_uri" => Ok(GuiAction::OpenUri {
             uri: get_str("uri")?,
         }),
-        "tap" => {
-            let element_id = get_u32("element_id");
+        "tap" | "tap_element" => {
+            let element_id = get_element_id();
             let x = get_u16("x");
             let y = get_u16("y");
             if element_id.is_none() && (x.is_none() || y.is_none()) {
@@ -1200,7 +1238,7 @@ pub fn parse_tool_call(name: &str, raw_args: &str) -> Result<GuiAction> {
             Ok(GuiAction::Tap { element_id, x, y })
         }
         "double_tap" => {
-            let element_id = get_u32("element_id");
+            let element_id = get_element_id();
             let x = get_u16("x");
             let y = get_u16("y");
             if element_id.is_none() && (x.is_none() || y.is_none()) {
@@ -1211,7 +1249,7 @@ pub fn parse_tool_call(name: &str, raw_args: &str) -> Result<GuiAction> {
             Ok(GuiAction::DoubleTap { element_id, x, y })
         }
         "long_press" => {
-            let element_id = get_u32("element_id");
+            let element_id = get_element_id();
             let x = get_u16("x");
             let y = get_u16("y");
             if element_id.is_none() && (x.is_none() || y.is_none()) {
@@ -1800,7 +1838,19 @@ pub fn parse_tool_call(name: &str, raw_args: &str) -> Result<GuiAction> {
             server_id: v
                 .get("server_id")
                 .and_then(|x| x.as_str())
-                .map(String::from),
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            group: v
+                .get("group")
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            tag: v
+                .get("tag")
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            refresh: v.get("refresh").and_then(|x| x.as_bool()).unwrap_or(false),
         }),
         "mcp_call_tool" => {
             let arguments_json = match v.get("arguments_json") {
@@ -1816,6 +1866,35 @@ pub fn parse_tool_call(name: &str, raw_args: &str) -> Result<GuiAction> {
                 server_id: get_str("server_id")?,
                 tool_name: get_str("tool_name")?,
                 arguments_json,
+            })
+        }
+        "ssh_list_hosts" => Ok(GuiAction::SshListHosts {
+            group: v
+                .get("group")
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            tag: v
+                .get("tag")
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        }),
+        "ssh_exec" => {
+            let host_id = get_str("host_id")?.trim().to_string();
+            let command = get_str("command")?.trim().to_string();
+            if host_id.is_empty() || command.is_empty() {
+                return Err(anyhow!("ssh_exec requires non-empty 'host_id' and 'command'"));
+            }
+            Ok(GuiAction::SshExec {
+                host_id,
+                command,
+                timeout_secs: v.get("timeout_secs").and_then(|x| x.as_u64()),
+                purpose: v
+                    .get("purpose")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
             })
         }
         "web_fetch" => Ok(GuiAction::WebFetch {
@@ -2140,5 +2219,96 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn m1_tap_element_and_mark_id_alias_parse() {
+        let a1 = parse_tool_call("tap_element", r#"{"mark_id":7}"#).unwrap();
+        assert!(matches!(
+            a1,
+            GuiAction::Tap {
+                element_id: Some(7),
+                x: None,
+                y: None
+            }
+        ));
+        let a2 = parse_tool_call("tap", r#"{"id":12}"#).unwrap();
+        assert!(matches!(
+            a2,
+            GuiAction::Tap {
+                element_id: Some(12),
+                x: None,
+                y: None
+            }
+        ));
+        let a3 = parse_tool_call("double_tap", r#"{"mark_id":3}"#).unwrap();
+        assert!(matches!(
+            a3,
+            GuiAction::DoubleTap {
+                element_id: Some(3),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn m2_mcp_list_and_ssh_tools_parse_and_schema_flags() {
+        let with_ssh = build_tools_with_flags(ToolBuildFlags {
+            enable_mcp_clients: true,
+            enable_ssh_hosts: true,
+            ..Default::default()
+        });
+        assert!(with_ssh.iter().any(|t| t.function.name == "ssh_list_hosts"));
+        assert!(with_ssh.iter().any(|t| t.function.name == "ssh_exec"));
+
+        let without_ssh = build_tools_with_flags(ToolBuildFlags {
+            enable_mcp_clients: true,
+            enable_ssh_hosts: false,
+            ..Default::default()
+        });
+        assert!(!without_ssh.iter().any(|t| t.function.name == "ssh_list_hosts"));
+        assert!(!without_ssh.iter().any(|t| t.function.name == "ssh_exec"));
+
+        let mcp_filtered = parse_tool_call(
+            "mcp_list_tools",
+            r#"{"group":"nas","tag":"storage","refresh":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            mcp_filtered,
+            GuiAction::McpListTools {
+                server_id: None,
+                group: Some(ref g),
+                tag: Some(ref t),
+                refresh: true,
+            } if g == "nas" && t == "storage"
+        ));
+
+        let ssh_list = parse_tool_call("ssh_list_hosts", r#"{"group":"desktop"}"#).unwrap();
+        assert!(matches!(
+            ssh_list,
+            GuiAction::SshListHosts {
+                group: Some(ref g),
+                tag: None
+            } if g == "desktop"
+        ));
+
+        let ssh_exec = parse_tool_call(
+            "ssh_exec",
+            r#"{"host_id":"nas_main","command":"df -h","timeout_secs":15,"purpose":"检查磁盘占用"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            ssh_exec,
+            GuiAction::SshExec {
+                ref host_id,
+                ref command,
+                timeout_secs: Some(15),
+                purpose: Some(ref p),
+            } if host_id == "nas_main" && command == "df -h" && p == "检查磁盘占用"
+        ));
+
+        assert!(parse_tool_call("ssh_exec", r#"{"host_id":" ","command":"df"}"#).is_err());
+        assert!(parse_tool_call("ssh_exec", r#"{"host_id":"nas","command":"  "}"#).is_err());
     }
 }

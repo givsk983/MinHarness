@@ -107,6 +107,148 @@ public final class HarnessApi {
         return postJson("/api/vdisplay", body, 8000);
     }
 
+    public static final class VDisplayFrame {
+        public enum Status {
+            FRAME,
+            UNCHANGED,
+            WAITING_FRAME,
+            INACTIVE,
+            ERROR
+        }
+
+        public final Status status;
+        public final Bitmap bitmap;
+        public final long frameSeq;
+        public final int displayId;
+        public final int width;
+        public final int height;
+        public final String error;
+
+        VDisplayFrame(
+            Status status,
+            Bitmap bitmap,
+            long frameSeq,
+            int displayId,
+            int width,
+            int height,
+            String error
+        ) {
+            this.status = status;
+            this.bitmap = bitmap;
+            this.frameSeq = frameSeq;
+            this.displayId = displayId;
+            this.width = width;
+            this.height = height;
+            this.error = error;
+        }
+    }
+
+    public static VDisplayFrame fetchVirtualDisplayPreviewFrame(int maxDim, int quality, long sinceSeq) {
+        HttpURLConnection conn = null;
+        try {
+            int effMaxDim = Math.max(240, Math.min(2160, maxDim));
+            int effQuality = Math.max(30, Math.min(95, quality));
+            StringBuilder url = new StringBuilder(DaemonManager.getClientBaseUrl())
+                .append("/api/vdisplay/screenshot?max_dim=").append(effMaxDim)
+                .append("&quality=").append(effQuality);
+            if (sinceSeq > 0) {
+                url.append("&since_seq=").append(sinceSeq);
+            }
+            conn = (HttpURLConnection) new URL(url.toString()).openConnection();
+            attachAuth(conn);
+            conn.setConnectTimeout(2000);
+            conn.setReadTimeout(3500);
+            int code = conn.getResponseCode();
+
+            long seq = parseHeaderLong(conn.getHeaderField("X-VDisplay-Frame-Seq"), 0L);
+            int dispId = (int) parseHeaderLong(conn.getHeaderField("X-VDisplay-Id"), 0L);
+            int[] dims = parseSizeHeader(conn.getHeaderField("X-VDisplay-Size"));
+            int w = dims[0];
+            int h = dims[1];
+            String stateHdr = conn.getHeaderField("X-VDisplay-State");
+
+            if (code == 200) {
+                byte[] bytes = readAllBytes(conn.getInputStream());
+                Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                if (bmp == null) {
+                    return new VDisplayFrame(
+                        VDisplayFrame.Status.ERROR, null, seq, dispId, w, h, "decode failed"
+                    );
+                }
+                return new VDisplayFrame(VDisplayFrame.Status.FRAME, bmp, seq, dispId, w, h, null);
+            }
+            if (code == 304) {
+                return new VDisplayFrame(
+                    VDisplayFrame.Status.UNCHANGED, null, seq > 0 ? seq : sinceSeq, dispId, w, h, null
+                );
+            }
+
+            InputStream errStream = conn.getErrorStream();
+            String errBody = errStream != null
+                ? new String(readAllBytes(errStream), StandardCharsets.UTF_8)
+                : "";
+            String errState = stateHdr != null ? stateHdr.trim() : "";
+            String errMsg = "HTTP " + code;
+            if (!errBody.isEmpty()) {
+                try {
+                    JSONObject obj = new JSONObject(errBody);
+                    if (errState.isEmpty()) errState = obj.optString("state", "");
+                    if (dispId <= 0) dispId = obj.optInt("display_id", 0);
+                    if (w <= 0) w = obj.optInt("width", 0);
+                    if (h <= 0) h = obj.optInt("height", 0);
+                    String msg = obj.optString("error", "");
+                    if (!msg.isEmpty()) errMsg = msg;
+                } catch (Exception ignored) {
+                }
+            }
+            if (code == 404 && "waiting_frame".equalsIgnoreCase(errState)) {
+                return new VDisplayFrame(
+                    VDisplayFrame.Status.WAITING_FRAME, null, 0L, dispId, w, h, errMsg
+                );
+            }
+            if (code == 404 && "inactive".equalsIgnoreCase(errState)) {
+                return new VDisplayFrame(
+                    VDisplayFrame.Status.INACTIVE, null, 0L, 0, 0, 0, errMsg
+                );
+            }
+            return new VDisplayFrame(VDisplayFrame.Status.ERROR, null, 0L, dispId, w, h, errMsg);
+        } catch (Exception e) {
+            return new VDisplayFrame(
+                VDisplayFrame.Status.ERROR,
+                null,
+                0L,
+                0,
+                0,
+                0,
+                e.getMessage() != null ? e.getMessage() : "network error"
+            );
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static long parseHeaderLong(String raw, long fallback) {
+        if (raw == null || raw.trim().isEmpty()) return fallback;
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
+    private static int[] parseSizeHeader(String raw) {
+        int[] out = new int[]{0, 0};
+        if (raw == null) return out;
+        int idx = raw.indexOf('x');
+        if (idx <= 0 || idx >= raw.length() - 1) return out;
+        try {
+            out[0] = Integer.parseInt(raw.substring(0, idx).trim());
+            out[1] = Integer.parseInt(raw.substring(idx + 1).trim());
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
     public static Bitmap fetchVirtualDisplayScreenshot() {
         HttpURLConnection conn = null;
         try {
@@ -700,9 +842,82 @@ public final class HarnessApi {
         return obj.optJSONArray("clients") != null ? obj.getJSONArray("clients") : new JSONArray();
     }
 
+    public static JSONObject saveMcpClient(JSONObject payload) throws Exception {
+        return postJson("/api/mcp/clients", payload != null ? payload : new JSONObject(), 8000);
+    }
+
+    public static JSONObject deleteMcpClient(String id) throws Exception {
+        String enc = URLEncoder.encode(id, "UTF-8");
+        return deleteJson("/api/mcp/clients/" + enc, 5000);
+    }
+
     public static JSONObject probeMcpClient(String id) throws Exception {
         String enc = URLEncoder.encode(id, "UTF-8");
         return postJson("/api/mcp/clients/" + enc + "/probe", new JSONObject(), 15000);
+    }
+
+    public static JSONObject probeAllMcpClients(String groupOrNull) throws Exception {
+        JSONObject body = new JSONObject();
+        if (groupOrNull != null && !groupOrNull.trim().isEmpty()) {
+            body.put("group", groupOrNull.trim());
+        }
+        return postJson("/api/mcp/clients/probe-all", body, 25000);
+    }
+
+    public static JSONArray listSshHosts() throws Exception {
+        JSONObject obj = getJson("/api/ssh/hosts", 5000);
+        return obj.optJSONArray("hosts") != null ? obj.getJSONArray("hosts") : new JSONArray();
+    }
+
+    public static JSONObject saveSshHost(JSONObject payload) throws Exception {
+        return postJson("/api/ssh/hosts", payload != null ? payload : new JSONObject(), 6000);
+    }
+
+    public static JSONObject deleteSshHost(String id) throws Exception {
+        String enc = URLEncoder.encode(id, "UTF-8");
+        return deleteJson("/api/ssh/hosts/" + enc, 5000);
+    }
+
+    public static JSONObject probeSshHost(String id) throws Exception {
+        String enc = URLEncoder.encode(id, "UTF-8");
+        return postJson("/api/ssh/hosts/" + enc + "/probe", new JSONObject(), 18000);
+    }
+
+    public static JSONObject probeAllSshHosts(String groupOrNull) throws Exception {
+        JSONObject body = new JSONObject();
+        if (groupOrNull != null && !groupOrNull.trim().isEmpty()) {
+            body.put("group", groupOrNull.trim());
+        }
+        return postJson("/api/ssh/hosts/probe-all", body, 25000);
+    }
+
+    public static JSONArray listChannels() throws Exception {
+        JSONObject obj = getJson("/api/channels", 5000);
+        return obj.optJSONArray("channels") != null ? obj.getJSONArray("channels") : new JSONArray();
+    }
+
+    public static JSONObject saveChannel(JSONObject body) throws Exception {
+        return postJson("/api/channels", body, 6000);
+    }
+
+    public static JSONObject deleteChannel(String id) throws Exception {
+        String enc = URLEncoder.encode(id, "UTF-8");
+        return deleteJson("/api/channels/" + enc, 5000);
+    }
+
+    public static JSONObject startChannel(String id) throws Exception {
+        String enc = URLEncoder.encode(id, "UTF-8");
+        return postJson("/api/channels/" + enc + "/start", new JSONObject(), 6000);
+    }
+
+    public static JSONObject stopChannel(String id) throws Exception {
+        String enc = URLEncoder.encode(id, "UTF-8");
+        return postJson("/api/channels/" + enc + "/stop", new JSONObject(), 6000);
+    }
+
+    public static JSONObject testChannel(String id) throws Exception {
+        String enc = URLEncoder.encode(id, "UTF-8");
+        return postJson("/api/channels/" + enc + "/test", new JSONObject(), 15000);
     }
 
     public static JSONArray listSessions() throws Exception {

@@ -51,6 +51,7 @@ public class MainActivity extends Activity {
     private static final int REQ_CAMERA_ATTACH_PERM = 2006;
     private static final int REQ_CAPTURE_PHOTO = 2007;
     private static final int REQ_PICK_IMAGE = 2008;
+    private static final int REQ_OVERLAY_VDISPLAY_PREVIEW = 2009;
     private static final String PERM_ACCESS_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK";
     public static final String ACTION_QUICK_ASK = "com.minharness.app.ACTION_QUICK_ASK";
     public static final String EXTRA_QUICK_ASK = "extra_quick_ask";
@@ -166,6 +167,7 @@ public class MainActivity extends Activity {
     private int greetingSeed = new java.util.Random().nextInt(100000);
     private String selectedSkillId = null;
     private String selectedSkillName = null;
+    private final Runnable previewStateListener = () -> runOnUiThread(this::syncVirtualDisplayComposerChip);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -183,6 +185,8 @@ public class MainActivity extends Activity {
         }
         drawerWidthPx = Theme.dp(this, 296);
         buildUi();
+        FloatingControlService.addPreviewStateListener(previewStateListener);
+        syncVirtualDisplayComposerChip();
         Theme.applySystemBars(getWindow(), false);
         refreshModelModePills();
         requestNotifPermissionIfNeeded();
@@ -295,6 +299,7 @@ public class MainActivity extends Activity {
         super.onResume();
         isInForeground = true;
         syncOverlayIndicators();
+        syncVirtualDisplayComposerChip();
         if (welcomeScroll != null && welcomeScroll.getVisibility() == View.VISIBLE) {
             refreshHomeGreeting();
         }
@@ -321,6 +326,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        FloatingControlService.removePreviewStateListener(previewStateListener);
         if (sseListenerRegistered) {
             HarnessEventHub.removeListener(sseListener);
             sseListenerRegistered = false;
@@ -347,6 +353,12 @@ public class MainActivity extends Activity {
                 startOverlayService();
             } else {
                 toast("未授予悬浮窗权限");
+            }
+        } else if (requestCode == REQ_OVERLAY_VDISPLAY_PREVIEW) {
+            if (Settings.canDrawOverlays(this)) {
+                showVirtualDisplayPreview();
+            } else {
+                toast("未授予悬浮窗权限，无法开启虚拟屏预览小窗");
             }
         } else if (requestCode == REQ_CAPTURE_PHOTO) {
             final Uri capturedUri = pendingCameraUri;
@@ -418,21 +430,21 @@ public class MainActivity extends Activity {
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
 
-        View cameraRow = UiSheets.makeActionRow(this, "📷  拍照", "调用系统相机拍摄照片并附带发送");
+        View cameraRow = UiSheets.makeActionRow(this, "拍照", "调用系统相机拍摄照片并附带发送");
         cameraRow.setOnClickListener(v -> {
             host.dialog.dismiss();
             capturePhotoClicked();
         });
         body.addView(cameraRow);
 
-        View imageRow = UiSheets.makeActionRow(this, "🖼️  图片", "从相册选择一张或多张图片");
+        View imageRow = UiSheets.makeActionRow(this, "图片", "从相册选择一张或多张图片");
         imageRow.setOnClickListener(v -> {
             host.dialog.dismiss();
             pickImagesClicked();
         });
         UiSheets.addWithTopMargin(body, imageRow, 8);
 
-        View fileRow = UiSheets.makeActionRow(this, "📄  文件", "选择文档、代码、日志等本机文件");
+        View fileRow = UiSheets.makeActionRow(this, "文件", "选择文档、代码、日志等本机文件");
         fileRow.setOnClickListener(v -> {
             host.dialog.dismiss();
             pickFilesClicked();
@@ -572,6 +584,7 @@ public class MainActivity extends Activity {
         composer = new ComposerController(this, new ComposerController.Callbacks() {
             @Override public void onPickAttachment() { showAttachmentPickerSheet(); }
             @Override public void onOpenModelMode() { openModelModeSheet(); }
+            @Override public void onToggleVirtualDisplayPreview() { toggleVirtualDisplayPreview(); }
             @Override public void onSendText(String text) { sendTask(text); }
             @Override public void onSteerText(String text) { steerCurrentTask(text); }
             @Override public void onStopTask() { stopCurrentTask(); }
@@ -1369,7 +1382,7 @@ public class MainActivity extends Activity {
         if (attsToSend != null) {
             bubbleText.append("\n");
             for (int i = 0; i < attsToSend.length(); i++) {
-                bubbleText.append(i == 0 ? "📎 " : " · ")
+                bubbleText.append(i == 0 ? "附件：" : " · ")
                     .append(AttachmentHelper.formatChipLabel(attsToSend.optJSONObject(i)));
             }
         }
@@ -1395,6 +1408,11 @@ public class MainActivity extends Activity {
             && (Settings.canDrawOverlays(this)
                 || (LiveUpdateNotifier.isSupported() && FloatingControlService.isLiveUpdatesEnabled(this)))) {
             startOverlayService();
+        }
+        if (useVDisplay
+            && FloatingControlService.isVirtualDisplayAutoPreview(this)
+            && Settings.canDrawOverlays(this)) {
+            showVirtualDisplayPreview();
         }
 
         final AssistantTurnView launchedTurn = activeTurn;
@@ -2040,13 +2058,25 @@ public class MainActivity extends Activity {
     private void openSettingsHub() {
         io.execute(() -> {
             JSONObject cur = new JSONObject();
+            String chSummary = "配置远程聊天入口、运行中 steer 插话与主动汇报";
             try {
                 JSONObject r = HarnessApi.getConfig();
                 if (r.optJSONObject("config") != null) cur = r.getJSONObject("config");
                 cachedSkills = HarnessApi.listSkills();
+                JSONArray chs = HarnessApi.listChannels();
+                if (chs.length() > 0) {
+                    int runningCh = 0;
+                    for (int i = 0; i < chs.length(); i++) {
+                        JSONObject c = chs.optJSONObject(i);
+                        JSONObject rt = c != null ? c.optJSONObject("runtime") : null;
+                        if (rt != null && "running".equals(rt.optString("status"))) runningCh++;
+                    }
+                    chSummary = "已配置 " + chs.length() + " 个通道 · " + runningCh + " 个运行中";
+                }
             } catch (Exception ignored) {
             }
             final JSONObject cfg = cur;
+            final String finalChSummary = chSummary;
             runOnUiThread(() -> {
                 UiSheets.SettingsHubState st = new UiSheets.SettingsHubState();
                 st.providerName = currentProviderName;
@@ -2069,7 +2099,18 @@ public class MainActivity extends Activity {
                 st.visionEnabled = cfg.optBoolean("enable_vision", false);
                 st.volumeKillswitchEnabled = cfg.optBoolean("enable_volume_killswitch", true);
                 st.virtualDisplayMode = isVirtualDisplayMode();
+                st.virtualDisplayAutoPreview = FloatingControlService.isVirtualDisplayAutoPreview(this);
                 st.serverBindAddr = DaemonManager.getBindAddr(this);
+                String pModel = cfg.optString("planner_model", "").trim();
+                String eModel = cfg.optString("executor_model", "").trim();
+                String vModel = cfg.optString("vision_model", "").trim();
+                boolean somOn = cfg.optBoolean("enable_som_overlay", true);
+                if (!pModel.isEmpty() || !eModel.isEmpty() || !vModel.isEmpty()) {
+                    st.routingSummary = "异构分工已启用" + (somOn ? " · SoM 已开启" : " · SoM 已关闭");
+                } else {
+                    st.routingSummary = "单模型模式（可配规划/执行/视觉脑）" + (somOn ? " · SoM 已开启" : "");
+                }
+                st.channelsSummary = finalChSummary;
 
                 UiSheets.showSettingsHub(this, st, new UiSheets.SettingsHubCallback() {
                     @Override
@@ -2107,6 +2148,11 @@ public class MainActivity extends Activity {
                     @Override
                     public void onOpenModelMode() {
                         openModelModeSheet();
+                    }
+
+                    @Override
+                    public void onOpenModelRouting() {
+                        ModelRoutingSheet.show(MainActivity.this, io, MainActivity.this::toast);
                     }
 
                     @Override
@@ -2152,6 +2198,12 @@ public class MainActivity extends Activity {
                     }
 
                     @Override
+                    public void onToggleVirtualDisplayAutoPreview(boolean enabled) {
+                        FloatingControlService.setVirtualDisplayAutoPreview(MainActivity.this, enabled);
+                        toast(enabled ? "已开启虚拟屏任务自动弹出预览小窗" : "已关闭自动弹出预览小窗");
+                    }
+
+                    @Override
                     public void onOpenVirtualDisplayManager() {
                         openVirtualDisplaySheet();
                     }
@@ -2164,6 +2216,16 @@ public class MainActivity extends Activity {
                     @Override
                     public void onOpenMcpAndSdk() {
                         openMcpAndSdkSheet();
+                    }
+
+                    @Override
+                    public void onOpenRemoteHosts() {
+                        RemoteHostsSheet.show(MainActivity.this, io, MainActivity.this::toast);
+                    }
+
+                    @Override
+                    public void onOpenChannels() {
+                        ChannelsSheet.show(MainActivity.this, io, MainActivity.this::toast);
                     }
 
                     @Override
@@ -2411,7 +2473,7 @@ public class MainActivity extends Activity {
                 long verCode = Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
                 info.appVersion = pi.versionName + " (" + verCode + ")";
             } catch (Exception e) {
-                info.appVersion = "0.5.1";
+                info.appVersion = "0.5.2";
             }
 
             String manufacturer = Build.MANUFACTURER != null ? Build.MANUFACTURER : "";
@@ -2515,6 +2577,56 @@ public class MainActivity extends Activity {
             .edit()
             .putBoolean("virtual_display_mode", enabled)
             .apply();
+        syncVirtualDisplayComposerChip();
+    }
+
+    private void syncVirtualDisplayComposerChip() {
+        if (composer != null) {
+            composer.updateVirtualDisplayChip(
+                isVirtualDisplayMode(),
+                FloatingControlService.isVDisplayPreviewVisible()
+            );
+        }
+    }
+
+    private void toggleVirtualDisplayPreview() {
+        if (FloatingControlService.isVDisplayPreviewVisible()) {
+            hideVirtualDisplayPreview();
+        } else {
+            showVirtualDisplayPreview();
+        }
+    }
+
+    private void showVirtualDisplayPreview() {
+        if (!Settings.canDrawOverlays(this)) {
+            Intent intent = new Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:" + getPackageName())
+            );
+            startActivityForResult(intent, REQ_OVERLAY_VDISPLAY_PREVIEW);
+            toast("请允许悬浮窗权限以显示虚拟屏预览小窗");
+            return;
+        }
+        Intent svc = new Intent(this, FloatingControlService.class);
+        svc.setAction(FloatingControlService.ACTION_SHOW_VDISPLAY_PREVIEW);
+        if (Build.VERSION.SDK_INT >= 26) {
+            startForegroundService(svc);
+        } else {
+            startService(svc);
+        }
+        if (overlayHeaderIcon != null) {
+            overlayHeaderIcon.postDelayed(this::syncOverlayIndicators, 220);
+        }
+    }
+
+    private void hideVirtualDisplayPreview() {
+        if (!FloatingControlService.isRunning) {
+            syncVirtualDisplayComposerChip();
+            return;
+        }
+        Intent svc = new Intent(this, FloatingControlService.class);
+        svc.setAction(FloatingControlService.ACTION_HIDE_VDISPLAY_PREVIEW);
+        startService(svc);
     }
 
     private void openVirtualDisplaySheet() {
@@ -2524,9 +2636,18 @@ public class MainActivity extends Activity {
                 Bitmap preview = st.optBoolean("active", false)
                     ? HarnessApi.fetchVirtualDisplayScreenshot()
                     : null;
-                runOnUiThread(() -> UiSheets.showVirtualDisplaySheet(this, st, preview, op -> {
+                final boolean previewVisible = FloatingControlService.isVDisplayPreviewVisible();
+                runOnUiThread(() -> UiSheets.showVirtualDisplaySheet(this, st, preview, previewVisible, op -> {
                     if ("refresh".equals(op)) {
                         openVirtualDisplaySheet();
+                        return;
+                    }
+                    if ("show_preview".equals(op)) {
+                        showVirtualDisplayPreview();
+                        return;
+                    }
+                    if ("hide_preview".equals(op)) {
+                        hideVirtualDisplayPreview();
                         return;
                     }
                     io.execute(() -> {
@@ -3197,9 +3318,23 @@ public class MainActivity extends Activity {
                     usage.optLong("prompt_cache_hit_tokens", 0)
                 );
             }
+            String modelRole = ev.optString("model_role", "");
+            String routedModel = ev.optString("model", "");
+            String roleSuffix = "";
+            if ("planner".equals(modelRole)) {
+                roleSuffix = " · 规划";
+            } else if ("executor".equals(modelRole)) {
+                roleSuffix = " · 执行";
+            } else if ("vision".equals(modelRole)) {
+                roleSuffix = " · 视觉";
+            }
+            if (!roleSuffix.isEmpty() && !routedModel.isEmpty() && !"null".equals(routedModel)) {
+                roleSuffix = roleSuffix + "(" + formatModelDisplay(routedModel) + ")";
+            }
+            String latencyMeta = ev.optLong("latency_ms") + "ms" + roleSuffix;
             String reasoning = ev.optString("reasoning", "");
             if (!reasoning.isEmpty() && !"null".equals(reasoning)) {
-                activeTurn.addStepRow("深度思考 #" + step, ev.optLong("latency_ms") + "ms", reasoning);
+                activeTurn.addStepRow("深度思考 #" + step, latencyMeta, reasoning);
             }
             JSONArray calls = ev.optJSONArray("tool_calls");
             if (calls != null && calls.length() > 0) {
@@ -3220,7 +3355,7 @@ public class MainActivity extends Activity {
                             }
                         }
                         activeTurn.setRunningStatus("第 " + step + " 步 · " + human);
-                        activeTurn.addStepRow("执行动作 #" + step + " · " + human, ev.optLong("latency_ms") + "ms", inspect);
+                        activeTurn.addStepRow("执行动作 #" + step + " · " + human, latencyMeta, inspect);
                     }
                 }
             }

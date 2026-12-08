@@ -1,4 +1,4 @@
-# MinHarness Configuration
+# MinHarness Configuration (v0.5.2)
 # Copy to minharness.toml or override via environment variables:
 #   DEEPSEEK_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY,
 #   OPENROUTER_API_KEY, CODEX_AUTH_PATH, MH_PROVIDER, MH_MODEL, MH_API_KEY
@@ -165,6 +165,11 @@ web_search_api_key = ""
 web_search_endpoint = ""
 # Optional vision-capable fallback model (e.g. "gemini:gemini-4-neon") when active model lacks vision
 vision_model = ""
+# Optional heterogeneous slow/fast model routing (leave empty to stay on single primary model)
+planner_model = ""
+executor_model = ""
+# Draw Set-of-Mark (SoM) numbered bounding boxes onto visual inspection screenshots
+enable_som_overlay = true
 max_context_chars = 110000
 max_prompt_tokens = 0
 max_sessions = 60
@@ -200,3 +205,8 @@ sdk_dir = "/data/local/tmp/mh-sdk"
 projects_dir = "/data/local/tmp/mh-projects"
 build_timeout_secs = 180
 sdk_github_repo = ""
+
+# === Runtime Cooperative Stores & Env Reference (v0.5.2 M2/M3) ===
+# External MCP Client Fleet: <data_dir>/mcp_clients/mcp_servers.json (REST /api/mcp/clients, CLI `mcp-clients`, Android `RemoteHostsSheet`)
+# Controlled Key-Only SSH Hosts: <data_dir>/ssh_hosts.json (REST /api/ssh/hosts, CLI `ssh-hosts`, optional `MINHARNESS_SSH_BIN` override)
+# Remote Messaging Channels (Telegram / Feishu / Matrix / Webhook): <data_dir>/channels/channels.json (REST /api/channels/*, Android `ChannelsSheet`)

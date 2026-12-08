@@ -11,6 +11,7 @@ pub(super) fn build_system_prompt(
     enable_spill: bool,
     enable_subagent: bool,
     enable_mcp_clients: bool,
+    enable_ssh_hosts: bool,
     skill_catalog: &[SkillMeta],
 ) -> String {
     let mut prompt = String::from(
@@ -37,7 +38,8 @@ Core Operating Rules:
             r#"
 
 Visual Fallback Rule:
-- Text UI trees are primary for speed and accuracy. If you encounter Mini-Programs, WebViews, Flutter/Canvas apps, games, unlabeled icon buttons, or visual content not described in text, call `inspect_screen_visual(reason)` to see the live screen image."#,
+- Text UI trees are primary for speed and accuracy. If you encounter Mini-Programs, WebViews, Flutter/Canvas apps, games, unlabeled icon buttons, or visual content not described in text, call `inspect_screen_visual(reason)` to see the live Set-of-Mark (SoM) annotated screenshot.
+- When a screenshot displays numbered tags `[1], [2], ...`, those numbers match `element_id` 1:1 — prefer `tap(element_id=N)` directly on the desired tag, or normalized `0..1000` `tap(x, y)` for unboxed regions."#,
         );
     }
 
@@ -74,7 +76,17 @@ Subagent Delegation (`delegate_subagent`) & Background Jobs (`job_start`/`job_st
             r#"
 
 External MCP Tools (`mcp_list_tools` / `mcp_call_tool`):
-- External MCP servers configured by the user (e.g., PC tools, remote OCR, knowledge bases) can be discovered via `mcp_list_tools` and invoked via `mcp_call_tool`."#,
+- External MCP servers configured by the user (e.g., Desktop/NAS/Server tools, remote OCR, knowledge bases) can be discovered via `mcp_list_tools` (supports `server_id`, `group`, `tag`, `refresh`) and invoked via `mcp_call_tool`."#,
+        );
+    }
+
+    if enable_ssh_hosts {
+        prompt.push_str(
+            r#"
+
+Controlled Remote SSH Hosts (`ssh_list_hosts` / `ssh_exec`):
+- Call `ssh_list_hosts` first to inspect pre-registered Desktop / NAS / Server hosts (public-key `BatchMode=yes` only; never guess host IDs or ask for passwords).
+- Always provide a concise Chinese `purpose` in `ssh_exec` explaining what the remote command checks or modifies (read-only diagnostics allow session-scoped approval; mutating/sudo commands require per-call confirmation; large outputs automatically spill to `SpillStore`)."#,
         );
     }
 

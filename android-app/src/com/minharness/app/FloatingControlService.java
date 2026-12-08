@@ -43,6 +43,7 @@ import android.view.WindowMetrics;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -53,6 +54,7 @@ import org.json.JSONObject;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -67,14 +69,20 @@ public class FloatingControlService extends Service {
     public static final String ACTION_REFRESH_THEME = "com.minharness.app.ACTION_REFRESH_THEME";
     public static final String ACTION_REFRESH_CONFIG = "com.minharness.app.ACTION_REFRESH_CONFIG";
     public static final String ACTION_STOP_TASK = "com.minharness.app.ACTION_STOP_TASK";
+    public static final String ACTION_SHOW_VDISPLAY_PREVIEW = "com.minharness.app.ACTION_SHOW_VDISPLAY_PREVIEW";
+    public static final String ACTION_HIDE_VDISPLAY_PREVIEW = "com.minharness.app.ACTION_HIDE_VDISPLAY_PREVIEW";
+    public static final String ACTION_TOGGLE_VDISPLAY_PREVIEW = "com.minharness.app.ACTION_TOGGLE_VDISPLAY_PREVIEW";
     public static final String STYLE_CAPSULE = "capsule";
     public static final String STYLE_ISLAND = "island";
     public static volatile boolean isRunning = false;
+    private static volatile boolean vdisplayPreviewVisible = false;
+    private static final CopyOnWriteArraySet<Runnable> previewStateListeners = new CopyOnWriteArraySet<>();
 
     private static final String PREFS = "minharness_prefs";
     private static final String KEY_OVERLAY_STYLE = "overlay_style";
     private static final String KEY_LIVE_UPDATES = "live_updates_enabled";
     private static final String KEY_ISLAND_OFFSET_X = "island_offset_x";
+    private static final String KEY_VDISPLAY_AUTO_PREVIEW = "vdisplay_auto_preview";
 
     private WindowManager wm;
     private WindowManager.LayoutParams lp;
@@ -103,6 +111,8 @@ public class FloatingControlService extends Service {
     private EditText taskInput;
     private TextView askScreenChip;
     private TextView voiceMicChip;
+    private TextView vdisplayPreviewChip;
+    private VirtualDisplayPreviewOverlay vdisplayPreview;
     private SpeechRecognizer speechRecognizer;
     private boolean voiceListening = false;
     private final Runnable restoreAskOverlayTask = () -> {
@@ -266,6 +276,40 @@ public class FloatingControlService extends Service {
             .apply();
     }
 
+    public static boolean isVirtualDisplayAutoPreview(Context ctx) {
+        if (ctx == null) return true;
+        return ctx.getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_VDISPLAY_AUTO_PREVIEW, true);
+    }
+
+    public static void setVirtualDisplayAutoPreview(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        ctx.getSharedPreferences(PREFS, MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_VDISPLAY_AUTO_PREVIEW, enabled)
+            .apply();
+    }
+
+    public static boolean isVDisplayPreviewVisible() {
+        return vdisplayPreviewVisible;
+    }
+
+    public static void addPreviewStateListener(Runnable r) {
+        if (r != null) previewStateListeners.add(r);
+    }
+
+    public static void removePreviewStateListener(Runnable r) {
+        if (r != null) previewStateListeners.remove(r);
+    }
+
+    private void notifyPreviewStateListeners() {
+        for (Runnable r : previewStateListeners) {
+            try {
+                r.run();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     @Override
     public IBinder onBind(Intent intent) {
         return null;
@@ -282,6 +326,21 @@ public class FloatingControlService extends Service {
         islandOffsetX = getIslandOffsetX(this);
         isRunning = true;
         startForegroundSafe();
+        vdisplayPreview = new VirtualDisplayPreviewOverlay(this, new VirtualDisplayPreviewOverlay.Callbacks() {
+            @Override
+            public void onVisibilityChanged(boolean vis) {
+                vdisplayPreviewVisible = vis;
+                mainHandler.post(() -> {
+                    syncMiniSheetVDisplayChip();
+                    notifyPreviewStateListeners();
+                });
+            }
+
+            @Override
+            public void onStopTaskRequested() {
+                stopCurrentTask();
+            }
+        });
         createOverlay();
         HarnessEventHub.addListener(sseListener);
         refreshInitialStatus();
@@ -295,6 +354,24 @@ public class FloatingControlService extends Service {
                 stopCurrentTask();
                 return START_STICKY;
             }
+            if (ACTION_SHOW_VDISPLAY_PREVIEW.equals(action)) {
+                if (vdisplayPreview != null) {
+                    vdisplayPreview.show();
+                }
+                return START_STICKY;
+            }
+            if (ACTION_HIDE_VDISPLAY_PREVIEW.equals(action)) {
+                if (vdisplayPreview != null) {
+                    vdisplayPreview.hide();
+                }
+                return START_STICKY;
+            }
+            if (ACTION_TOGGLE_VDISPLAY_PREVIEW.equals(action)) {
+                if (vdisplayPreview != null) {
+                    vdisplayPreview.toggle();
+                }
+                return START_STICKY;
+            }
             if (ACTION_REFRESH_THEME.equals(action) || ACTION_REFRESH_CONFIG.equals(action)) {
                 int oldPort = DaemonManager.getPort();
                 Theme.apply(this);
@@ -303,6 +380,9 @@ public class FloatingControlService extends Service {
                 liveUpdatesEnabled = isLiveUpdatesEnabled(this);
                 islandOffsetX = getIslandOffsetX(this);
                 rebuildOverlayPreservingState();
+                if (vdisplayPreview != null) {
+                    vdisplayPreview.refreshTheme();
+                }
                 refreshNotification(true);
                 if (DaemonManager.getPort() != oldPort) {
                     HarnessEventHub.forceReconnect();
@@ -317,6 +397,9 @@ public class FloatingControlService extends Service {
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         Theme.apply(this);
+        if (vdisplayPreview != null) {
+            vdisplayPreview.onConfigurationChanged();
+        }
         if (wm == null || root == null || lp == null) return;
         geom = CutoutGeometry.compute(this, wm);
         sheetWidthPx = Math.min(Theme.dp(this, 324), Math.max(Theme.dp(this, 240), geom.screenW - Theme.dp(this, 28)));
@@ -345,11 +428,17 @@ public class FloatingControlService extends Service {
     @Override
     public void onDestroy() {
         isRunning = false;
+        vdisplayPreviewVisible = false;
+        notifyPreviewStateListeners();
         HarnessEventHub.removeListener(sseListener);
         mainHandler.removeCallbacks(restoreGhostTask);
         mainHandler.removeCallbacks(islandIdleCollapseTask);
         mainHandler.removeCallbacks(restoreAskOverlayTask);
         destroyVoiceRecognizerOnMain();
+        if (vdisplayPreview != null) {
+            vdisplayPreview.destroy();
+            vdisplayPreview = null;
+        }
         io.shutdownNow();
         if (wm != null && root != null) {
             try {
@@ -581,6 +670,7 @@ public class FloatingControlService extends Service {
             } catch (Exception ignored) {
             }
         }
+        syncMiniSheetVDisplayChip();
     }
 
     /**
@@ -588,6 +678,9 @@ public class FloatingControlService extends Service {
      * so `input tap` NEVER gets intercepted by the floating control!
      */
     private void ghostForAutomatedTouch() {
+        if (vdisplayPreview != null) {
+            vdisplayPreview.setGhost(true);
+        }
         if (root == null || lp == null || wm == null || currentApprovalId != null) return;
         mainHandler.removeCallbacks(restoreGhostTask);
         if (expanded) {
@@ -606,6 +699,9 @@ public class FloatingControlService extends Service {
     }
 
     private void restoreFromGhost() {
+        if (vdisplayPreview != null) {
+            vdisplayPreview.setGhost(false);
+        }
         if (!ghostedForTouch || root == null || lp == null || wm == null) return;
         ghostedForTouch = false;
         lp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
@@ -1273,6 +1369,8 @@ public class FloatingControlService extends Service {
         sfLp.topMargin = Theme.dp(this, 10);
         miniSheet.addView(statusFeed, sfLp);
 
+        HorizontalScrollView quickChipScroll = new HorizontalScrollView(this);
+        quickChipScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout quickChipRow = new LinearLayout(this);
         quickChipRow.setOrientation(LinearLayout.HORIZONTAL);
         quickChipRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -1303,7 +1401,22 @@ public class FloatingControlService extends Service {
         );
         vmLp.leftMargin = Theme.dp(this, 8);
         quickChipRow.addView(voiceMicChip, vmLp);
-        miniSheet.addView(quickChipRow, qcrLp);
+
+        vdisplayPreviewChip = Theme.pillChip(this, "虚拟屏小窗", Theme.SURFACE_2, 0, Theme.TEXT_SOFT);
+        vdisplayPreviewChip.setOnClickListener(v -> {
+            if (vdisplayPreview != null) {
+                vdisplayPreview.toggle();
+            }
+        });
+        LinearLayout.LayoutParams vdChipLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        vdChipLp.leftMargin = Theme.dp(this, 8);
+        quickChipRow.addView(vdisplayPreviewChip, vdChipLp);
+        syncMiniSheetVDisplayChip();
+
+        quickChipScroll.addView(quickChipRow);
+        miniSheet.addView(quickChipScroll, qcrLp);
 
         LinearLayout inputPill = new LinearLayout(this);
         inputPill.setOrientation(LinearLayout.HORIZONTAL);
@@ -1871,6 +1984,9 @@ public class FloatingControlService extends Service {
                 "正在观察「" + app + "」界面",
                 true
             );
+            if (vdisplayPreview != null) {
+                vdisplayPreview.nudgeRefresh();
+            }
         } else if ("model_delta".equals(type)) {
             if (taskRunning && currentApprovalId == null) {
                 currentFullLabel = "正在推理…";
@@ -1890,6 +2006,23 @@ public class FloatingControlService extends Service {
             ghostForAutomatedTouch();
         } else if ("action_executed".equals(type)) {
             restoreFromGhost();
+            JSONObject actObj = ev.optJSONObject("action");
+            if (actObj != null && "virtual_display".equals(actObj.optString("action", ""))) {
+                String vdOp = actObj.optString("operation", "").trim().toLowerCase();
+                if ("destroy".equals(vdOp) && vdisplayPreview != null) {
+                    vdisplayPreview.notifyVirtualDisplayDestroyed();
+                } else if (("create".equals(vdOp) || "use_virtual".equals(vdOp))
+                    && ev.optBoolean("ok", true)
+                    && vdisplayPreview != null
+                    && isVirtualDisplayAutoPreview(this)
+                    && Settings.canDrawOverlays(this)
+                    && !vdisplayPreview.isVisible()) {
+                    vdisplayPreview.show();
+                }
+            }
+            if (vdisplayPreview != null) {
+                vdisplayPreview.nudgeRefresh();
+            }
         } else if ("model_responded".equals(type)) {
             int step = ev.optInt("step");
             currentStep = Math.max(currentStep, step);
@@ -1919,6 +2052,9 @@ public class FloatingControlService extends Service {
                         true
                     );
                 }
+            }
+            if (vdisplayPreview != null) {
+                vdisplayPreview.nudgeRefresh();
             }
         } else if ("todo_updated".equals(type)) {
             todoCompleted = Math.max(0, ev.optInt("completed", 0));
@@ -1950,6 +2086,19 @@ public class FloatingControlService extends Service {
             appendStep("后台任务[" + ev.optString("status") + "] " + ev.optString("label"));
         } else if ("subagent_event".equals(type)) {
             appendStep("子Agent[" + ev.optString("status") + "] " + ev.optString("summary"));
+            if (ev.optBoolean("virtual_display", false)) {
+                String subStatus = ev.optString("status", "").trim().toLowerCase();
+                if (("started".equals(subStatus) || "running".equals(subStatus))
+                    && vdisplayPreview != null
+                    && isVirtualDisplayAutoPreview(this)
+                    && Settings.canDrawOverlays(this)
+                    && !vdisplayPreview.isVisible()) {
+                    vdisplayPreview.show();
+                }
+                if (vdisplayPreview != null) {
+                    vdisplayPreview.nudgeRefresh();
+                }
+            }
         } else if ("user_steered".equals(type)) {
             appendStep("插话：" + ev.optString("text", ""));
         } else if ("session_forked".equals(type)) {
@@ -2222,6 +2371,22 @@ public class FloatingControlService extends Service {
         currentNotifDetail = notifDetail;
         applyUiToViews(animateIsland);
         refreshNotification(false);
+        if (vdisplayPreview != null) {
+            vdisplayPreview.updateAgentStatus(running, running ? fullLabel : "等待任务");
+        }
+    }
+
+    private void syncMiniSheetVDisplayChip() {
+        if (vdisplayPreviewChip == null) return;
+        boolean active = vdisplayPreview != null && vdisplayPreview.isVisible();
+        vdisplayPreviewChip.setText(active ? "虚拟屏小窗 · 开" : "虚拟屏小窗");
+        vdisplayPreviewChip.setTextColor(active ? Theme.BRAND : Theme.TEXT_SOFT);
+        vdisplayPreviewChip.setBackground(Theme.rounded(
+            this,
+            active ? Theme.GREEN_BG : Theme.SURFACE_2,
+            active ? Theme.BRAND : 0,
+            99
+        ));
     }
 
     private void applyUiToViews(boolean animateIsland) {

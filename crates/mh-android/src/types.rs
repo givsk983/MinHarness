@@ -1,3 +1,4 @@
+use crate::som::SomMark;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
@@ -7,6 +8,30 @@ pub enum DisplayTarget {
     #[default]
     Main,
     Virtual(u32),
+}
+
+#[derive(Debug, Clone)]
+pub enum VDisplayFrameResult {
+    Frame {
+        bytes: Vec<u8>,
+        mime: String,
+        frame_seq: u64,
+        display_id: u32,
+        width: u32,
+        height: u32,
+    },
+    Unchanged {
+        frame_seq: u64,
+        display_id: u32,
+        width: u32,
+        height: u32,
+    },
+    WaitingFrame {
+        display_id: u32,
+        width: u32,
+        height: u32,
+    },
+    Inactive,
 }
 
 impl DisplayTarget {
@@ -175,6 +200,10 @@ pub struct UiSnapshot {
     /// MIME type of `screenshot_png` (defaults to `"image/png"`, bridge may return `"image/jpeg"`).
     #[serde(skip)]
     pub screenshot_mime: Option<String>,
+    #[serde(default)]
+    pub som_annotated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub som_marks: Vec<SomMark>,
 }
 
 impl UiSnapshot {
@@ -193,6 +222,8 @@ impl UiSnapshot {
             capture_ms: 0,
             screenshot_png: None,
             screenshot_mime: None,
+            som_annotated: false,
+            som_marks: Vec::new(),
         }
     }
 
@@ -211,6 +242,8 @@ impl UiSnapshot {
             capture_ms: 0,
             screenshot_png: None,
             screenshot_mime: None,
+            som_annotated: false,
+            som_marks: Vec::new(),
         }
     }
 
@@ -229,7 +262,13 @@ impl UiSnapshot {
             capture_ms: 0,
             screenshot_png: None,
             screenshot_mime: None,
+            som_annotated: false,
+            som_marks: Vec::new(),
         }
+    }
+
+    pub fn is_privacy_blocked(&self) -> bool {
+        self.state_hash.starts_with("privacy_blocked:")
     }
 
     pub fn screenshot_mime_type(&self) -> &str {
@@ -976,12 +1015,32 @@ pub enum GuiAction {
     McpListTools {
         #[serde(default)]
         server_id: Option<String>,
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        tag: Option<String>,
+        #[serde(default)]
+        refresh: bool,
     },
     McpCallTool {
         server_id: String,
         tool_name: String,
         #[serde(default)]
         arguments_json: String,
+    },
+    SshListHosts {
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        tag: Option<String>,
+    },
+    SshExec {
+        host_id: String,
+        command: String,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        purpose: Option<String>,
     },
 }
 
@@ -1091,6 +1150,8 @@ impl GuiAction {
                 | GuiAction::DelegateSubagent { .. }
                 | GuiAction::McpListTools { .. }
                 | GuiAction::McpCallTool { .. }
+                | GuiAction::SshListHosts { .. }
+                | GuiAction::SshExec { .. }
                 | GuiAction::WebFetch { .. }
                 | GuiAction::WebSearch { .. }
         )
@@ -1290,12 +1351,23 @@ impl GuiAction {
                 virtual_display,
                 ..
             } => format!("subagent:{:?}:{}:{}", profile, virtual_display, goal.len()),
-            GuiAction::McpListTools { server_id } => format!("mcp:list:{:?}", server_id),
+            GuiAction::McpListTools {
+                server_id,
+                group,
+                tag,
+                ..
+            } => format!("mcp:list:{:?}:{:?}:{:?}", server_id, group, tag),
             GuiAction::McpCallTool {
                 server_id,
                 tool_name,
                 ..
             } => format!("mcp:call:{}:{}", server_id, tool_name),
+            GuiAction::SshListHosts { group, tag } => {
+                format!("ssh:list:{:?}:{:?}", group, tag)
+            }
+            GuiAction::SshExec {
+                host_id, command, ..
+            } => format!("ssh:exec:{}:{}", host_id, command),
             GuiAction::AskUser { .. } => "ask_user".to_string(),
             GuiAction::WebFetch { url, .. } => format!("web:fetch:{}", url),
             GuiAction::WebSearch { query, .. } => format!("web:search:{}", query),

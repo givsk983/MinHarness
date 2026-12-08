@@ -7,8 +7,8 @@ use axum::{
     response::IntoResponse,
 };
 use base64::Engine as _;
-use mh_android::{DisplayTarget, GuiAction, UiSnapshot};
-use mh_core::parse_tool_call;
+use mh_android::{format_som_legend, DisplayTarget, GuiAction, UiSnapshot};
+use mh_core::{effective_group_label, parse_tool_call};
 use mh_policy::{PolicyConfig, PolicyDecision, PolicyEngine, PolicyMode};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -193,6 +193,12 @@ pub async fn handle_jsonrpc_message(st: &Arc<WebState>, msg: &Value) -> Option<V
                         "name": "Cultivated Skills",
                         "description": "User-cultivated reusable Android automation skills",
                         "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "minharness://remote/hosts",
+                        "name": "Remote Desktop & NAS Hosts",
+                        "description": "Registered external MCP servers (redacted) and key-only SSH hosts",
+                        "mimeType": "application/json"
                     }
                 ]
             }),
@@ -233,18 +239,19 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "android_observe",
-            "description": "Capture the current Android UI tree (and optional screenshot) on the active display (main display 0 or background VirtualDisplay).",
+            "description": "Capture the current Android UI tree (and optional raw or Set-of-Mark annotated screenshot) on the active or specified display (strictly guarded by privacy_blocked_packages).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "include_screenshot": { "type": "boolean", "default": true },
-                    "display_id": { "type": "integer", "minimum": 0, "description": "Optional target display_id (0 = Main Display, >0 = VirtualDisplay)." }
+                    "display_id": { "type": "integer", "minimum": 0, "description": "Optional target display_id (defaults to active display; 0 = Main Display, >0 = VirtualDisplay)." },
+                    "som": { "type": "boolean", "default": false, "description": "Set true to draw Set-of-Mark [1] [2] element boxes on the screenshot and include the SoM index legend." }
                 }
             }
         }),
         json!({
             "name": "android_action",
-            "description": "Execute a single typed GUI action on the active Android display (launch_app, tap, double_tap, long_press, swipe, scroll_element, type_text, press_key, open_uri, wake_screen, clipboard).",
+            "description": "Execute a single typed GUI action on the active or specified Android display (launch_app, tap, double_tap, long_press, swipe, scroll_element, type_text, press_key, open_uri, wake_screen, clipboard).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -252,8 +259,10 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "enum": ["launch_app", "tap", "double_tap", "long_press", "swipe", "scroll_element", "type_text", "press_key", "open_uri", "wake_screen", "clipboard"]
                     },
+                    "display_id": { "type": "integer", "minimum": 0, "description": "Optional target display_id (defaults to active display)." },
                     "query": { "type": "string" },
                     "element_id": { "type": "integer" },
+                    "mark_id": { "type": "integer", "description": "Alias for element_id matching SoM box numbers." },
                     "x": { "type": "integer", "minimum": 0, "maximum": 1000 },
                     "y": { "type": "integer", "minimum": 0, "maximum": 1000 },
                     "x1": { "type": "integer", "minimum": 0, "maximum": 1000 },
@@ -283,7 +292,8 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "operation": { "type": "string", "enum": ["status", "create", "destroy", "use_virtual", "use_main"] },
                     "width": { "type": "integer", "default": 1080 },
                     "height": { "type": "integer", "default": 2400 },
-                    "dpi": { "type": "integer", "default": 420 }
+                    "dpi": { "type": "integer", "default": 420 },
+                    "include_screenshot": { "type": "boolean", "default": false, "description": "Optionally attach the current VirtualDisplay frame if active." }
                 },
                 "required": ["operation"]
             }
@@ -372,6 +382,34 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "android_install_apk",
+            "description": "Install an APK staged under /sdcard/, /storage/emulated/0/, or /data/local/tmp/ onto the Android device (requires confirm=true in safe_gui mode).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "apk_path": { "type": "string", "description": "Absolute .apk path under /sdcard/, /storage/emulated/0/, or /data/local/tmp/." },
+                    "reinstall": { "type": "boolean", "default": true },
+                    "allow_downgrade": { "type": "boolean", "default": false },
+                    "grant_permissions": { "type": "boolean", "default": false },
+                    "confirm": { "type": "boolean", "default": false }
+                },
+                "required": ["apk_path"]
+            }
+        }),
+        json!({
+            "name": "android_logcat",
+            "description": "Read recent Android logcat lines filtered by package_name, tag, or errors_only (read-only forensics).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "package_name": { "type": "string" },
+                    "tag": { "type": "string" },
+                    "errors_only": { "type": "boolean", "default": false },
+                    "lines": { "type": "integer", "minimum": 10, "maximum": 500, "default": 120 }
+                }
+            }
+        }),
+        json!({
             "name": "android_run_task",
             "description": "Delegate a multi-step high-level goal to MinHarness's autonomous Android agent (optionally inside a headless background VirtualDisplay).",
             "inputSchema": {
@@ -453,6 +491,48 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
     ]
 }
 
+async fn observe_with_privacy_guard(
+    st: &Arc<WebState>,
+    target: DisplayTarget,
+    include_screenshot: bool,
+    som: bool,
+) -> std::result::Result<(UiSnapshot, bool, String, Option<String>), String> {
+    let mut snap = if som {
+        st.device
+            .observe_som_on(target)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        st.device
+            .observe_on(target, include_screenshot)
+            .await
+            .map_err(|e| e.to_string())?
+    };
+
+    let policy = PolicyEngine::new(st.cfg.read().await.to_policy_config());
+    let privacy_blocked = policy.is_privacy_blocked_package(&snap.foreground_package);
+    if privacy_blocked {
+        snap = UiSnapshot::privacy_blocked(&snap.foreground_package);
+    }
+
+    let mut ui_text = snap.to_llm_text();
+    let mut legend = if som && !privacy_blocked && !snap.som_marks.is_empty() {
+        format_som_legend(&snap, &snap.som_marks)
+    } else {
+        String::new()
+    };
+
+    if policy.redact_pii_enabled() && !privacy_blocked {
+        ui_text = mh_policy::redact_pii_text(&ui_text);
+        if !legend.is_empty() {
+            legend = mh_policy::redact_pii_text(&legend);
+        }
+    }
+
+    let legend_opt = (!legend.is_empty()).then_some(legend);
+    Ok((snap, privacy_blocked, ui_text, legend_opt))
+}
+
 async fn read_mcp_resource(st: &Arc<WebState>, uri: &str) -> std::result::Result<(&'static str, String), String> {
     match uri {
         "minharness://device/info" => {
@@ -461,8 +541,15 @@ async fn read_mcp_resource(st: &Arc<WebState>, uri: &str) -> std::result::Result
             Ok(("application/json", json))
         }
         "minharness://device/screen" => {
-            let snap = st.device.observe(false).await.map_err(|e| e.to_string())?;
-            Ok(("text/plain", snap.to_llm_text()))
+            let active_disp = st.device.active_display_id().await;
+            let (_, _, ui_text, _) = observe_with_privacy_guard(
+                st,
+                DisplayTarget::from_display_id(active_disp),
+                false,
+                false,
+            )
+            .await?;
+            Ok(("text/plain", ui_text))
         }
         "minharness://device/vdisplay" => {
             let vd = st.device.virtual_display_status().await.map_err(|e| e.to_string())?;
@@ -473,6 +560,52 @@ async fn read_mcp_resource(st: &Arc<WebState>, uri: &str) -> std::result::Result
             let list = st.skills.list_skills().await.map_err(|e| e.to_string())?;
             let json = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
             Ok(("application/json", json))
+        }
+        "minharness://remote/hosts" => {
+            let mcp_servers = st.mcp_clients.list_servers().await.map_err(|e| e.to_string())?;
+            let ssh_hosts = st.ssh_hosts.list_hosts().await.map_err(|e| e.to_string())?;
+            let mcp_redacted: Vec<Value> = mcp_servers
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "id": s.id,
+                        "name": s.name,
+                        "endpoint": s.endpoint,
+                        "group": effective_group_label(&s.group),
+                        "tags": s.tags,
+                        "tool_allowlist": s.tool_allowlist,
+                        "enabled": s.enabled,
+                        "timeout_secs": s.timeout_secs,
+                        "description": s.description,
+                        "has_token": !s.bearer_token.trim().is_empty(),
+                    })
+                })
+                .collect();
+            let ssh_redacted: Vec<Value> = ssh_hosts
+                .into_iter()
+                .map(|h| {
+                    json!({
+                        "id": h.id,
+                        "name": h.name,
+                        "host": h.host,
+                        "port": h.port,
+                        "user": h.user,
+                        "group": effective_group_label(&h.group),
+                        "tags": h.tags,
+                        "verify_host_key": h.verify_host_key,
+                        "enabled": h.enabled,
+                        "timeout_secs": h.timeout_secs,
+                        "description": h.description,
+                        "has_identity_file": !h.identity_file.trim().is_empty(),
+                    })
+                })
+                .collect();
+            let payload = serde_json::to_string_pretty(&json!({
+                "mcp_servers": mcp_redacted,
+                "ssh_hosts": ssh_redacted,
+            }))
+            .map_err(|e| e.to_string())?;
+            Ok(("application/json", payload))
         }
         other => Err(format!("Unknown resource URI: {}", other)),
     }
@@ -515,7 +648,20 @@ async fn call_mcp_tool(
     match name {
         "android_device_info" => {
             let info = st.device.device_info().await.map_err(|e| e.to_string())?;
-            let txt = serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?;
+            let mut obj = serde_json::to_value(&info).map_err(|e| e.to_string())?;
+            let policy_mode = st.cfg.read().await.policy.mode;
+            let running_tasks_count = st.running_tasks_count().await;
+            let vdisp = st.device.virtual_display_status().await.ok();
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+                map.insert("daemon_version".to_string(), json!(env!("CARGO_PKG_VERSION")));
+                map.insert("policy_mode".to_string(), json!(policy_mode));
+                map.insert("running_tasks_count".to_string(), json!(running_tasks_count));
+                if let Some(vd) = vdisp {
+                    map.insert("virtual_display".to_string(), vd);
+                }
+            }
+            let txt = serde_json::to_string_pretty(&obj).map_err(|e| e.to_string())?;
             Ok(mcp_text(txt))
         }
         "android_observe" => {
@@ -523,26 +669,56 @@ async fn call_mcp_tool(
                 .get("include_screenshot")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let disp_id = args
-                .get("display_id")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32;
-            let snap = st
-                .device
-                .observe_on(DisplayTarget::from_display_id(disp_id), ss)
-                .await
-                .map_err(|e| e.to_string())?;
+            let som = args
+                .get("som")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let disp_id = match args.get("display_id").and_then(|v| v.as_u64()) {
+                Some(n) => n as u32,
+                None => st.device.active_display_id().await,
+            };
+            let (snap, privacy_blocked, ui_text, legend) = observe_with_privacy_guard(
+                st,
+                DisplayTarget::from_display_id(disp_id),
+                ss,
+                som,
+            )
+            .await?;
+
+            let meta = json!({
+                "ok": true,
+                "display_id": snap.display_id,
+                "foreground_package": snap.foreground_package,
+                "foreground_activity": snap.foreground_activity,
+                "node_count": snap.nodes.len(),
+                "som_annotated": snap.som_annotated,
+                "som_marks_count": snap.som_marks.len(),
+                "privacy_blocked": privacy_blocked,
+                "state_hash": snap.state_hash,
+            });
+            let mut text_block = format!(
+                "{}\n\n{}",
+                serde_json::to_string_pretty(&meta).unwrap_or_default(),
+                ui_text
+            );
+            if let Some(leg) = legend {
+                text_block.push_str("\n\n");
+                text_block.push_str(&leg);
+            }
+
             let mut content = vec![json!({
                 "type": "text",
-                "text": snap.to_llm_text()
+                "text": text_block
             })];
-            if let Some(bytes) = snap.screenshot_png.as_ref() {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                content.push(json!({
-                    "type": "image",
-                    "data": b64,
-                    "mimeType": snap.screenshot_mime_type()
-                }));
+            if !privacy_blocked {
+                if let Some(bytes) = snap.screenshot_png.as_ref() {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    content.push(json!({
+                        "type": "image",
+                        "data": b64,
+                        "mimeType": snap.screenshot_mime_type()
+                    }));
+                }
             }
             Ok(json!({ "content": content }))
         }
@@ -552,6 +728,11 @@ async fn call_mcp_tool(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "android_action requires 'action'".to_string())?;
             let action = parse_tool_call(act_name, &args.to_string()).map_err(|e| e.to_string())?;
+            let disp_id = match args.get("display_id").and_then(|v| v.as_u64()) {
+                Some(n) => n as u32,
+                None => st.device.active_display_id().await,
+            };
+            let target = DisplayTarget::from_display_id(disp_id);
             let need_live_snap = matches!(
                 action,
                 GuiAction::Tap { .. }
@@ -563,31 +744,82 @@ async fn call_mcp_tool(
                     | GuiAction::PressKey { .. }
             );
             let snap = if need_live_snap {
-                st.device.observe(false).await.map_err(|e| e.to_string())?
+                st.device
+                    .observe_on(target, false)
+                    .await
+                    .map_err(|e| e.to_string())?
             } else {
                 UiSnapshot::empty_unavailable("mcp")
             };
             evaluate_action_for_mcp(st, &action, &snap, confirm).await?;
             let out = st
                 .device
-                .execute_action(&action, &snap)
+                .execute_action_on(target, &action, &snap)
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok(mcp_text(out))
+            let txt = serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "action": act_name,
+                "display_id": disp_id,
+                "output": out,
+            }))
+            .map_err(|e| e.to_string())?;
+            Ok(mcp_text(txt))
         }
         "android_virtual_display" => {
+            let op = args
+                .get("operation")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "android_virtual_display requires 'operation'".to_string())?
+                .trim()
+                .to_ascii_lowercase();
+            let width = args.get("width").and_then(|v| v.as_u64()).map(|n| n as u32);
+            let height = args.get("height").and_then(|v| v.as_u64()).map(|n| n as u32);
+            let dpi = args.get("dpi").and_then(|v| v.as_u64()).map(|n| n as u32);
+            let include_screenshot = args
+                .get("include_screenshot")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let action =
                 parse_tool_call("virtual_display", &args.to_string()).map_err(|e| e.to_string())?;
             let snap = UiSnapshot::empty_unavailable("mcp");
-            evaluate_action_for_mcp(st, &action, &snap, true).await?;
-            let out = st
+            evaluate_action_for_mcp(st, &action, &snap, confirm).await?;
+
+            let payload = match st
                 .device
-                .execute_action(&action, &snap)
+                .virtual_display_control(&op, width, height, dpi)
                 .await
-                .map_err(|e| e.to_string())?;
-            Ok(mcp_text(out))
+            {
+                Ok(val) => val,
+                Err(_) => {
+                    let out = st
+                        .device
+                        .execute_action(&action, &snap)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    json!({
+                        "ok": true,
+                        "operation": op,
+                        "output": out,
+                    })
+                }
+            };
+            let txt = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+            let mut content = vec![json!({ "type": "text", "text": txt })];
+            if include_screenshot && payload.get("active").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if let Ok((bytes, mime)) = st.device.virtual_display_screenshot().await {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    content.push(json!({
+                        "type": "image",
+                        "data": b64,
+                        "mimeType": mime,
+                    }));
+                }
+            }
+            Ok(json!({ "content": content }))
         }
         "android_probe_system" => {
+            let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("all");
             let action =
                 parse_tool_call("probe_system", &args.to_string()).map_err(|e| e.to_string())?;
             let snap = UiSnapshot::empty_unavailable("mcp");
@@ -596,9 +828,18 @@ async fn call_mcp_tool(
                 .execute_action(&action, &snap)
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok(mcp_text(out))
+            let txt = serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "scope": scope,
+                "output": out,
+            }))
+            .map_err(|e| e.to_string())?;
+            Ok(mcp_text(txt))
         }
         "android_forensics" => {
+            let focus = args.get("focus").and_then(|v| v.as_str()).unwrap_or("all");
+            let pkg = args.get("package_name").and_then(|v| v.as_str());
+            let sample_secs = args.get("sample_secs").and_then(|v| v.as_u64()).unwrap_or(3);
             let action =
                 parse_tool_call("probe_forensics", &args.to_string()).map_err(|e| e.to_string())?;
             let snap = UiSnapshot::empty_unavailable("mcp");
@@ -607,7 +848,15 @@ async fn call_mcp_tool(
                 .execute_action(&action, &snap)
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok(mcp_text(out))
+            let txt = serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "focus": focus,
+                "package_name": pkg,
+                "sample_secs": sample_secs,
+                "output": out,
+            }))
+            .map_err(|e| e.to_string())?;
+            Ok(mcp_text(txt))
         }
         "android_shell" => {
             let action = parse_tool_call("shell", &args.to_string()).map_err(|e| e.to_string())?;
@@ -663,7 +912,133 @@ async fn call_mcp_tool(
                         .unwrap_or(true)
                 })
                 .collect();
-            Ok(mcp_text(matched.join("\n")))
+            let txt = serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "count": matched.len(),
+                "filter": filter,
+                "packages": matched,
+            }))
+            .map_err(|e| e.to_string())?;
+            Ok(mcp_text(txt))
+        }
+        "android_install_apk" => {
+            let raw_path = args
+                .get("apk_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "android_install_apk requires non-empty 'apk_path'".to_string())?;
+            let clean_path = validate_mcp_apk_path(raw_path)?;
+
+            let mode = st.cfg.read().await.policy.mode;
+            match mode {
+                PolicyMode::ObserveOnly => {
+                    return Err("Blocked by MinHarness safety policy: APK installation is disabled in observe_only mode".to_string());
+                }
+                PolicyMode::SafeGui if !confirm => {
+                    return Err(format!(
+                        "Action requires explicit human confirmation (risk=Medium): 安装本地 APK '{}' 到设备。Re-call with confirm=true only after confirming with the user.",
+                        clean_path
+                    ));
+                }
+                PolicyMode::SafeGui | PolicyMode::FullAuto => {}
+            }
+
+            let reinstall = args.get("reinstall").and_then(|v| v.as_bool()).unwrap_or(true);
+            let allow_downgrade = args
+                .get("allow_downgrade")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let grant_permissions = args
+                .get("grant_permissions")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let mut flags = Vec::new();
+            if reinstall {
+                flags.push("-r");
+            }
+            if allow_downgrade {
+                flags.push("-d");
+            }
+            if grant_permissions {
+                flags.push("-g");
+            }
+
+            let flags_str = flags.join(" ");
+            let cmd = if flags_str.is_empty() {
+                format!(
+                    "pm install {}",
+                    mh_android::backend::shell_single_quote(clean_path)
+                )
+            } else {
+                format!(
+                    "pm install {} {}",
+                    flags_str,
+                    mh_android::backend::shell_single_quote(clean_path)
+                )
+            };
+
+            let out = match st.device.run_shell(&cmd, false).await {
+                Ok(s) => s,
+                Err(first_err) => st
+                    .device
+                    .run_shell(&cmd, true)
+                    .await
+                    .map_err(|_| first_err.to_string())?,
+            };
+            let trimmed_out = out.trim();
+            let install_ok = !trimmed_out.contains("Failure");
+            let txt = serde_json::to_string_pretty(&json!({
+                "ok": install_ok,
+                "apk_path": clean_path,
+                "flags": flags,
+                "output": trimmed_out,
+            }))
+            .map_err(|e| e.to_string())?;
+            Ok(mcp_text(txt))
+        }
+        "android_logcat" => {
+            let package_name = args
+                .get("package_name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let tag = args
+                .get("tag")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let errors_only = args
+                .get("errors_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let lines = args
+                .get("lines")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(120)
+                .clamp(10, 500);
+            let action =
+                parse_tool_call("dev_read_logcat", &args.to_string()).map_err(|e| e.to_string())?;
+            let snap = UiSnapshot::empty_unavailable("mcp");
+            let mut out = st
+                .device
+                .execute_action(&action, &snap)
+                .await
+                .map_err(|e| e.to_string())?;
+            if st.cfg.read().await.policy.redact_pii_before_llm {
+                out = mh_policy::redact_pii_text(&out);
+            }
+            let txt = serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "package_name": package_name,
+                "tag": tag,
+                "errors_only": errors_only,
+                "lines": lines,
+                "output": out,
+            }))
+            .map_err(|e| e.to_string())?;
+            Ok(mcp_text(txt))
         }
         "android_run_task" => {
             let task = args
@@ -825,6 +1200,29 @@ async fn call_mcp_tool(
     }
 }
 
+fn validate_mcp_apk_path(path: &str) -> std::result::Result<&str, String> {
+    let clean = path.trim();
+    if clean.is_empty()
+        || clean.chars().any(|c| matches!(c, '\0' | '\r' | '\n'))
+        || clean.split('/').any(|seg| seg == "..")
+    {
+        return Err("Blocked by MinHarness safety policy: invalid APK path syntax".to_string());
+    }
+    if !clean.to_ascii_lowercase().ends_with(".apk") {
+        return Err("Blocked by MinHarness safety policy: apk_path must end with .apk".to_string());
+    }
+    let allowed_prefix = ["/sdcard/", "/storage/emulated/0/", "/data/local/tmp/"]
+        .iter()
+        .any(|p| clean.starts_with(p));
+    if !allowed_prefix {
+        return Err(
+            "Blocked by MinHarness safety policy: apk_path must reside under /sdcard/, /storage/emulated/0/, or /data/local/tmp/"
+                .to_string(),
+        );
+    }
+    Ok(clean)
+}
+
 fn mcp_text(text: String) -> Value {
     json!({
         "content": [{ "type": "text", "text": text }]
@@ -862,7 +1260,21 @@ mod tests {
     use mh_core::{SkillStore, TrajectoryStore};
     use tower::ServiceExt;
 
-    struct McpMockDevice;
+    struct McpMockDevice {
+        active_display: std::sync::atomic::AtomicU32,
+        pkg_override: std::sync::Mutex<Option<String>>,
+        last_shell: std::sync::Mutex<Option<String>>,
+    }
+
+    impl Default for McpMockDevice {
+        fn default() -> Self {
+            Self {
+                active_display: std::sync::atomic::AtomicU32::new(0),
+                pkg_override: std::sync::Mutex::new(None),
+                last_shell: std::sync::Mutex::new(None),
+            }
+        }
+    }
 
     #[async_trait]
     impl DeviceBackend for McpMockDevice {
@@ -876,24 +1288,120 @@ mod tests {
                 is_root_available: true,
                 transport: "mock".into(),
                 dex_bridge_active: true,
-                active_display_id: 0,
+                active_display_id: self.active_display.load(std::sync::atomic::Ordering::Relaxed),
             })
         }
         async fn list_packages(&self) -> Result<Vec<String>> {
             Ok(vec!["com.android.settings".into(), "com.minharness.app".into()])
         }
-        async fn observe(&self, _capture_screenshot: bool) -> Result<UiSnapshot> {
-            Ok(UiSnapshot::empty_unavailable("mock"))
+        async fn active_display_id(&self) -> u32 {
+            self.active_display.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        async fn observe(&self, capture_screenshot: bool) -> Result<UiSnapshot> {
+            self.observe_on(
+                DisplayTarget::from_display_id(self.active_display_id().await),
+                capture_screenshot,
+            )
+            .await
+        }
+        async fn observe_on(&self, target: DisplayTarget, capture_screenshot: bool) -> Result<UiSnapshot> {
+            let pkg = self
+                .pkg_override
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "com.android.settings".into());
+            let mut snap = UiSnapshot::empty_unavailable("mock");
+            snap.foreground_package = pkg;
+            snap.foreground_activity = ".MockActivity".into();
+            snap.display_id = target.display_id();
+            snap.state_hash = "mock_hash_123".into();
+            snap.nodes = vec![mh_android::UiNode {
+                id: 1,
+                class_short: "Button".into(),
+                text: "确认".into(),
+                content_desc: String::new(),
+                resource_id: "btn_ok".into(),
+                bounds: mh_android::Bounds {
+                    left: 100,
+                    top: 200,
+                    right: 300,
+                    bottom: 280,
+                },
+                norm_bounds: [93, 83, 278, 117],
+                clickable: true,
+                long_clickable: false,
+                scrollable: false,
+                checkable: false,
+                checked: false,
+                editable: false,
+                focused: false,
+                password: false,
+                enabled: true,
+            }];
+            if capture_screenshot {
+                snap.screenshot_png = Some(vec![0x89, b'P', b'N', b'G']);
+                snap.screenshot_mime = Some("image/png".into());
+            }
+            Ok(snap)
+        }
+        async fn virtual_display_status(&self) -> Result<Value> {
+            let id = self.active_display.load(std::sync::atomic::Ordering::Relaxed);
+            Ok(json!({
+                "ok": true,
+                "active": id > 0,
+                "display_id": id,
+                "active_display_id": id,
+            }))
+        }
+        async fn virtual_display_control(
+            &self,
+            operation: &str,
+            width: Option<u32>,
+            height: Option<u32>,
+            dpi: Option<u32>,
+        ) -> Result<Value> {
+            let id = match operation {
+                "create" | "use_virtual" => {
+                    self.active_display
+                        .store(2, std::sync::atomic::Ordering::Relaxed);
+                    2
+                }
+                "use_main" | "destroy" => {
+                    self.active_display
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                    0
+                }
+                _ => self.active_display.load(std::sync::atomic::Ordering::Relaxed),
+            };
+            Ok(json!({
+                "ok": true,
+                "operation": operation,
+                "active": id > 0,
+                "display_id": id,
+                "width": width.unwrap_or(1080),
+                "height": height.unwrap_or(2400),
+                "dpi": dpi.unwrap_or(420),
+            }))
         }
         async fn execute_action(&self, action: &GuiAction, _snap: &UiSnapshot) -> Result<String> {
             match action {
                 GuiAction::ProbeForensics { focus, .. } => Ok(format!("forensics:{}", focus)),
                 GuiAction::VirtualDisplay { operation, .. } => Ok(format!("vdisp:{}", operation)),
+                GuiAction::DevReadLogcat {
+                    package_name,
+                    lines,
+                    ..
+                } => Ok(format!(
+                    "logcat pkg={:?} lines={:?}",
+                    package_name, lines
+                )),
                 _ => Ok("mock_ok".into()),
             }
         }
-        async fn run_shell(&self, _cmd: &str, _as_root: bool) -> Result<String> {
-            Ok(String::new())
+        async fn run_shell(&self, cmd: &str, _as_root: bool) -> Result<String> {
+            *self.last_shell.lock().unwrap() = Some(cmd.to_string());
+            Ok("Success".into())
         }
     }
 
@@ -902,7 +1410,7 @@ mod tests {
             AppConfig::default(),
             tmp.join("minharness.toml"),
             "mcp_secret_token".to_string(),
-            Arc::new(McpMockDevice),
+            Arc::new(McpMockDevice::default()),
             TrajectoryStore::new(tmp),
             SkillStore::new(tmp.join("skills")),
         )
@@ -939,7 +1447,7 @@ mod tests {
         .await
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 14);
 
         // 4. resources/list & resources/read
         let rlist = handle_jsonrpc_message(
@@ -948,7 +1456,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(rlist["result"]["resources"].as_array().unwrap().len(), 4);
+        assert_eq!(rlist["result"]["resources"].as_array().unwrap().len(), 5);
 
         // 5. android_device_info
         let info = handle_jsonrpc_message(
@@ -1060,6 +1568,226 @@ mod tests {
         let val: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(val["id"], 1);
         assert!(val.get("result").is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn m2_inbound_mcp_som_privacy_install_apk_logcat_and_remote_hosts() {
+        let tmp = std::env::temp_dir().join(format!("mh_mcp_m2_in_{}", uuid::Uuid::new_v4()));
+        let mock_dev = Arc::new(McpMockDevice::default());
+        let st = WebState::new(
+            AppConfig::default(),
+            tmp.join("minharness.toml"),
+            "mcp_secret_token".to_string(),
+            mock_dev.clone(),
+            TrajectoryStore::new(&tmp),
+            SkillStore::new(tmp.join("skills")),
+        );
+
+        // Register one MCP client & one SSH host with secrets to verify redaction
+        st.mcp_clients
+            .upsert_server(mh_core::McpServerConfig {
+                id: "pc_mcp".into(),
+                name: "Desktop PC".into(),
+                endpoint: "http://192.168.1.10:8080/mcp".into(),
+                bearer_token: "top_secret_bearer_token".into(),
+                headers: std::collections::HashMap::new(),
+                enabled: true,
+                timeout_secs: 15,
+                description: "Local desktop".into(),
+                group: "desktop".into(),
+                tags: vec!["work".into()],
+                tool_allowlist: vec!["fs_*".into()],
+            })
+            .await
+            .unwrap();
+        st.ssh_hosts
+            .upsert_host(mh_core::SshHostConfig {
+                id: "nas1".into(),
+                name: "Home NAS".into(),
+                host: "192.168.1.50".into(),
+                port: 22,
+                user: "admin".into(),
+                identity_file: "/data/local/tmp/.ssh/id_ed25519".into(),
+                verify_host_key: true,
+                known_hosts_file: String::new(),
+                group: "nas".into(),
+                enabled: true,
+                tags: vec!["storage".into()],
+                timeout_secs: 20,
+                description: "NAS".into(),
+            })
+            .await
+            .unwrap();
+
+        // 1. VirtualDisplay switch updates active_display_id and android_observe follows it
+        let vd_res = handle_jsonrpc_message(
+            &st,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "android_virtual_display",
+                    "arguments": { "operation": "create" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let vd_txt = vd_res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(vd_txt.contains("\"display_id\": 2"));
+
+        let obs_som = handle_jsonrpc_message(
+            &st,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "android_observe",
+                    "arguments": { "som": true, "include_screenshot": true }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let obs_parts = obs_som["result"]["content"].as_array().unwrap();
+        assert_eq!(obs_parts.len(), 2);
+        let obs_txt = obs_parts[0]["text"].as_str().unwrap();
+        assert!(obs_txt.contains("\"display_id\": 2"));
+        assert!(obs_txt.contains("\"som_marks_count\": 1"));
+        assert!(obs_txt.contains("SoM Element Index"));
+
+        // 2. Privacy-blocked foreground package strips UI tree and image
+        *mock_dev.pkg_override.lock().unwrap() = Some("com.icbc".into());
+        let obs_priv = handle_jsonrpc_message(
+            &st,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "android_observe",
+                    "arguments": { "som": true, "include_screenshot": true }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let priv_parts = obs_priv["result"]["content"].as_array().unwrap();
+        assert_eq!(priv_parts.len(), 1, "privacy blocked must omit screenshot");
+        let priv_txt = priv_parts[0]["text"].as_str().unwrap();
+        assert!(priv_txt.contains("\"privacy_blocked\": true"));
+        assert!(priv_txt.contains("Privacy Guard Active"));
+        *mock_dev.pkg_override.lock().unwrap() = None;
+
+        // 3. android_install_apk rejects bad paths, gates SafeGui without confirm, succeeds with confirm
+        let bad_path = handle_jsonrpc_message(
+            &st,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "android_install_apk",
+                    "arguments": { "apk_path": "/data/system/evil.apk", "confirm": true }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_path["result"]["isError"], true);
+
+        let unconfirmed = handle_jsonrpc_message(
+            &st,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {
+                    "name": "android_install_apk",
+                    "arguments": { "apk_path": "/sdcard/Download/demo.apk" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unconfirmed["result"]["isError"], true);
+        assert!(unconfirmed["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("confirmation"));
+
+        let installed = handle_jsonrpc_message(
+            &st,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "tools/call",
+                "params": {
+                    "name": "android_install_apk",
+                    "arguments": {
+                        "apk_path": "/sdcard/Download/demo.apk",
+                        "grant_permissions": true,
+                        "confirm": true
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_ne!(installed["result"]["isError"], true);
+        assert!(installed["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Success"));
+        assert!(mock_dev
+            .last_shell
+            .lock()
+            .unwrap()
+            .as_deref()
+            .unwrap_or("")
+            .contains("pm install -r -g '/sdcard/Download/demo.apk'"));
+
+        // 4. android_logcat structured output
+        let logs = handle_jsonrpc_message(
+            &st,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 16,
+                "method": "tools/call",
+                "params": {
+                    "name": "android_logcat",
+                    "arguments": { "package_name": "com.minharness.app", "lines": 50 }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(logs["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("com.minharness.app"));
+
+        // 5. minharness://remote/hosts resource exposes hosts WITHOUT bearer token or raw key path
+        let hosts_res = handle_jsonrpc_message(
+            &st,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 17,
+                "method": "resources/read",
+                "params": { "uri": "minharness://remote/hosts" }
+            }),
+        )
+        .await
+        .unwrap();
+        let hosts_txt = hosts_res["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(hosts_txt.contains("pc_mcp"));
+        assert!(hosts_txt.contains("nas1"));
+        assert!(!hosts_txt.contains("top_secret_bearer_token"));
+        assert!(!hosts_txt.contains("/data/local/tmp/.ssh/id_ed25519"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

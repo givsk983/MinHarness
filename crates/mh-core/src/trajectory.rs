@@ -5,6 +5,7 @@ use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
 use mh_model::{sanitize_tool_call_history, ChatMessage};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
@@ -35,6 +36,10 @@ pub struct SessionMeta {
     pub parent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from_step: Option<u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_call_counts: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_call_counts: BTreeMap<String, u32>,
 }
 
 /// Persisted conversation checkpoint for multi-turn follow-up chat & crash recovery.
@@ -78,6 +83,10 @@ pub struct TrajectoryAudit {
     pub compactions: usize,
     #[serde(default)]
     pub spilled_outputs: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_call_counts: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_call_counts: BTreeMap<String, usize>,
 }
 
 /// Append-only JSONL trajectory recorder with atomic metadata, checkpoints, and retention governance.
@@ -281,6 +290,8 @@ impl TrajectoryStore {
             profile: source_meta.profile,
             parent_session_id: Some(source_meta.session_id.clone()),
             forked_from_step: Some(resolved_step),
+            role_call_counts: BTreeMap::new(),
+            model_call_counts: BTreeMap::new(),
         };
 
         self.init_session(&new_meta).await?;
@@ -463,6 +474,8 @@ impl TrajectoryStore {
         let mut stuck_warnings = 0usize;
         let mut compactions = 0usize;
         let mut spilled_outputs = 0usize;
+        let mut role_call_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut model_call_counts: BTreeMap<String, usize> = BTreeMap::new();
 
         for ev in &events {
             match &ev.event {
@@ -470,9 +483,20 @@ impl TrajectoryStore {
                     observations += 1;
                     capture_sum += *capture_ms;
                 }
-                HarnessEvent::ModelResponded { latency_ms, .. } => {
+                HarnessEvent::ModelResponded {
+                    latency_ms,
+                    model,
+                    model_role,
+                    ..
+                } => {
                     model_calls += 1;
                     model_latency_sum += *latency_ms;
+                    if let Some(role) = model_role {
+                        *role_call_counts.entry(role.as_str().to_string()).or_insert(0) += 1;
+                    }
+                    if let Some(m) = model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        *model_call_counts.entry(m.to_string()).or_insert(0) += 1;
+                    }
                 }
                 HarnessEvent::ActionExecuted { ok, .. } if !*ok => {
                     failed_actions += 1;
@@ -520,6 +544,8 @@ impl TrajectoryStore {
             total_completion_tokens: meta.total_completion_tokens,
             compactions,
             spilled_outputs,
+            role_call_counts,
+            model_call_counts,
         })
     }
 
@@ -591,6 +617,8 @@ mod tests {
                 profile: HarnessProfile::Lspilot,
                 parent_session_id: None,
                 forked_from_step: None,
+                role_call_counts: BTreeMap::new(),
+                model_call_counts: BTreeMap::new(),
             })
             .await
             .unwrap();

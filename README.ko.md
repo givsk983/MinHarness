@@ -15,6 +15,17 @@
 
 ## 주요 기능
 
+- **이종 고속/저속 모델 라우팅(`planner_model` / `executor_model` / `vision_model`) & Set-of-Mark(SoM)**:
+  - 경량 라우팅 상태 머신(`agent/router.rs`)이 초기 계획·복구는 `planner_model`, 일반 GUI 실행은 저지연 `executor_model`, 시각·폴백 단계는 `vision_model`로 자동 분배하며 `messages[0]` 불변 KV Prefix Cache 보호와 미설정 시 단일 모델 투명 폴백을 유지합니다(`ModelRoutingSheet`).
+  - 네이티브 `DeviceBridge.screenshot_som`(`som.rs`)이 고대비 `[1] [2] ...` 번호 박스를 스크린샷에 직접 그려 `inspect_visual` 및 자동 시각 폴백에 전달하며, `tap_element` 기반 라벨 없는 아이콘 정밀 탭과 `privacy_blocked_packages` 차단을 엄격히 준수합니다.
+- **모바일 ↔ 데스크톱/NAS 양방향 협업(MCP Fleet + 공개키 제어 SSH + 강화된 `/mcp`)**:
+  - 외부 MCP Fleet(`mcp_client.rs`)에 `desktop`/`nas`/`server` 그룹화, 태그, 와일드카드 `tool_allowlist`, 120초 TTL 캐시, 병렬 `probe_fleet`를 추가했습니다.
+  - 공개키 전용 SSH(`ssh_hosts.rs` + `RemoteHostsSheet`)는 `ssh_list_hosts`/`ssh_exec`(`BatchMode=yes`, `SpillStore` 연동, 비밀번호 인증 금지)를 제공하며 `mh-policy` `shell_audit` 및 HITL 승인 게이트로 보호됩니다.
+  - 인바운드 MCP 서버(`/mcp` & `stdio`)가 `14`개 보호 도구(`android_install_apk`, `android_logcat`, `android_observe(som)`, `android_action(display_id)` 포함)와 `5`개 읽기 전용 리소스(`minharness://remote/hosts` 추가)로 확장되었습니다.
+- **원격 메시징 채널(`Telegram` / `Feishu` / `Matrix` / `Webhook`)**:
+  - 공인 IP 없이 동작하는 게이트웨이(`channels/` + `ChannelsSheet`)가 **Telegram Bot**(`getUpdates` + `InlineKeyboard`), **Feishu / Lark**(공식 `tokio-tungstenite` WS `pbbp2` + 대화형 카드), **Matrix**(`/sync` 롱 폴링), **Webhook**(Bearer + HMAC-SHA256 재전송 방지 검증 및 SSRF 차단 콜백)을 지원합니다.
+  - `allowed_chat_ids`/`allowed_user_ids` 기본 거부 화이트리스트, `/new`/`/stop`/`/status`/`/approve`/`/reject`, 실행 중 `steer` 개입, 스크린샷/승인/결과 회신 및 Cron·로컬 센티넬 능동 보고를 제공합니다.
+
 - **지연 화면 캡처 `assistant` 프로필 · 실행 중 스티어링 · 듀얼 화면 동시 실행**:
   - 6가지 시나리오 프로필(`full`, `assistant`, `gui_minimal`, `lspilot`, `kvm`, `dev`)과 `observe_mode`(`auto | always | lazy`), 온디맨드 `observe_screen`으로 순수 질의응답·웹 검색·메모리·개인 데이터 조회 시 초기 화면 캡처를 생략해 즉시 응답과 토큰 대폭 절감을 달성합니다.
   - 실행 중 실시간 개입(`POST /api/tasks/:session_id/steer`, `HarnessEvent::UserSteered`)으로 채팅 입력창, 플로팅 오버레이, Web UI에서 작업을 강제 종료하지 않고 즉시 경로를 수정할 수 있습니다.
@@ -46,7 +57,7 @@
   - Android ART 환경에서 직접 `aapt2` + `ecj` + `d8` + `apksigner`로 독립형 APK 및 **LSPosed / Xposed 모듈**을 컴파일·DEX 변환·v3 서명·설치합니다(`minharness-dev-sdk-arm64.tar.gz` 제공).
   - 자체 포함된 `compileOnly` `lib/xposed-api-82.jar`, `template="lsposed"` 스캐폴딩(`assets/xposed_init`, `HookEntry.java`, `res/values/arrays.xml` `xposedscope`, Manifest 메타데이터), 그리고 패키지 메타데이터·Top Activity 뷰 계층·Zygisk LSPosed 모듈 로그를 조회하는 읽기 전용 `dev_inspect_app`을 포함합니다.
 - **표준 MCP 서버 (`POST /mcp` & `stdio`) 및 Root 전력·열 제어·FPS 포렌식**:
-  - JSON-RPC 2.0 표준 MCP 서버(`protocolVersion: "2024-11-05"`)를 인증된 HTTP Streamable(`POST /mcp`)과 `minharness mcp`(`stdio`)로 제공하며, `mh-policy`가 보호하는 12개 도구(`android_kvm`, `android_pilot` 추가)와 4개 읽기 전용 리소스를 외부 AI 클라이언트에 노출합니다.
+  - JSON-RPC 2.0 표준 MCP 서버(`protocolVersion: "2024-11-05"`)를 인증된 HTTP Streamable(`POST /mcp`)과 `minharness mcp`(`stdio`)로 제공하며, `mh-policy`가 보호하는 14개 도구(`android_install_apk`, `android_logcat`, `android_kvm`, `android_pilot` 포함)와 5개 읽기 전용 리소스를 외부 AI 클라이언트에 노출합니다.
   - 읽기 전용 `forensics`(`minharness forensics`)로 실시간 배터리 전압/전류/소비전력(W), CPU/GPU 주파수, 커널 `/sys/class/wakeup/*` 및 `batterystats` 웨이크락/알람, `gfxinfo`/화면 주사율, `thermalservice` CPU 스로틀링 상태를 진단합니다.
 - **멀티 AI 프로토콜 · 커스텀 데몬 포트 · 도구 호출 안정성 (`mh-model`)**:
   - **OpenAI Codex**(`/v1/responses` 및 `~/.codex/auth.json` 기반 `codex_oauth` 자동 갱신), **Anthropic Claude**(`/v1/messages`, Extended Thinking, 프롬프트 캐시), **Google Gemini**(`generateContent` / SSE 사고 예산 및 비전), **DeepSeek / OpenAI Chat / OpenRouter / Ollama 및 커스텀 프록시**를 지원하며, `sanitize_tool_call_history`와 동일 배치 `tool_result` 원자적 복구로 다중 턴 중단 시에도 안정적으로 이어집니다.
@@ -59,13 +70,13 @@
 
 ## 아키텍처
 
-- **`crates/mh-android`**: 듀얼 전송 Android 백엔드(`adb` / `local`, 매개변수화된 `DisplayTarget`), 상주 `DeviceBridge` RPC 클라이언트(VirtualDisplay·멀티 디스플레이 UiAutomation·캘린더/연락처/PDF 브리지 포함), `quick-xml` UI 트리 프루너, 순수 Rust DEX/ARSC 및 샌드박스 `local_docs` 분석기, `LSPilot`(`pilot`), `L3 물리 AI KVM`(`kvm`), 온디바이스 빌드 엔진(`dev`), Root/KSU·포렌식 프로브, `AsyncFd` 하드웨어 킬 스위치.
-- **`crates/mh-policy`**: 3단계 보안 모드(`observe_only` / `safe_gui` / `full_auto`), 4단계 위험도 분류, 인용문 인식 읽기 전용 셸 분석기, SSRF 검증, 프라이버시 패키지 차단 및 PII 마스킹, 우회 방지 및 Skill/메모리/스케줄러 영구 저장 감사, 개인 데이터·민감 UI 차단 및 HITL 게이트.
+- **`crates/mh-android`**: 듀얼 전송 Android 백엔드(`adb` / `local`, 매개변수화된 `DisplayTarget`), 상주 `DeviceBridge` RPC 클라이언트(VirtualDisplay·멀티 디스플레이 UiAutomation·Set-of-Mark `som.rs`·캘린더/연락처/PDF 브리지 포함), `quick-xml` UI 트리 프루너, 순수 Rust DEX/ARSC 및 샌드박스 `local_docs` 분석기, `LSPilot`(`pilot`), `L3 물리 AI KVM`(`kvm`), 온디바이스 빌드 엔진(`dev`), Root/KSU·포렌식 프로브, `AsyncFd` 하드웨어 킬 스위치.
+- **`crates/mh-policy`**: 3단계 보안 모드(`observe_only` / `safe_gui` / `full_auto`), 4단계 위험도 분류, 인용문 인식 읽기 전용 셸 및 제어 SSH 분석기, SSRF 검증, 프라이버시 패키지 차단 및 PII 마스킹, 우회 방지 및 Skill/메모리/스케줄러 영구 저장 감사, 개인 데이터·민감 UI 차단 및 HITL 게이트.
 - **`crates/mh-model`**: 멀티 프로토콜 AI 엔진(순수 `rustls`, OpenSSL 불필요) — `openai_chat`, `openai_responses`, `codex_oauth`, `anthropic`, `gemini` 지원, SSE 스트리밍, 비전, `sanitize_tool_call_history`, 지수 백오프 재시도 및 원격 모델 탐색.
-- **`crates/mh-core`**: 멀티턴 Agent Loop(`HarnessProfile` 스키마 축소, `ObserveMode`, 실행 중 스티어링, `DeviceResourceLocks`, `SpillStore`, 캐시 안전 `compaction.rs`, SQLite + FTS5 `MemoryStore`, `web_tools`, `JobManager`, `delegate_subagent`, `McpClientStore`, 자동 VirtualDisplay 라우팅, LSPilot/KVM/개인 데이터/스케줄러 도구, `tool_result` 원자적 복구), `SkillStore` & `SkillCultivator`, `ApprovalBroker`, 원자적 JSONL `TrajectoryStore`.
+- **`crates/mh-core`**: 멀티턴 Agent Loop(`agent/dispatch/` 분할, `agent/router.rs` 고속/저속 라우팅, `HarnessProfile` 스키마 축소, `ObserveMode`, 실행 중 스티어링, `DeviceResourceLocks`, `SpillStore`, 캐시 안전 `compaction.rs`, SQLite + FTS5 `MemoryStore`, `web_tools`, `JobManager`, `delegate_subagent`, 그룹화 `McpClientStore`, 공개키 `SshHostStore`, 자동 VirtualDisplay 라우팅, LSPilot/KVM/개인 데이터/스케줄러 도구, `tool_result` 원자적 복구), `SkillStore` & `SkillCultivator`, `ApprovalBroker`, 원자적 JSONL `TrajectoryStore`.
 - **`crates/mh-scheduler`**: SQLite 기반 5필드 Cron 스케줄러(`cron.rs`), 제로 토큰 로컬 센티넬 평가기(`sentinel.rs`), Linux `timerfd` / `NETLINK_KOBJECT_UEVENT` 모니터(`wakeup.rs`).
-- **`crates/mh-daemon`**: 단일 바이너리 CLI + Bearer Token 인증 및 `validate_server_bind` 적용 Axum HTTP/SSE/WebSocket 데몬, 표준 JSON-RPC 2.0 MCP 서버(12개 도구, HTTP `/mcp` 및 `stdio`), 동시 작업/스티어링/스케줄러/센티넬/Memory/Jobs/Fork/Compact/외부 MCP REST API, 백그라운드 `scheduler_runner`, 내장 Web UI.
-- **`android-app/`**: 순수 Android SDK 빌드(Gradle/Maven 불필요) 네이티브 앱 + `DeviceBridge` + `PersonalDataBridge` + `ShareIntentRouter` + `QuickAskTileService` + `MinHarnessNotificationListener` + `SentinelMonitor` + `SchedulerTickReceiver` + `SchedulerSheet` + `ComposerController` + `AttachmentHelper` + `AssistantTurnView` + `PilotHookEntry`/`PilotBridge`/`PilotShimDex` + `CameraCaptureHelper` + `UiSheets` + `su -M` `DaemonManager` + `FloatingControlService` + Android 16+ `LiveUpdateNotifier`.
+- **`crates/mh-daemon`**: 단일 바이너리 CLI + Bearer Token 인증 및 `validate_server_bind` 적용 Axum HTTP/SSE/WebSocket 데몬, 표준 JSON-RPC 2.0 MCP 서버(14개 도구 / 5개 리소스, HTTP `/mcp` 및 `stdio`), 원격 메시징 게이트웨이(`channels/` — Telegram / Feishu / Matrix / Webhook), 동시 작업/스티어링/스케줄러/센티넬/Memory/Jobs/Fork/Compact/원격 호스트·채널 REST API, 백그라운드 `scheduler_runner`, 내장 Web UI.
+- **`android-app/`**: 순수 Android SDK 빌드(Gradle/Maven 불필요) 네이티브 앱 + `DeviceBridge` + `PersonalDataBridge` + `ShareIntentRouter` + `QuickAskTileService` + `MinHarnessNotificationListener` + `SentinelMonitor` + `SchedulerTickReceiver` + `SchedulerSheet` + `ModelRoutingSheet` + `RemoteHostsSheet` + `ChannelsSheet` + `ComposerController` + `AttachmentHelper` + `AssistantTurnView` + `PilotHookEntry`/`PilotBridge`/`PilotShimDex` + `CameraCaptureHelper` + `UiSheets` + `su -M` `DaemonManager` + `FloatingControlService` + Android 16+ `LiveUpdateNotifier`.
 
 ## 빠른 시작
 
@@ -94,11 +105,12 @@ cargo run -- --transport adb forensics --focus all --sample-secs 3
 cargo run -- --transport adb mcp
 cargo run -- --transport adb serve --bind 127.0.0.1:18080 --port 18080
 
-# 4. AI 공급자 · Skill · 영구 메모리 · 외부 MCP 클라이언트 · 세션 분기/압축 관리
+# 4. AI 공급자 · Skill · 영구 메모리 · 외부 MCP 클라이언트 · SSH 호스트 · 세션 분기/압축 관리
 cargo run -- providers list
 cargo run -- skills cultivate --goal "매일 읽지 않은 메시지를 확인하고 할 일을 정리하기"
 cargo run -- memory list
 cargo run -- mcp-clients list
+cargo run -- ssh-hosts list
 cargo run -- sessions fork <session_id> --step 2
 cargo run -- sessions compact <session_id>
 ```

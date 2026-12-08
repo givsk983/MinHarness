@@ -81,12 +81,12 @@ final class AttachmentHelper {
     }
 
     static String formatChipLabel(JSONObject att) {
-        if (att == null) return "📎 附件";
+        if (att == null) return "附件";
         String name = att.optString("name", "附件");
         String mime = att.optString("mime_type", "").toLowerCase();
-        String icon = mime.startsWith("image/") ? "🖼️ " : "📄 ";
+        String prefix = mime.startsWith("image/") ? "[图片] " : "[文件] ";
         String shortName = name.length() > 16 ? (name.substring(0, 14) + "…") : name;
-        return icon + shortName;
+        return prefix + shortName;
     }
 
     private static JSONObject readScaledImageAttachment(ContentResolver cr, Uri uri, String name) throws Exception {

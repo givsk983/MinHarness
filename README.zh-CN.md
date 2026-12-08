@@ -15,6 +15,17 @@
 
 ## 核心特性
 
+- **异构快慢模型路由（`planner_model` / `executor_model` / `vision_model`）与 Set-of-Mark（SoM）视觉标注**：
+  - 轻量路由状态机（`agent/router.rs`）按首轮拆解/复杂纠偏走 `planner_model`、常规 GUI 推进走低延迟 `executor_model`、带图与视觉回退走 `vision_model` 自动分工，严格保持 `messages[0]` 系统提示词不可变以保护 KV Prefix Cache，并支持零配置无感退化为单主模型（`ModelRoutingSheet`）。
+  - `DeviceBridge.screenshot_som`（`som.rs`）在原生截图上绘制高对比度 `[1] [2] ...` 编号框用于 `inspect_visual` 与卡死/稀疏节点自动视觉回退，结合 `tap_element` 精准点击无文本图标并严格遵守 `privacy_blocked_packages` 黑名单阻断。
+- **手机双向协同桌面 / NAS（MCP Fleet + 受控公钥 SSH + 加强版入向 `/mcp`）**：
+  - 外部 MCP Fleet（`mcp_client.rs`）支持 `desktop` / `nas` / `server` 分组、标签、通配 `tool_allowlist` 过滤、120s TTL 工具清单缓存与并发 `probe_fleet`。
+  - 受控公钥 SSH（`ssh_hosts.rs` + `RemoteHostsSheet`）提供 `ssh_list_hosts` / `ssh_exec`（强制 `BatchMode=yes`、拒绝明文密码与结果溢写 `SpillStore`），经 `mh-policy` `shell_audit` 与 HITL 审批门控保护（`SafeGui` 会话级只读放行、写操作审批、危险命令硬拦截）。
+  - 入向 MCP 服务端（`/mcp` & `stdio`）扩展至 `14` 个受保护工具（新增 `android_install_apk`、`android_logcat`，及 `android_observe(som)` / `android_action(display_id)`）与 `5` 个只读资源（新增 `minharness://remote/hosts`）。
+- **远程消息通道（`Telegram` / `飞书` / `Matrix` / `Webhook`）**：
+  - 零公网 IP 网关（`channels/` + `ChannelsSheet`）支持 **Telegram Bot**（`getUpdates` + `InlineKeyboard`）、**飞书 / Lark**（官方 `tokio-tungstenite` WS `pbbp2` 长连接 + 互动卡片）、**Matrix**（`/sync` 长轮询）与 **Webhook**（Bearer + HMAC-SHA256 防重放验签与 SSRF 校验回调）。
+  - 默认拒绝未在 `allowed_chat_ids` / `allowed_user_ids` 白名单内的消息，支持 `/new` / `/stop` / `/status` / `/approve` / `/reject`、运行中自动 `steer` 插话、截图/审批/摘要回推及定时/前哨主动汇报。
+
 - **免抓屏 `assistant` 档位、运行中插话与主屏/虚拟屏真并发**：
   - 提供 6 个场景档位（`full`、`assistant`、`gui_minimal`、`lspilot`、`kvm`、`dev`）与 `observe_mode`（`auto | always | lazy`）及按需 `observe_screen` 工具：纯问答、联网、记忆与个人数据查询跳过开局抓屏实现秒回与 Token 骤降，需操作手机时再按需抓屏。
   - 支持运行中实时插话纠偏（`POST /api/tasks/:session_id/steer`、`HarnessEvent::UserSteered`），可在主对话栏、悬浮窗与 Web UI 随时介入而无需硬停重来。
@@ -46,7 +57,7 @@
   - 直接在手机端 Android ART 上完成 `aapt2` + `ecj` + `d8` + `apksigner` 全链路编译、打包、Zipalign 与 v3 签名安装，配套预打包端上工具链 `minharness-dev-sdk-arm64.tar.gz`。
   - 内置自包含仅编译期（`compileOnly`）`lib/xposed-api-82.jar`，提供 `template="lsposed"` 一键脚手架（自动生成 `assets/xposed_init`、`HookEntry.java`、`res/values/arrays.xml` `xposedscope` 与 Manifest 元数据），并配有只读 `dev_inspect_app` 采集目标 App 元数据、Top Activity 视图层级及 Zygisk LSPosed 模块日志。
 - **标准 MCP Server（`POST /mcp` & `stdio`）与 Root 功耗/温控/帧率取证**：
-  - 提供符合 JSON-RPC 2.0 规范的 MCP 服务端（`protocolVersion: "2024-11-05"`），同时支持 Bearer 鉴权 HTTP Streamable（`POST /mcp`）与 `minharness mcp`（`stdio`）通道，开放 12 个受 `mh-policy` 策略审计保护的设备控制工具（新增 `android_kvm`、`android_pilot`）与 4 个只读资源，方便外部 AI 客户端直接接入真机。
+  - 提供符合 JSON-RPC 2.0 规范的 MCP 服务端（`protocolVersion: "2024-11-05"`），同时支持 Bearer 鉴权 HTTP Streamable（`POST /mcp`）与 `minharness mcp`（`stdio`）通道，开放 14 个受 `mh-policy` 策略审计保护的设备控制工具（含 `android_install_apk`、`android_logcat`、`android_kvm`、`android_pilot`）与 5 个只读资源，方便外部 AI 客户端直接接入真机。
   - 只读 `forensics`（`minharness forensics`）实时采样电池电压/电流/瓦数、CPU/GPU 频点、内核 `/sys/class/wakeup/*` 与 `batterystats` 唤醒源/闹钟、`gfxinfo`/刷新率档位以及 `thermalservice` CPU Policy 温控降频状态。
 - **多 AI 协议接入、自定义监听端口与调用链鲁棒性（`mh-model`）**：
   - 原生支持 **OpenAI Codex**（`/v1/responses` 与 Codex CLI / ChatGPT OAuth `~/.codex/auth.json` 自动续期）、**Anthropic Claude**（`/v1/messages`、Extended Thinking 与 Prompt Cache）、**Google Gemini**（`generateContent` / SSE 思考深度与视觉）、以及 **DeepSeek / OpenAI Chat / OpenRouter / 本地 Ollama 及自定义中转**，内置 `sanitize_tool_call_history` 与同批次 `tool_result` 原子补全，多轮中断也能无缝续跑。
@@ -59,13 +70,13 @@
 
 ## 项目架构
 
-- **`crates/mh-android`**：双通道 Android 后端（`adb` / `local`，支持参数化 `DisplayTarget`）、常驻 `DeviceBridge` RPC 客户端（含 VirtualDisplay、多屏 UiAutomation 与日历/联系人/PDF 桥接）、`quick-xml` UI 树裁剪器、纯 Rust DEX/ARSC 与沙箱化 `local_docs` 解析器、`LSPilot`（`pilot`）、`L3 Physical AI KVM`（`kvm`）、端上无 Gradle 编译器（`dev`）、Root/KSU 与功耗取证探针及 `AsyncFd` 物理急停。
-- **`crates/mh-policy`**：三级安全模式（`observe_only` / `safe_gui` / `full_auto`）、四级风险评估（`low` / `medium` / `high` / `critical`）、引号感知只读 Shell 分析器、SSRF 网络防线、隐私包名拦截与 PII 脱敏、反绕过与 Skill/记忆/定时任务持久化内容审计、个人数据源及敏感界面拦截与人工审批门控。
+- **`crates/mh-android`**：双通道 Android 后端（`adb` / `local`，支持参数化 `DisplayTarget`）、常驻 `DeviceBridge` RPC 客户端（含 VirtualDisplay、多屏 UiAutomation、Set-of-Mark `som.rs` 与日历/联系人/PDF 桥接）、`quick-xml` UI 树裁剪器、纯 Rust DEX/ARSC 与沙箱化 `local_docs` 解析器、`LSPilot`（`pilot`）、`L3 Physical AI KVM`（`kvm`）、端上无 Gradle 编译器（`dev`）、Root/KSU 与功耗取证探针及 `AsyncFd` 物理急停。
+- **`crates/mh-policy`**：三级安全模式（`observe_only` / `safe_gui` / `full_auto`）、四级风险评估（`low` / `medium` / `high` / `critical`）、引号感知只读 Shell 与受控 SSH 分析器、SSRF 网络防线、隐私包名拦截与 PII 脱敏、反绕过与 Skill/记忆/定时任务持久化内容审计、个人数据源及敏感界面拦截与人工审批门控。
 - **`crates/mh-model`**：多协议 AI 引擎（纯 `rustls`，零 OpenSSL 依赖），支持 `openai_chat`、`openai_responses`、`codex_oauth`、`anthropic` 与 `gemini`，内置 SSE 流式、视觉识图、`sanitize_tool_call_history` 历史修复、指数退避重试与远程模型发现。
-- **`crates/mh-core`**：多轮 Agent Loop（集成 `HarnessProfile` 工具裁剪、`ObserveMode` 按需抓屏、运行中插话、`DeviceResourceLocks` 细粒度并发锁、`SpillStore`、前缀缓存安全压缩 `compaction.rs`、SQLite + FTS5 `MemoryStore`、`web_tools`、`JobManager`、受限深度 `delegate_subagent`、`McpClientStore`、VirtualDisplay 自动路由与个人数据/定时任务工具）、`SkillStore` 与 `SkillCultivator`、`ApprovalBroker`（支持会话级放行）与原子 JSONL `TrajectoryStore`（含 `checkpoints.jsonl` 与 `fork_session`）。
+- **`crates/mh-core`**：多轮 Agent Loop（集成 `agent/dispatch/` 拆模、`agent/router.rs` 快慢路由、`HarnessProfile` 工具裁剪、`ObserveMode` 按需抓屏、运行中插话、`DeviceResourceLocks` 细粒度并发锁、`SpillStore`、前缀缓存安全压缩 `compaction.rs`、SQLite + FTS5 `MemoryStore`、`web_tools`、`JobManager`、受限深度 `delegate_subagent`、分组 `McpClientStore`、公钥 `SshHostStore`、VirtualDisplay 自动路由与个人数据/定时任务工具）、`SkillStore` 与 `SkillCultivator`、`ApprovalBroker`（支持会话级放行）与原子 JSONL `TrajectoryStore`（含 `checkpoints.jsonl` 与 `fork_session`）。
 - **`crates/mh-scheduler`**：基于 SQLite 的持久化 5 字段 Cron 调度内核（`cron.rs`）、四类零 Token 本地前哨评估器（`sentinel.rs`）及 Linux `timerfd` / `NETLINK_KOBJECT_UEVENT` 硬件唤醒监视器（`wakeup.rs`）。
-- **`crates/mh-daemon`**：单二进制 CLI + 带 Bearer 鉴权与 `validate_server_bind` 的 Axum HTTP/SSE/WebSocket 守护服务、标准 JSON-RPC 2.0 MCP Server（12 工具，支持 HTTP `/mcp` 与 `stdio`）、并发任务/插话/调度/前哨/记忆/后台任务/分叉压缩/外部 MCP REST API、后台 `scheduler_runner` 与内置 Web UI。
-- **`android-app/`**：纯 Android SDK 原生编译（零 Gradle/Maven 膨胀）客户端 + `DeviceBridge` + `PersonalDataBridge` + `ShareIntentRouter` + `QuickAskTileService` + `MinHarnessNotificationListener` + `SentinelMonitor` + `SchedulerTickReceiver` + `SchedulerSheet` + `ComposerController` + `AttachmentHelper` + `AssistantTurnView` + `PilotHookEntry`/`PilotBridge`/`PilotShimDex` + `CameraCaptureHelper` + `UiSheets` + `su -M` `DaemonManager` + `FloatingControlService`（Todo 进度、快捷选项、本轮同类免确认与动作卡片）+ Android 16+ `LiveUpdateNotifier`。
+- **`crates/mh-daemon`**：单二进制 CLI + 带 Bearer 鉴权与 `validate_server_bind` 的 Axum HTTP/SSE/WebSocket 守护服务、标准 JSON-RPC 2.0 MCP Server（14 工具 / 5 资源，支持 HTTP `/mcp` 与 `stdio`）、远程消息通道网关（`channels/` 支持 Telegram / 飞书 / Matrix / Webhook）、并发任务/插话/调度/前哨/记忆/后台任务/分叉压缩/远程主机与通道 REST API、后台 `scheduler_runner` 与内置 Web UI。
+- **`android-app/`**：纯 Android SDK 原生编译（零 Gradle/Maven 膨胀）客户端 + `DeviceBridge` + `PersonalDataBridge` + `ShareIntentRouter` + `QuickAskTileService` + `MinHarnessNotificationListener` + `SentinelMonitor` + `SchedulerTickReceiver` + `SchedulerSheet` + `ModelRoutingSheet` + `RemoteHostsSheet` + `ChannelsSheet` + `ComposerController` + `AttachmentHelper` + `AssistantTurnView` + `PilotHookEntry`/`PilotBridge`/`PilotShimDex` + `CameraCaptureHelper` + `UiSheets` + `su -M` `DaemonManager` + `FloatingControlService`（Todo 进度、快捷选项、本轮同类免确认与动作卡片）+ Android 16+ `LiveUpdateNotifier`。
 
 ## 快速开始
 
@@ -94,11 +105,12 @@ cargo run -- --transport adb forensics --focus all --sample-secs 3
 cargo run -- --transport adb mcp
 cargo run -- --transport adb serve --bind 127.0.0.1:18080 --port 18080
 
-# 4. 管理 AI 供应商、Skill、小本本记忆、外部 MCP 客户端及历史分叉/压缩
+# 4. 管理 AI 供应商、Skill、小本本记忆、外部 MCP 客户端、SSH 主机及历史分叉/压缩
 cargo run -- providers list
 cargo run -- skills cultivate --goal "每天检查未读消息并整理待办事项"
 cargo run -- memory list
 cargo run -- mcp-clients list
+cargo run -- ssh-hosts list
 cargo run -- sessions fork <session_id> --step 2
 cargo run -- sessions compact <session_id>
 ```

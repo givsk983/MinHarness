@@ -1,11 +1,11 @@
 use super::state::WebState;
 use axum::{
     extract::{Path, Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderName, HeaderValue, StatusCode},
     response::IntoResponse,
     Json,
 };
-use mh_android::{dex_analyzer::ApkAnalyzeRequest, DisplayTarget, GuiAction};
+use mh_android::{dex_analyzer::ApkAnalyzeRequest, DisplayTarget, GuiAction, VDisplayFrameResult};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -67,16 +67,139 @@ pub(super) async fn control_vdisplay_handler(
     }
 }
 
+#[derive(Deserialize, Default)]
+pub(super) struct VDisplayScreenshotQuery {
+    quality: Option<u8>,
+    max_dim: Option<u32>,
+    since_seq: Option<u64>,
+}
+
+fn attach_vdisplay_headers(
+    headers: &mut axum::http::HeaderMap,
+    state: &'static str,
+    frame_seq: Option<u64>,
+    display_id: Option<u32>,
+    dims: Option<(u32, u32)>,
+) {
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        HeaderName::from_static("x-vdisplay-state"),
+        HeaderValue::from_static(state),
+    );
+    if let Some(seq) = frame_seq {
+        if let Ok(v) = HeaderValue::from_str(&seq.to_string()) {
+            headers.insert(HeaderName::from_static("x-vdisplay-frame-seq"), v);
+        }
+    }
+    if let Some(id) = display_id {
+        if let Ok(v) = HeaderValue::from_str(&id.to_string()) {
+            headers.insert(HeaderName::from_static("x-vdisplay-id"), v);
+        }
+    }
+    if let Some((w, h)) = dims.filter(|&(w, h)| w > 0 && h > 0) {
+        if let Ok(v) = HeaderValue::from_str(&format!("{}x{}", w, h)) {
+            headers.insert(HeaderName::from_static("x-vdisplay-size"), v);
+        }
+    }
+}
+
 pub(super) async fn vdisplay_screenshot_handler(
     State(st): State<Arc<WebState>>,
+    Query(q): Query<VDisplayScreenshotQuery>,
 ) -> impl IntoResponse {
-    match st.device.virtual_display_screenshot().await {
-        Ok((bytes, mime)) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
-        Err(err) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
-        )
-            .into_response(),
+    let quality = q.quality.unwrap_or(80).clamp(30, 95);
+    let max_dim = q.max_dim.unwrap_or(1080).clamp(240, 2160);
+    match st
+        .device
+        .virtual_display_screenshot_with_options(quality, max_dim, q.since_seq)
+        .await
+    {
+        Ok(VDisplayFrameResult::Frame {
+            bytes,
+            mime,
+            frame_seq,
+            display_id,
+            width,
+            height,
+        }) => {
+            let mut resp = ([(header::CONTENT_TYPE, mime)], bytes).into_response();
+            attach_vdisplay_headers(
+                resp.headers_mut(),
+                "frame",
+                Some(frame_seq),
+                Some(display_id),
+                Some((width, height)),
+            );
+            resp
+        }
+        Ok(VDisplayFrameResult::Unchanged {
+            frame_seq,
+            display_id,
+            width,
+            height,
+        }) => {
+            let mut resp = StatusCode::NOT_MODIFIED.into_response();
+            attach_vdisplay_headers(
+                resp.headers_mut(),
+                "unchanged",
+                Some(frame_seq),
+                Some(display_id),
+                Some((width, height)),
+            );
+            resp
+        }
+        Ok(VDisplayFrameResult::WaitingFrame {
+            display_id,
+            width,
+            height,
+        }) => {
+            let mut resp = (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "state": "waiting_frame",
+                    "display_id": display_id,
+                    "width": width,
+                    "height": height,
+                    "error": "virtual display has no rendered frame yet; launch an app first"
+                })),
+            )
+                .into_response();
+            attach_vdisplay_headers(
+                resp.headers_mut(),
+                "waiting_frame",
+                None,
+                Some(display_id),
+                Some((width, height)),
+            );
+            resp
+        }
+        Ok(VDisplayFrameResult::Inactive) => {
+            let mut resp = (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "state": "inactive",
+                    "error": "virtual display is not active"
+                })),
+            )
+                .into_response();
+            attach_vdisplay_headers(resp.headers_mut(), "inactive", None, None, None);
+            resp
+        }
+        Err(err) => {
+            let mut resp = (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "state": "error",
+                    "error": err.to_string()
+                })),
+            )
+                .into_response();
+            attach_vdisplay_headers(resp.headers_mut(), "error", None, None, None);
+            resp
+        }
     }
 }
 
@@ -519,6 +642,7 @@ pub(super) async fn pilot_logs_handler(
 #[derive(Deserialize, Default)]
 pub(super) struct ObserveQuery {
     display_id: Option<u32>,
+    som: Option<bool>,
 }
 
 pub(super) async fn observe_handler(
@@ -526,7 +650,13 @@ pub(super) async fn observe_handler(
     Query(q): Query<ObserveQuery>,
 ) -> impl IntoResponse {
     let target = DisplayTarget::from_display_id(q.display_id.unwrap_or(0));
-    match st.device.observe_on(target, true).await {
+    let use_som = q.som.unwrap_or(false);
+    let obs_res = if use_som {
+        st.device.observe_som_on(target).await
+    } else {
+        st.device.observe_on(target, true).await
+    };
+    match obs_res {
         Ok(mut snap) => {
             use base64::Engine as _;
             let policy = mh_policy::PolicyEngine::new(st.cfg.read().await.to_policy_config());
@@ -562,6 +692,8 @@ pub(super) async fn observe_handler(
                     "ui_text": ui_text,
                     "screenshot_b64": screenshot_b64,
                     "screenshot_mime": screenshot_mime,
+                    "som_annotated": snap.som_annotated,
+                    "som_marks_count": snap.som_marks.len(),
                 })),
             )
         }

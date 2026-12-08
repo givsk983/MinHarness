@@ -84,7 +84,10 @@ public final class UiSheets {
         public boolean visionEnabled;
         public boolean volumeKillswitchEnabled;
         public boolean virtualDisplayMode;
+        public boolean virtualDisplayAutoPreview;
         public String serverBindAddr;
+        public String routingSummary;
+        public String channelsSummary;
     }
 
     public interface SettingsHubCallback {
@@ -94,13 +97,17 @@ public final class UiSheets {
         void onOpenScheduler();
         void onOpenApiSettings();
         void onOpenModelMode();
+        void onOpenModelRouting();
         void onToggleGeekTools(boolean enabled);
         void onToggleVision(boolean enabled);
         void onToggleVolumeKillswitch(boolean enabled);
         void onToggleVirtualDisplayMode(boolean enabled);
+        void onToggleVirtualDisplayAutoPreview(boolean enabled);
         void onOpenVirtualDisplayManager();
         void onOpenForensics();
         void onOpenMcpAndSdk();
+        void onOpenRemoteHosts();
+        void onOpenChannels();
         void onOpenServerPortSettings();
         void onOpenPrivacyWebSettings();
         void onOpenKvm();
@@ -165,6 +172,17 @@ public final class UiSheets {
             cb.onOpenModelMode();
         });
         addWithTopMargin(body, modeRow, 8);
+
+        View routingRow = makeActionRow(
+            ctx,
+            "快慢模型路由与 SoM 视觉标注",
+            safeStr(st.routingSummary, "单模型模式（可配置规划/执行/视觉脑）")
+        );
+        routingRow.setOnClickListener(v -> {
+            host.dialog.dismiss();
+            cb.onOpenModelRouting();
+        });
+        addWithTopMargin(body, routingRow, 8);
 
         View apiRow = makeActionRow(
             ctx,
@@ -275,10 +293,24 @@ public final class UiSheets {
         });
         addWithTopMargin(body, vdToggleRow.row, 8);
 
+        final boolean[] vdAutoOn = {st.virtualDisplayAutoPreview};
+        ToggleRowHolder vdAutoPrevRow = makeToggleRow(
+            ctx,
+            "虚拟屏任务自动弹出悬浮预览小窗",
+            "在后台虚拟屏执行时自动显示可拖拽 PiP 小窗，随时查看 AI 操作画面",
+            vdAutoOn[0]
+        );
+        vdAutoPrevRow.row.setOnClickListener(v -> {
+            vdAutoOn[0] = !vdAutoOn[0];
+            vdAutoPrevRow.setChecked(vdAutoOn[0]);
+            cb.onToggleVirtualDisplayAutoPreview(vdAutoOn[0]);
+        });
+        addWithTopMargin(body, vdAutoPrevRow.row, 8);
+
         View vdMgrRow = makeActionRow(
             ctx,
             "虚拟副屏管理与实时画面预览",
-            "创建 / 销毁 VirtualDisplay，切换主副屏路由并查看副屏截图"
+            "创建 / 销毁 VirtualDisplay，开关悬浮小窗实时预览并查看副屏截图"
         );
         vdMgrRow.setOnClickListener(v -> {
             host.dialog.dismiss();
@@ -307,6 +339,28 @@ public final class UiSheets {
             cb.onOpenMcpAndSdk();
         });
         addWithTopMargin(body, mcpRow, 8);
+
+        View remoteHostsRow = makeActionRow(
+            ctx,
+            "桌面 / NAS 协同主机（MCP + 受控 SSH）",
+            "管理外部 MCP Fleet（分组/白名单/批量探测）与公钥 SSH 主机"
+        );
+        remoteHostsRow.setOnClickListener(v -> {
+            host.dialog.dismiss();
+            cb.onOpenRemoteHosts();
+        });
+        addWithTopMargin(body, remoteHostsRow, 8);
+
+        View channelsRow = makeActionRow(
+            ctx,
+            "远程消息通道（Telegram / 飞书 / Matrix / Webhook）",
+            safeStr(st.channelsSummary, "配置远程聊天入口、运行中 steer 插话与主动汇报")
+        );
+        channelsRow.setOnClickListener(v -> {
+            host.dialog.dismiss();
+            cb.onOpenChannels();
+        });
+        addWithTopMargin(body, channelsRow, 8);
 
         View portRow = makeActionRow(
             ctx,
@@ -1076,7 +1130,7 @@ public final class UiSheets {
         appName.setTypeface(Typeface.DEFAULT_BOLD);
         nameRow.addView(appName);
 
-        TextView verChip = Theme.pillChip(ctx, "v" + safeStr(info.appVersion, "0.5.1"), Theme.GREEN_BG, Theme.BRAND, Theme.BRAND);
+        TextView verChip = Theme.pillChip(ctx, "v" + safeStr(info.appVersion, "0.5.2"), Theme.GREEN_BG, Theme.BRAND, Theme.BRAND);
         LinearLayout.LayoutParams vcLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
@@ -1117,7 +1171,7 @@ public final class UiSheets {
             {"高速桥接", safeStr(info.bridgeStatus, "按需启动")},
             {"应用包名", safeStr(info.packageName, ctx.getPackageName())}
         };
-        StringBuilder copyBuf = new StringBuilder("MinHarness v").append(safeStr(info.appVersion, "0.5.1")).append('\n');
+        StringBuilder copyBuf = new StringBuilder("MinHarness v").append(safeStr(info.appVersion, "0.5.2")).append('\n');
         for (int i = 0; i < rows.length; i++) {
             addInfoRow(ctx, infoCard, rows[i][0], rows[i][1], i > 0);
             copyBuf.append(rows[i][0]).append(": ").append(rows[i][1]).append('\n');
@@ -1317,6 +1371,7 @@ public final class UiSheets {
         Context ctx,
         JSONObject status,
         android.graphics.Bitmap previewBmp,
+        boolean previewOverlayVisible,
         VirtualDisplayActionCallback cb
     ) {
         BottomSheetHost host = new BottomSheetHost(ctx);
@@ -1357,6 +1412,19 @@ public final class UiSheets {
             iv.setBackground(Theme.rounded(ctx, Theme.CODE_BG, Theme.HAIRLINE, 12));
             addWithTopMargin(body, iv, 10);
         }
+
+        View previewOverlayRow = makeActionRow(
+            ctx,
+            previewOverlayVisible ? "关闭悬浮小窗实时预览" : "开启悬浮小窗实时预览",
+            previewOverlayVisible
+                ? "当前正在屏幕上方悬浮展示虚拟屏画面，点击可关闭"
+                : "在屏幕上方打开可拖拽缩放的画中画小窗，实时观看 AI 在虚拟屏的操作"
+        );
+        previewOverlayRow.setOnClickListener(v -> {
+            host.dialog.dismiss();
+            cb.onAction(previewOverlayVisible ? "hide_preview" : "show_preview");
+        });
+        addWithTopMargin(body, previewOverlayRow, 10);
 
         View createRow = makeActionRow(ctx, "创建并切换到虚拟副屏", "建立 1080×2400 后台虚拟屏并接管后续任务");
         createRow.setOnClickListener(v -> {

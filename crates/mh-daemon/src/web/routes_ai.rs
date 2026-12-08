@@ -6,7 +6,7 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use mh_core::{HarnessProfile, McpServerConfig};
+use mh_core::HarnessProfile;
 use mh_model::{
     default_provider_profiles, detect_local_codex_auth_path, fetch_provider_models,
     load_codex_auth_from_path, parse_codex_auth_json, ProviderKind, ProviderProfile,
@@ -98,6 +98,8 @@ struct StatusResp {
     mcp_endpoint: String,
     kvm_active: bool,
     kvm_profile_summary: String,
+    channels_total: usize,
+    channels_running: usize,
     pending_approvals: Vec<mh_core::PendingApproval>,
 }
 
@@ -150,6 +152,7 @@ pub(super) async fn status_handler(State(st): State<Arc<WebState>>) -> impl Into
     let skills_count = st.skills.list_skills().await.map(|v| v.len()).unwrap_or(0);
     let active_display_id = st.device.active_display_id().await;
     let (kvm_active, kvm_profile_summary) = mh_android::usb_kvm::detect_local_kvm_active();
+    let (channels_total, channels_running) = st.channels.counts().await;
     let cfg = st.cfg.read().await;
     let active_p = cfg.active_provider();
     let has_cred = active_p
@@ -203,6 +206,8 @@ pub(super) async fn status_handler(State(st): State<Arc<WebState>>) -> impl Into
         mcp_endpoint,
         kvm_active,
         kvm_profile_summary,
+        channels_total,
+        channels_running,
         pending_approvals: pending,
     })
 }
@@ -240,6 +245,9 @@ struct ConfigView {
     web_search_endpoint: String,
     has_web_search_api_key: bool,
     vision_model: String,
+    planner_model: String,
+    executor_model: String,
+    enable_som_overlay: bool,
     max_sessions: usize,
     enable_dev_tools: bool,
     dev_sdk_dir: String,
@@ -305,6 +313,9 @@ pub(super) async fn get_config_handler(State(st): State<Arc<WebState>>) -> impl 
             web_search_endpoint: cfg.agent.web_search_endpoint.clone(),
             has_web_search_api_key: !cfg.agent.web_search_api_key.trim().is_empty(),
             vision_model: cfg.agent.vision_model.clone(),
+            planner_model: cfg.agent.planner_model.clone(),
+            executor_model: cfg.agent.executor_model.clone(),
+            enable_som_overlay: cfg.agent.enable_som_overlay,
             max_sessions: cfg.agent.max_sessions,
             enable_dev_tools: cfg.dev.enabled,
             dev_sdk_dir: cfg.dev.sdk_dir.clone(),
@@ -347,6 +358,9 @@ pub(super) struct UpdateConfigReq {
     web_search_api_key: Option<String>,
     web_search_endpoint: Option<String>,
     vision_model: Option<String>,
+    planner_model: Option<String>,
+    executor_model: Option<String>,
+    enable_som_overlay: Option<bool>,
     max_sessions: Option<usize>,
     enable_dev_tools: Option<bool>,
     dev_sdk_dir: Option<String>,
@@ -474,6 +488,15 @@ pub(super) async fn update_config_handler(
     }
     if let Some(vm) = req.vision_model {
         cfg.agent.vision_model = vm.trim().to_string();
+    }
+    if let Some(pm) = req.planner_model {
+        cfg.agent.planner_model = pm.trim().to_string();
+    }
+    if let Some(em) = req.executor_model {
+        cfg.agent.executor_model = em.trim().to_string();
+    }
+    if let Some(som) = req.enable_som_overlay {
+        cfg.agent.enable_som_overlay = som;
     }
     if let Some(max_s) = req.max_sessions {
         cfg.agent.max_sessions = max_s.min(500);
@@ -1170,164 +1193,6 @@ pub(super) async fn reset_provider_models_handler(
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "ok": false, "error": err })),
-        ),
-    }
-}
-
-// === External MCP Client Fleet Handlers ===
-
-#[derive(Serialize)]
-struct McpServerView {
-    id: String,
-    name: String,
-    endpoint: String,
-    has_token: bool,
-    token_preview: String,
-    headers: HashMap<String, String>,
-    enabled: bool,
-    timeout_secs: u64,
-    description: String,
-}
-
-fn mask_token_preview(tok: &str) -> (bool, String) {
-    let t = tok.trim();
-    if t.is_empty() {
-        return (false, String::new());
-    }
-    let chars: Vec<char> = t.chars().collect();
-    if chars.len() <= 6 {
-        return (true, "***".to_string());
-    }
-    let prefix: String = chars[..3].iter().collect();
-    let suffix: String = chars[chars.len() - 3..].iter().collect();
-    (true, format!("{}***{}", prefix, suffix))
-}
-
-impl From<McpServerConfig> for McpServerView {
-    fn from(s: McpServerConfig) -> Self {
-        let (has_token, token_preview) = mask_token_preview(&s.bearer_token);
-        Self {
-            id: s.id,
-            name: s.name,
-            endpoint: s.endpoint,
-            has_token,
-            token_preview,
-            headers: s.headers,
-            enabled: s.enabled,
-            timeout_secs: s.timeout_secs,
-            description: s.description,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-pub(super) struct SaveMcpClientReq {
-    id: String,
-    #[serde(default)]
-    name: String,
-    endpoint: String,
-    #[serde(default)]
-    bearer_token: String,
-    #[serde(default)]
-    headers: HashMap<String, String>,
-    #[serde(default = "default_true_flag")]
-    enabled: bool,
-    #[serde(default = "default_mcp_timeout_secs")]
-    timeout_secs: u64,
-    #[serde(default)]
-    description: String,
-}
-
-fn default_true_flag() -> bool {
-    true
-}
-
-fn default_mcp_timeout_secs() -> u64 {
-    20
-}
-
-pub(super) async fn list_mcp_clients_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
-    match st.mcp_clients.list_servers().await {
-        Ok(servers) => {
-            let views: Vec<McpServerView> = servers.into_iter().map(Into::into).collect();
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({ "ok": true, "clients": views })),
-            )
-        }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
-        ),
-    }
-}
-
-pub(super) async fn save_mcp_client_handler(
-    State(st): State<Arc<WebState>>,
-    Json(req): Json<SaveMcpClientReq>,
-) -> impl IntoResponse {
-    match st
-        .mcp_clients
-        .upsert_server(McpServerConfig {
-            id: req.id,
-            name: req.name,
-            endpoint: req.endpoint,
-            bearer_token: req.bearer_token,
-            headers: req.headers,
-            enabled: req.enabled,
-            timeout_secs: req.timeout_secs,
-            description: req.description,
-        })
-        .await
-    {
-        Ok(saved) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "ok": true, "client": McpServerView::from(saved) })),
-        ),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
-        ),
-    }
-}
-
-pub(super) async fn delete_mcp_client_handler(
-    State(st): State<Arc<WebState>>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    match st.mcp_clients.delete_server(&id).await {
-        Ok(deleted) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "ok": true, "deleted": deleted })),
-        ),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
-        ),
-    }
-}
-
-pub(super) async fn probe_mcp_client_handler(
-    State(st): State<Arc<WebState>>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let srv = match st.mcp_clients.get_server(&id).await {
-        Ok(s) => s,
-        Err(err) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
-            );
-        }
-    };
-    match st.mcp_clients.probe_server(&srv).await {
-        Ok(tools) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "ok": true, "tools": tools })),
-        ),
-        Err(err) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
         ),
     }
 }

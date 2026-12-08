@@ -1,5 +1,6 @@
 use super::ShellDeviceBackend;
 use crate::bridge::VirtualDisplayInfo;
+use crate::types::VDisplayFrameResult;
 use anyhow::{anyhow, Result};
 use std::sync::atomic::Ordering;
 
@@ -104,12 +105,34 @@ impl ShellDeviceBackend {
         }
     }
 
-    pub(super) async fn virtual_display_screenshot_impl(&self) -> Result<(Vec<u8>, String)> {
-        let info = self.bridge.virtual_display_info().await?;
-        if !info.active || info.display_id == 0 {
-            return Err(anyhow!("virtual display is not active"));
+    pub(super) async fn virtual_display_screenshot_with_options_impl(
+        &self,
+        quality: u8,
+        max_dim: u32,
+        since_seq: Option<u64>,
+    ) -> Result<VDisplayFrameResult> {
+        if !self.bridge.is_connected().await {
+            return Ok(VDisplayFrameResult::Inactive);
         }
-        self.bridge.screenshot_on_display(80, info.display_id).await
+        self.bridge
+            .virtual_display_screenshot(quality.clamp(30, 95), max_dim.clamp(240, 2160), since_seq)
+            .await
+    }
+
+    pub(super) async fn virtual_display_screenshot_impl(&self) -> Result<(Vec<u8>, String)> {
+        match self
+            .virtual_display_screenshot_with_options_impl(80, 1080, None)
+            .await?
+        {
+            VDisplayFrameResult::Frame { bytes, mime, .. } => Ok((bytes, mime)),
+            VDisplayFrameResult::Unchanged { .. } => {
+                Err(anyhow!("unexpected unchanged state without since_seq"))
+            }
+            VDisplayFrameResult::WaitingFrame { .. } => {
+                Err(anyhow!("virtual display has no rendered frame yet; launch an app first"))
+            }
+            VDisplayFrameResult::Inactive => Err(anyhow!("virtual display is not active")),
+        }
     }
 
     pub(super) async fn capture_camera_frame_impl(

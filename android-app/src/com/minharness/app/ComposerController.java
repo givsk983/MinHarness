@@ -27,6 +27,7 @@ final class ComposerController {
     interface Callbacks {
         void onPickAttachment();
         void onOpenModelMode();
+        void onToggleVirtualDisplayPreview();
         void onSendText(String text);
         void onSteerText(String text);
         void onStopTask();
@@ -42,6 +43,7 @@ final class ComposerController {
     private final TextView attachChip;
     private final TextView modeChip;
     private final TextView thinkingChip;
+    private final TextView vdisplayChip;
     private final FrameLayout sendBtnCircle;
     private final ImageView sendBtnIcon;
     private boolean taskRunning = false;
@@ -126,6 +128,15 @@ final class ComposerController {
         );
         tcLp.leftMargin = Theme.dp(ctx, 6);
         chipRow.addView(thinkingChip, tcLp);
+
+        vdisplayChip = Theme.pillChip(ctx, "虚拟屏小窗", Theme.SURFACE_2, 0, Theme.TEXT_SOFT);
+        vdisplayChip.setVisibility(View.GONE);
+        vdisplayChip.setOnClickListener(v -> callbacks.onToggleVirtualDisplayPreview());
+        LinearLayout.LayoutParams vdLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        vdLp.leftMargin = Theme.dp(ctx, 6);
+        chipRow.addView(vdisplayChip, vdLp);
 
         chipScroll.addView(chipRow);
         LinearLayout.LayoutParams csLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
@@ -295,5 +306,22 @@ final class ComposerController {
                 99
             ));
         }
+    }
+
+    void updateVirtualDisplayChip(boolean vdisplayModeEnabled, boolean previewVisible) {
+        if (vdisplayChip == null) return;
+        if (!vdisplayModeEnabled && !previewVisible) {
+            vdisplayChip.setVisibility(View.GONE);
+            return;
+        }
+        vdisplayChip.setVisibility(View.VISIBLE);
+        vdisplayChip.setText(previewVisible ? "小窗预览中" : "虚拟屏小窗");
+        vdisplayChip.setTextColor(previewVisible ? Theme.BRAND : Theme.TEXT_SOFT);
+        vdisplayChip.setBackground(Theme.rounded(
+            ctx,
+            previewVisible ? Theme.GREEN_BG : Theme.SURFACE_2,
+            previewVisible ? Theme.BRAND : 0,
+            99
+        ));
     }
 }

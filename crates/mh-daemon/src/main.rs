@@ -1,3 +1,4 @@
+mod channels;
 mod config;
 mod mcp;
 mod scheduler_runner;
@@ -8,9 +9,10 @@ use clap::{Parser, Subcommand};
 use config::AppConfig;
 use mh_android::{spawn_volume_killswitch, DeviceBackend, ShellDeviceBackend, TransportMode};
 use mh_core::{
-    compact_session_state, events::HarnessEvent, AgentRunner, ApprovalBroker, ApprovalOutcome,
-    HarnessProfile, JobManager, McpClientStore, McpServerConfig, MemoryCategory, MemoryStore,
-    RunOptions, SaveMemoryInput, SkillCultivator, SkillStore, TrajectoryStore,
+    compact_session_state, effective_group_label, events::HarnessEvent, AgentRunner,
+    ApprovalBroker, ApprovalOutcome, HarnessProfile, JobManager, McpClientStore, McpServerConfig,
+    MemoryCategory, MemoryStore, RunOptions, SaveMemoryInput, SkillCultivator, SkillStore,
+    SshHostConfig, SshHostStore, TrajectoryStore,
 };
 use mh_model::{build_provider, fetch_provider_models, load_codex_auth_from_path};
 use mh_policy::{PolicyEngine, PolicyMode};
@@ -120,6 +122,11 @@ enum Commands {
         #[command(subcommand)]
         action: McpClientCommands,
     },
+    /// Manage controlled key-only remote SSH hosts (Desktop / NAS / Server)
+    SshHosts {
+        #[command(subcommand)]
+        action: SshHostCommands,
+    },
     /// Start HTTP + WebSocket daemon with embedded Trajectory Web UI
     Serve {
         /// Listen address (e.g. 127.0.0.1:18080 or 0.0.0.0:28080)
@@ -192,10 +199,47 @@ enum McpClientCommands {
         bearer_token: String,
         #[arg(long, default_value = "")]
         description: String,
+        #[arg(long, default_value = "")]
+        group: String,
+        #[arg(long)]
+        tag: Vec<String>,
+        #[arg(long)]
+        allow_tool: Vec<String>,
     },
     /// Probe a registered external MCP server and list its remote tools
     Probe { id: String },
     /// Delete a registered external MCP server
+    Delete { id: String },
+}
+
+#[derive(Subcommand)]
+enum SshHostCommands {
+    /// List registered key-only SSH hosts
+    List,
+    /// Register or update a key-only SSH host
+    Add {
+        id: String,
+        host: String,
+        user: String,
+        identity_file: String,
+        #[arg(long, default_value_t = 22)]
+        port: u16,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long, default_value = "server")]
+        group: String,
+        #[arg(long)]
+        tag: Vec<String>,
+        #[arg(long, default_value = "")]
+        known_hosts_file: String,
+        #[arg(long, default_value_t = false)]
+        no_verify_host_key: bool,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Probe SSH connectivity on a registered host
+    Probe { id: String },
+    /// Delete a registered SSH host
     Delete { id: String },
 }
 
@@ -646,16 +690,25 @@ async fn main() -> Result<()> {
                         println!("No external MCP servers registered yet.");
                     } else {
                         for s in &servers {
+                            let grp = effective_group_label(&s.group);
+                            let tags_s = if s.tags.is_empty() {
+                                "-".to_string()
+                            } else {
+                                s.tags.join(",")
+                            };
                             println!(
-                                "{} | {} | {} | enabled={} | desc={}",
-                                s.id, s.name, s.endpoint, s.enabled, s.description
+                                "{} | [{}] {} | {} | tags={} | enabled={} | desc={}",
+                                s.id, grp, s.name, s.endpoint, tags_s, s.enabled, s.description
                             );
                         }
                         let (tools, errs) = mcp_clients.list_tools(None).await?;
                         if !tools.is_empty() {
                             println!("\nRemote tools ({}):", tools.len());
                             for t in tools {
-                                println!("  [{}] {} — {}", t.server_id, t.name, t.description);
+                                println!(
+                                    "  [{}/{}] {} — {}",
+                                    t.server_group, t.server_id, t.name, t.description
+                                );
                             }
                         }
                         for e in errs {
@@ -669,6 +722,9 @@ async fn main() -> Result<()> {
                     name,
                     bearer_token,
                     description,
+                    group,
+                    tag,
+                    allow_tool,
                 } => {
                     let saved = mcp_clients
                         .upsert_server(McpServerConfig {
@@ -680,9 +736,17 @@ async fn main() -> Result<()> {
                             enabled: true,
                             timeout_secs: 20,
                             description,
+                            group,
+                            tags: tag,
+                            tool_allowlist: allow_tool,
                         })
                         .await?;
-                    println!("Saved external MCP server '{}' -> {}", saved.id, saved.endpoint);
+                    println!(
+                        "Saved external MCP server '{}' [{}] -> {}",
+                        saved.id,
+                        effective_group_label(&saved.group),
+                        saved.endpoint
+                    );
                 }
                 McpClientCommands::Probe { id } => {
                     let srv = mcp_clients.get_server(&id).await?;
@@ -700,6 +764,83 @@ async fn main() -> Result<()> {
                             format!("Deleted external MCP server '{}'", id)
                         } else {
                             format!("External MCP server '{}' not found", id)
+                        }
+                    );
+                }
+            }
+        }
+        Commands::SshHosts { action } => {
+            let ssh_hosts = SshHostStore::new(cfg.ssh_hosts_dir_path());
+            match action {
+                SshHostCommands::List => {
+                    let hosts = ssh_hosts.list_hosts().await?;
+                    if hosts.is_empty() {
+                        println!("No SSH hosts registered yet.");
+                    } else {
+                        for h in hosts {
+                            println!(
+                                "{} | [{}] {} | {}@{}:{} | key={} | verify={} | tags={}",
+                                h.id,
+                                h.group,
+                                h.name,
+                                h.user,
+                                h.host,
+                                h.port,
+                                h.identity_file,
+                                h.verify_host_key,
+                                h.tags.join(",")
+                            );
+                        }
+                    }
+                }
+                SshHostCommands::Add {
+                    id,
+                    host,
+                    user,
+                    identity_file,
+                    port,
+                    name,
+                    group,
+                    tag,
+                    known_hosts_file,
+                    no_verify_host_key,
+                    description,
+                } => {
+                    let saved = ssh_hosts
+                        .upsert_host(SshHostConfig {
+                            id: id.clone(),
+                            name: if name.trim().is_empty() { id } else { name },
+                            host,
+                            port,
+                            user,
+                            identity_file,
+                            verify_host_key: !no_verify_host_key,
+                            known_hosts_file,
+                            group,
+                            enabled: true,
+                            tags: tag,
+                            timeout_secs: 30,
+                            description,
+                        })
+                        .await?;
+                    println!(
+                        "Saved SSH host '{}' [{}] -> {}@{}:{}",
+                        saved.id, saved.group, saved.user, saved.host, saved.port
+                    );
+                }
+                SshHostCommands::Probe { id } => {
+                    let h = ssh_hosts.get_host(&id).await?;
+                    let report = ssh_hosts.probe_host(&h).await;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+                SshHostCommands::Delete { id } => {
+                    let deleted = ssh_hosts.delete_host(&id).await?;
+                    println!(
+                        "{}",
+                        if deleted {
+                            format!("Deleted SSH host '{}'", id)
+                        } else {
+                            format!("SSH host '{}' not found", id)
                         }
                     );
                 }
@@ -806,6 +947,7 @@ async fn main() -> Result<()> {
             let memory_store = MemoryStore::new(cfg.memory_dir_path());
             let jobs = Arc::new(JobManager::new());
             let mcp_clients = McpClientStore::new(cfg.mcp_clients_dir_path());
+            let ssh_hosts = SshHostStore::new(cfg.ssh_hosts_dir_path());
             let model_factory = web::build_model_factory(cfg.clone());
             let approvals = Arc::new(ApprovalBroker::new());
             let (tx, mut rx) = broadcast::channel::<mh_core::events::TimestampedEvent>(256);
@@ -937,6 +1079,8 @@ async fn main() -> Result<()> {
                             tool_calls,
                             usage,
                             latency_ms,
+                            model,
+                            model_role,
                             ..
                         } => {
                             if let Some(r) = reasoning.filter(|s| !s.trim().is_empty()) {
@@ -948,9 +1092,17 @@ async fn main() -> Result<()> {
                                     step, tc.function.name, tc.function.arguments
                                 );
                             }
+                            let role_tag = match (model_role, model.as_deref().filter(|s| !s.is_empty())) {
+                                (Some(r), Some(m)) if r != mh_core::ModelRole::Primary => {
+                                    format!(" [{}:{}]", r.as_str(), m)
+                                }
+                                (_, Some(m)) => format!(" [{}]", m),
+                                _ => String::new(),
+                            };
                             println!(
-                                "[Step {}] Model {}ms | tokens: prompt={} (cache_hit={}), completion={}",
+                                "[Step {}] Model{} {}ms | tokens: prompt={} (cache_hit={}), completion={}",
                                 step,
+                                role_tag,
                                 latency_ms,
                                 usage.prompt_tokens,
                                 usage.prompt_cache_hit_tokens,
@@ -1169,6 +1321,7 @@ async fn main() -> Result<()> {
             .with_memory(memory_store)
             .with_jobs(jobs)
             .with_mcp_clients(mcp_clients)
+            .with_ssh_hosts(ssh_hosts)
             .with_model_factory(model_factory);
             let res = runner
                 .run_with_options(
@@ -1222,6 +1375,10 @@ async fn main() -> Result<()> {
             let state = web::WebState::new(cfg, cfg_path, auth_token.clone(), device, store, skills);
             let sched_cancel = CancellationToken::new();
             scheduler_runner::spawn_scheduler_loops(state.clone(), sched_cancel.clone());
+            state
+                .channels
+                .start_all(state.clone(), sched_cancel.clone())
+                .await;
             let app = web::router(state);
 
             info!("MinHarness Web UI listening on http://{}", addr);

@@ -15,6 +15,17 @@ Root 化された Android（Android 11–17 / KernelSU）向けの軽量 Rust �
 
 ## 主な特徴
 
+- **異種高速/低速モデルルーティング（`planner_model` / `executor_model` / `vision_model`）& Set-of-Mark（SoM）**:
+  - 軽量ルーティング状態機械（`agent/router.rs`）により初回計画・復旧は `planner_model`、通常 GUI 操作は低遅延 `executor_model`、画像・視覚フォールバックは `vision_model` へ自動振り分けし、`messages[0]` 不変による KV Prefix Cache 保護と未設定時の単一モデル透過フォールバックを両立します（`ModelRoutingSheet`）。
+  - ネイティブ `DeviceBridge.screenshot_som`（`som.rs`）が高コントラストな `[1] [2] ...` 番号枠を画面へ直接描画して `inspect_visual` と自動視覚フォールバックに供給し、`tap_element` によるラベルなしアイコンの正確なタップと `privacy_blocked_packages` 遮断を徹底します。
+- **スマホ ↔ デスクトップ / NAS 双方向連携（MCP Fleet + 公開鍵 SSH + 強化 `/mcp`）**:
+  - 外部 MCP Fleet（`mcp_client.rs`）に `desktop` / `nas` / `server` グループ、タグ、ワイルドカード `tool_allowlist`、120 秒 TTL キャッシュ、並列 `probe_fleet` を追加しました。
+  - 公開鍵専用 SSH（`ssh_hosts.rs` + `RemoteHostsSheet`）は `ssh_list_hosts` / `ssh_exec`（`BatchMode=yes`、`SpillStore` 退避、パスワード認証禁止）を提供し、`mh-policy` の `shell_audit` と HITL 承認ゲートで保護されます。
+  - 受信側 MCP サーバー（`/mcp` & `stdio`）を `14` ツール（`android_install_apk`、`android_logcat`、`android_observe(som)`、`android_action(display_id)` 追加）と `5` 読み取り専用リソース（`minharness://remote/hosts` 追加）へ拡張しました。
+- **リモートメッセージングチャネル（`Telegram` / `Feishu` / `Matrix` / `Webhook`）**:
+  - パブリック IP 不要のゲートウェイ（`channels/` + `ChannelsSheet`）により **Telegram Bot**（`getUpdates` + `InlineKeyboard`）、**Feishu / Lark**（公式 `tokio-tungstenite` WS `pbbp2` + インタラクティブカード）、**Matrix**（`/sync` ロングポーリング）、**Webhook**（Bearer + HMAC-SHA256 リプレイ防止検証 & SSRF 保護コールバック）を接続します。
+  - `allowed_chat_ids` / `allowed_user_ids` によるデフォルト拒否、`/new` / `/stop` / `/status` / `/approve` / `/reject`、実行中 `steer` 介入、スクリーンショット・承認・結果返信、および Cron / ローカルセンチネルからの自動通知配信に対応します。
+
 - **遅延画面取得 `assistant` プロファイル・実行中ステアリング・デュアル画面同時実行**:
   - 6 種類のシナリオプロファイル（`full`、`assistant`、`gui_minimal`、`lspilot`、`kvm`、`dev`）と `observe_mode`（`auto | always | lazy`）、オンデマンド `observe_screen` により、純粋な質問・Web 検索・メモリ・個人データ照会では初回の画面取得をスキップして高速応答・トークン大幅削減を実現します。
   - 実行中のリアルタイム介入（`POST /api/tasks/:session_id/steer`、`HarnessEvent::UserSteered`）により、チャット欄・フローティングカプセル・Web UI からタスクを強制終了せず軌道修正できます。
@@ -46,7 +57,7 @@ Root 化された Android（Android 11–17 / KernelSU）向けの軽量 Rust �
   - Android ART 上で `aapt2` + `ecj` + `d8` + `apksigner` によるコンパイル・DEX 化・Zipalign・v3 署名・インストールを端末単体で完結できます（ツールチェーン `minharness-dev-sdk-arm64.tar.gz` 同梱）。
   - 自己完結した `compileOnly` 版 `lib/xposed-api-82.jar`、`template="lsposed"` ひな形（`assets/xposed_init`、`HookEntry.java`、`res/values/arrays.xml` `xposedscope`、Manifest メタデータ）、およびパッケージ情報・Top Activity ビュー階層・Zygisk LSPosed ログを取得する読み取り専用 `dev_inspect_app` を搭載しています。
 - **標準 MCP サーバー（`POST /mcp` & `stdio`）& Root 電力・サーマル・FPS フォレンジック**:
-  - JSON-RPC 2.0 準拠の MCP サーバー（`protocolVersion: "2024-11-05"`）を Bearer 認証付き HTTP Streamable（`POST /mcp`）および `minharness mcp`（`stdio`）で提供し、`mh-policy` で保護された 12 種類のツール（`android_kvm`・`android_pilot` 追加）と 4 種類の読み取り専用リソースを外部 AI クライアントに公開します。
+  - JSON-RPC 2.0 準拠の MCP サーバー（`protocolVersion: "2024-11-05"`）を Bearer 認証付き HTTP Streamable（`POST /mcp`）および `minharness mcp`（`stdio`）で提供し、`mh-policy` で保護された 14 種類のツール（`android_install_apk`・`android_logcat`・`android_kvm`・`android_pilot` 含む）と 5 種類の読み取り専用リソースを外部 AI クライアントに公開します。
   - 読み取り専用の `forensics`（`minharness forensics`）により、バッテリー電圧/電流/消費電力（W）、CPU/GPU 周波数、カーネル `/sys/class/wakeup/*` および `batterystats` のウェイクアップ要因/アラーム、`gfxinfo`/リフレッシュレート、`thermalservice` の CPU サーマルスロットリングを解析します。
 - **マルチ AI プロトコル・カスタム待ち受けポート・履歴整合性保護（`mh-model`）**:
   - **OpenAI Codex**（`/v1/responses` および `~/.codex/auth.json` を用いる `codex_oauth` 自動更新）、**Anthropic Claude**（`/v1/messages`、Extended Thinking、プロンプトキャッシュ）、**Google Gemini**（`generateContent` / SSE 思考バジェット・ビジョン）、**DeepSeek / OpenAI Chat / OpenRouter / Ollama・カスタムリレー**に対応し、`sanitize_tool_call_history` と同一バッチ `tool_result` の原子的補完により中断後も安全に継続できます。
@@ -59,13 +70,13 @@ Root 化された Android（Android 11–17 / KernelSU）向けの軽量 Rust �
 
 ## アーキテクチャ
 
-- **`crates/mh-android`**: デュアルトランスポート Android バックエンド（`adb` / `local`、`DisplayTarget` パラメータ化）、常駐 `DeviceBridge` RPC クライアント（VirtualDisplay・マルチディスプレイ UiAutomation・カレンダー/連絡先/PDF 連携含む）、`quick-xml` UI ツリープルーナー、純 Rust DEX/ARSC & サンドボックス化 `local_docs` 解析器、`LSPilot`（`pilot`）、`L3 物理 AI KVM`（`kvm`）、端末内ビルダー（`dev`）、Root/KSU・フォレンジックプローブ、`AsyncFd` ハードウェアキルスイッチ。
-- **`crates/mh-policy`**: 3 段階安全モード（`observe_only` / `safe_gui` / `full_auto`）、4 段階リスク分類（`low` / `medium` / `high` / `critical`）、クォート対応読み取り専用シェル解析、SSRF 検証、機密アプリ遮断・PII マスク、バイパス防止・Skill/Memory/Scheduler 永続化監査、個人データ・機密 UI/パッケージ保護、HITL ゲート。
+- **`crates/mh-android`**: デュアルトランスポート Android バックエンド（`adb` / `local`、`DisplayTarget` パラメータ化）、常駐 `DeviceBridge` RPC クライアント（VirtualDisplay・マルチディスプレイ UiAutomation・Set-of-Mark `som.rs`・カレンダー/連絡先/PDF 連携含む）、`quick-xml` UI ツリープルーナー、純 Rust DEX/ARSC & サンドボックス化 `local_docs` 解析器、`LSPilot`（`pilot`）、`L3 物理 AI KVM`（`kvm`）、端末内ビルダー（`dev`）、Root/KSU・フォレンジックプローブ、`AsyncFd` ハードウェアキルスイッチ。
+- **`crates/mh-policy`**: 3 段階安全モード（`observe_only` / `safe_gui` / `full_auto`）、4 段階リスク分類（`low` / `medium` / `high` / `critical`）、クォート対応読み取り専用シェル & 制御下 SSH 解析、SSRF 検証、機密アプリ遮断・PII マスク、バイパス防止・Skill/Memory/Scheduler 永続化監査、個人データ・機密 UI/パッケージ保護、HITL ゲート。
 - **`crates/mh-model`**: マルチプロトコル AI エンジン（純 `rustls`、OpenSSL 不要）— `openai_chat`、`openai_responses`、`codex_oauth`、`anthropic`、`gemini` 対応、SSE ストリーミング、ビジョン、`sanitize_tool_call_history`、指数バックオフ再試行、リモートモデル一覧取得。
-- **`crates/mh-core`**: マルチターン Agent Loop（`HarnessProfile` 削減、`ObserveMode`、実行中ステアリング、`DeviceResourceLocks`、`SpillStore`、キャッシュ安全圧縮 `compaction.rs`、SQLite + FTS5 `MemoryStore`、`web_tools`、`JobManager`、`delegate_subagent`、`McpClientStore`、VirtualDisplay 自動ルーティング、LSPilot/KVM/個人データ/スケジューラツール、`tool_result` 原子的復旧）、`SkillStore` & `SkillCultivator`、ループ検知、`ApprovalBroker`（セッション単位承認含む）、アトミック JSONL `TrajectoryStore`（`checkpoints.jsonl`・`fork_session` 対応）。
+- **`crates/mh-core`**: マルチターン Agent Loop（`agent/dispatch/` 分割、`agent/router.rs` 高速/低速ルーティング、`HarnessProfile` 削減、`ObserveMode`、実行中ステアリング、`DeviceResourceLocks`、`SpillStore`、キャッシュ安全圧縮 `compaction.rs`、SQLite + FTS5 `MemoryStore`、`web_tools`、`JobManager`、`delegate_subagent`、グループ化 `McpClientStore`、公開鍵専用 `SshHostStore`、VirtualDisplay 自動ルーティング、LSPilot/KVM/個人データ/スケジューラツール、`tool_result` 原子的復旧）、`SkillStore` & `SkillCultivator`、ループ検知、`ApprovalBroker`（セッション単位承認含む）、アトミック JSONL `TrajectoryStore`（`checkpoints.jsonl`・`fork_session` 対応）。
 - **`crates/mh-scheduler`**: SQLite 永続化 5 フィールド Cron スケジューラ（`cron.rs`）、ゼロトークン・ローカルセンチネル評価器（`sentinel.rs`）、Linux `timerfd` / `NETLINK_KOBJECT_UEVENT` 監視（`wakeup.rs`）。
-- **`crates/mh-daemon`**: 単一バイナリ CLI + Bearer 認証・`validate_server_bind` 付き Axum HTTP/SSE/WebSocket デーモン、標準 JSON-RPC 2.0 MCP サーバー（12 ツール、HTTP `/mcp` & `stdio`）、同時実行タスク/ステアリング/スケジューラ/センチネル/Memory/Jobs/Fork/Compact/外部 MCP REST API、`scheduler_runner`、組み込み Web UI。
-- **`android-app/`**：純 Android SDK ビルド（Gradle/Maven 不要）ネイティブアプリ + `DeviceBridge` + `PersonalDataBridge` + `ShareIntentRouter` + `QuickAskTileService` + `MinHarnessNotificationListener` + `SentinelMonitor` + `SchedulerTickReceiver` + `SchedulerSheet` + `ComposerController` + `AttachmentHelper` + `AssistantTurnView` + `PilotHookEntry`/`PilotBridge`/`PilotShimDex` + `CameraCaptureHelper` + `UiSheets` + `su -M` `DaemonManager` + `FloatingControlService`（Todo 進捗、`options` チップ、同一スコープ許可、`action_cards`）+ Android 16+ `LiveUpdateNotifier`。
+- **`crates/mh-daemon`**: 単一バイナリ CLI + Bearer 認証・`validate_server_bind` 付き Axum HTTP/SSE/WebSocket デーモン、標準 JSON-RPC 2.0 MCP サーバー（14 ツール / 5 リソース、HTTP `/mcp` & `stdio`）、リモートチャネルゲートウェイ（`channels/` — Telegram / Feishu / Matrix / Webhook）、同時実行タスク/ステアリング/スケジューラ/センチネル/Memory/Jobs/Fork/Compact/リモートホスト・チャネル REST API、`scheduler_runner`、組み込み Web UI。
+- **`android-app/`**：純 Android SDK ビルド（Gradle/Maven 不要）ネイティブアプリ + `DeviceBridge` + `PersonalDataBridge` + `ShareIntentRouter` + `QuickAskTileService` + `MinHarnessNotificationListener` + `SentinelMonitor` + `SchedulerTickReceiver` + `SchedulerSheet` + `ModelRoutingSheet` + `RemoteHostsSheet` + `ChannelsSheet` + `ComposerController` + `AttachmentHelper` + `AssistantTurnView` + `PilotHookEntry`/`PilotBridge`/`PilotShimDex` + `CameraCaptureHelper` + `UiSheets` + `su -M` `DaemonManager` + `FloatingControlService`（Todo 進捗、`options` チップ、同一スコープ許可、`action_cards`）+ Android 16+ `LiveUpdateNotifier`。
 
 ## クイックスタート
 
@@ -94,11 +105,12 @@ cargo run -- --transport adb forensics --focus all --sample-secs 3
 cargo run -- --transport adb mcp
 cargo run -- --transport adb serve --bind 127.0.0.1:18080 --port 18080
 
-# 4. AI プロバイダー・Skill・永続メモリ・外部 MCP クライアント・セッション分岐/圧縮を管理
+# 4. AI プロバイダー・Skill・永続メモリ・外部 MCP クライアント・SSH ホスト・セッション分岐/圧縮を管理
 cargo run -- providers list
 cargo run -- skills cultivate --goal "毎朝未読メッセージを確認してタスクをまとめる"
 cargo run -- memory list
 cargo run -- mcp-clients list
+cargo run -- ssh-hosts list
 cargo run -- sessions fork <session_id> --step 2
 cargo run -- sessions compact <session_id>
 ```

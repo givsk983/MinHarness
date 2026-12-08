@@ -583,6 +583,8 @@ async fn memory_crud_policy_audit_session_fork_compact_and_config_profile() {
             profile: HarnessProfile::Lspilot,
             parent_session_id: None,
             forked_from_step: None,
+            role_call_counts: std::collections::BTreeMap::new(),
+            model_call_counts: std::collections::BTreeMap::new(),
         })
         .await
         .unwrap();
@@ -777,7 +779,7 @@ async fn mcp_clients_jobs_subagent_config_and_session_scope_approval_routes() {
                 .header(header::AUTHORIZATION, "Bearer tok_p23_test_123456")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    r#"{"id":"ocr1","name":"OCR Remote","endpoint":"https://mcp.local/rpc","bearer_token":"my_super_secret"}"#,
+                    r#"{"id":"ocr1","name":"OCR Remote","endpoint":"https://mcp.local/rpc","bearer_token":"my_super_secret","group":"desktop","tags":["ocr","mac"],"tool_allowlist":["ocr_*"]}"#,
                 ))
                 .unwrap(),
         )
@@ -789,6 +791,9 @@ async fn mcp_clients_jobs_subagent_config_and_session_scope_approval_routes() {
         .unwrap();
     let save_json: serde_json::Value = serde_json::from_slice(&save_bytes).unwrap();
     assert_eq!(save_json["client"]["has_token"], true);
+    assert_eq!(save_json["client"]["group"], "desktop");
+    assert_eq!(save_json["client"]["tags"][0], "ocr");
+    assert_eq!(save_json["client"]["tool_allowlist"][0], "ocr_*");
     assert!(save_json["client"]["bearer_token"].is_null());
     assert!(!String::from_utf8_lossy(&save_bytes).contains("my_super_secret"));
 
@@ -810,6 +815,27 @@ async fn mcp_clients_jobs_subagent_config_and_session_scope_approval_routes() {
         .unwrap();
     let probe_json: serde_json::Value = serde_json::from_slice(&probe_bytes).unwrap();
     assert_eq!(probe_json["tools"][0]["name"], "ocr_extract");
+    assert_eq!(probe_json["report"]["group"], "desktop");
+
+    let probe_all = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/mcp/clients/probe-all")
+                .header(header::AUTHORIZATION, "Bearer tok_p23_test_123456")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(probe_all.status(), StatusCode::OK);
+    let pa_bytes = axum::body::to_bytes(probe_all.into_body(), 1024 * 64)
+        .await
+        .unwrap();
+    let pa_json: serde_json::Value = serde_json::from_slice(&pa_bytes).unwrap();
+    assert_eq!(pa_json["total"], 1);
+    assert_eq!(pa_json["online"], 1);
 
     let del_mcp = app
         .clone()
@@ -1260,6 +1286,8 @@ impl DeviceBackend for PrivacyBlockedDevice {
             capture_ms: 4,
             screenshot_png: Some(vec![0x89, b'P', b'N', b'G', 1, 2]),
             screenshot_mime: Some("image/png".into()),
+            som_annotated: false,
+            som_marks: Vec::new(),
         })
     }
     async fn execute_action(
@@ -1476,6 +1504,82 @@ async fn m3_config_persists_vision_model() {
     let bytes = axum::body::to_bytes(r_get.into_body(), 1024 * 64).await.unwrap();
     let j: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(j["config"]["vision_model"], "openai:gpt-5.4");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn m1_config_persists_model_routing_and_som_overlay() {
+    let tmp = std::env::temp_dir().join(format!("mh_web_m1_route_{}", uuid::Uuid::new_v4()));
+    let state = WebState::new(
+        AppConfig::default(),
+        tmp.join("minharness.toml"),
+        "tok_m1_route_123".to_string(),
+        Arc::new(DummyDevice),
+        TrajectoryStore::new(&tmp),
+        SkillStore::new(tmp.join("skills")),
+    );
+    let app = router(state);
+
+    let r_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config")
+                .header(header::AUTHORIZATION, "Bearer tok_m1_route_123")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"planner_model":"deepseek:deepseek-v4-pro","executor_model":"deepseek:deepseek-flash","vision_model":"gemini:gemini-4-neon","enable_som_overlay":false}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_post.status(), StatusCode::OK);
+
+    let r_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/config")
+                .header(header::AUTHORIZATION, "Bearer tok_m1_route_123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_get.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(r_get.into_body(), 1024 * 64).await.unwrap();
+    let j: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(j["config"]["planner_model"], "deepseek:deepseek-v4-pro");
+    assert_eq!(j["config"]["executor_model"], "deepseek:deepseek-flash");
+    assert_eq!(j["config"]["vision_model"], "gemini:gemini-4-neon");
+    assert_eq!(j["config"]["enable_som_overlay"], false);
+
+    // Verify TOML persistence on disk
+    let reloaded = AppConfig::load(Some(&tmp.join("minharness.toml"))).unwrap();
+    assert_eq!(reloaded.agent.planner_model, "deepseek:deepseek-v4-pro");
+    assert_eq!(reloaded.agent.executor_model, "deepseek:deepseek-flash");
+    assert!(!reloaded.agent.enable_som_overlay);
+
+    // Verify /api/observe?som=true respects privacy guard & returns SoM metadata
+    let r_obs = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/observe?som=true")
+                .header(header::AUTHORIZATION, "Bearer tok_m1_route_123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_obs.status(), StatusCode::OK);
+    let obs_bytes = axum::body::to_bytes(r_obs.into_body(), 1024 * 64).await.unwrap();
+    let obs_json: serde_json::Value = serde_json::from_slice(&obs_bytes).unwrap();
+    assert_eq!(obs_json["ok"], true);
+    assert_eq!(obs_json["som_annotated"], false);
+    assert_eq!(obs_json["som_marks_count"], 0);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -1857,6 +1961,361 @@ async fn m6_scheduler_http_rejects_secret_prompt_and_returns_404_missing_job() {
         .await
         .unwrap();
     assert_eq!(miss_tog.status(), StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+struct MockWebSshTransport;
+
+#[async_trait]
+impl mh_core::SshTransport for MockWebSshTransport {
+    async fn exec(
+        &self,
+        host: &mh_core::SshHostConfig,
+        _command: &str,
+        _timeout: std::time::Duration,
+    ) -> anyhow::Result<mh_core::SshExecResult> {
+        if host.id == "nas_offline" {
+            anyhow::bail!("no route to host");
+        }
+        Ok(mh_core::SshExecResult {
+            host_id: host.id.clone(),
+            exit_code: 0,
+            stdout: format!("Linux 6.8.0 x86_64\n{}\n", host.id),
+            stderr: String::new(),
+            duration_ms: 12,
+            timed_out: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn m2_ssh_hosts_routes_reject_passwords_crud_filter_and_probe() {
+    let tmp = std::env::temp_dir().join(format!("mh_web_ssh_{}", uuid::Uuid::new_v4()));
+    let state = WebState::with_transports(
+        AppConfig::default(),
+        tmp.join("minharness.toml"),
+        "tok_m2_ssh_999".to_string(),
+        Arc::new(DummyDevice),
+        TrajectoryStore::new(&tmp),
+        SkillStore::new(tmp.join("skills")),
+        None,
+        Some(Arc::new(MockWebSshTransport)),
+    );
+    let app = router(state);
+
+    // 1. Reject plaintext password field
+    let bad_pw = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/ssh/hosts")
+                .header(header::AUTHORIZATION, "Bearer tok_m2_ssh_999")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"id":"pc1","host":"192.168.1.10","user":"me","identity_file":"/tmp/k","password":"secret"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_pw.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Save valid NAS and Desktop hosts
+    let save_nas = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/ssh/hosts")
+                .header(header::AUTHORIZATION, "Bearer tok_m2_ssh_999")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"id":"nas_main","name":"Synology","host":"192.168.1.50","port":2222,"user":"admin","identity_file":"/data/local/tmp/id_ed25519","group":"nas","tags":["docker"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_nas.status(), StatusCode::OK);
+
+    let save_off = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/ssh/hosts")
+                .header(header::AUTHORIZATION, "Bearer tok_m2_ssh_999")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"id":"nas_offline","name":"Offline","host":"192.168.1.51","user":"admin","identity_file":"/data/local/tmp/id_ed25519","group":"nas"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_off.status(), StatusCode::OK);
+
+    let save_pc = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/ssh/hosts")
+                .header(header::AUTHORIZATION, "Bearer tok_m2_ssh_999")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"id":"pc_mac","name":"Mac","host":"192.168.1.20","user":"dev","identity_file":"/data/local/tmp/id_ed25519","group":"desktop","tags":["work"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_pc.status(), StatusCode::OK);
+
+    // 3. List filtered by group=desktop
+    let list_pc = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/ssh/hosts?group=desktop")
+                .header(header::AUTHORIZATION, "Bearer tok_m2_ssh_999")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_pc.status(), StatusCode::OK);
+    let list_bytes = axum::body::to_bytes(list_pc.into_body(), 1024 * 64)
+        .await
+        .unwrap();
+    let list_json: serde_json::Value = serde_json::from_slice(&list_bytes).unwrap();
+    assert_eq!(list_json["hosts"].as_array().unwrap().len(), 1);
+    assert_eq!(list_json["hosts"][0]["id"], "pc_mac");
+
+    // 4. Probe single online host & probe-all mixed NAS fleet
+    let p_one = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/ssh/hosts/nas_main/probe")
+                .header(header::AUTHORIZATION, "Bearer tok_m2_ssh_999")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p_one.status(), StatusCode::OK);
+
+    let p_all = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/ssh/hosts/probe-all")
+                .header(header::AUTHORIZATION, "Bearer tok_m2_ssh_999")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"group":"nas"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p_all.status(), StatusCode::OK);
+    let pa_bytes = axum::body::to_bytes(p_all.into_body(), 1024 * 64)
+        .await
+        .unwrap();
+    let pa_json: serde_json::Value = serde_json::from_slice(&pa_bytes).unwrap();
+    assert_eq!(pa_json["total"], 2);
+    assert_eq!(pa_json["online"], 1);
+    assert_eq!(pa_json["offline"], 1);
+
+    // 5. Delete host
+    let del = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/ssh/hosts/nas_offline")
+                .header(header::AUTHORIZATION, "Bearer tok_m2_ssh_999")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[derive(Clone, Copy)]
+enum MockVDisplayMode {
+    Frame,
+    WaitingFrame,
+    Inactive,
+}
+
+struct MockVDisplayPreviewDevice {
+    mode: Arc<tokio::sync::RwLock<MockVDisplayMode>>,
+    last_opts: Arc<tokio::sync::RwLock<Option<(u8, u32, Option<u64>)>>>,
+}
+
+#[async_trait]
+impl DeviceBackend for MockVDisplayPreviewDevice {
+    async fn device_info(&self) -> anyhow::Result<DeviceInfo> {
+        DummyDevice.device_info().await
+    }
+    async fn list_packages(&self) -> anyhow::Result<Vec<String>> {
+        Ok(vec![])
+    }
+    async fn observe(&self, _capture_screenshot: bool) -> anyhow::Result<UiSnapshot> {
+        Ok(UiSnapshot::empty_unavailable("vdisplay-preview-mock"))
+    }
+    async fn execute_action(
+        &self,
+        _action: &GuiAction,
+        _snap: &UiSnapshot,
+    ) -> anyhow::Result<String> {
+        Ok("ok".into())
+    }
+    async fn run_shell(&self, _cmd: &str, _as_root: bool) -> anyhow::Result<String> {
+        Ok(String::new())
+    }
+    async fn virtual_display_screenshot_with_options(
+        &self,
+        quality: u8,
+        max_dim: u32,
+        since_seq: Option<u64>,
+    ) -> anyhow::Result<mh_android::VDisplayFrameResult> {
+        *self.last_opts.write().await = Some((quality, max_dim, since_seq));
+        let mode = *self.mode.read().await;
+        match mode {
+            MockVDisplayMode::Frame => {
+                if since_seq == Some(7) {
+                    Ok(mh_android::VDisplayFrameResult::Unchanged {
+                        frame_seq: 7,
+                        display_id: 2,
+                        width: 1080,
+                        height: 2400,
+                    })
+                } else {
+                    Ok(mh_android::VDisplayFrameResult::Frame {
+                        bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                        mime: "image/jpeg".to_string(),
+                        frame_seq: 7,
+                        display_id: 2,
+                        width: 1080,
+                        height: 2400,
+                    })
+                }
+            }
+            MockVDisplayMode::WaitingFrame => Ok(mh_android::VDisplayFrameResult::WaitingFrame {
+                display_id: 2,
+                width: 1080,
+                height: 2400,
+            }),
+            MockVDisplayMode::Inactive => Ok(mh_android::VDisplayFrameResult::Inactive),
+        }
+    }
+}
+
+#[tokio::test]
+async fn vdisplay_screenshot_preview_query_params_and_states() {
+    let tmp = std::env::temp_dir().join(format!("mh_web_vd_prev_{}", uuid::Uuid::new_v4()));
+    let mode = Arc::new(tokio::sync::RwLock::new(MockVDisplayMode::Frame));
+    let last_opts = Arc::new(tokio::sync::RwLock::new(None));
+    let dev = Arc::new(MockVDisplayPreviewDevice {
+        mode: mode.clone(),
+        last_opts: last_opts.clone(),
+    });
+    let state = WebState::new(
+        AppConfig::default(),
+        tmp.join("minharness.toml"),
+        "tok_vd_prev_123".to_string(),
+        dev,
+        TrajectoryStore::new(&tmp),
+        SkillStore::new(tmp.join("skills")),
+    );
+    let app = router(state);
+
+    // 1. Fresh frame with clamped quality & max_dim
+    let r_frame = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/vdisplay/screenshot?max_dim=480&quality=58")
+                .header(header::AUTHORIZATION, "Bearer tok_vd_prev_123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_frame.status(), StatusCode::OK);
+    assert_eq!(r_frame.headers().get("x-vdisplay-state").unwrap(), "frame");
+    assert_eq!(r_frame.headers().get("x-vdisplay-frame-seq").unwrap(), "7");
+    assert_eq!(r_frame.headers().get("x-vdisplay-id").unwrap(), "2");
+    assert_eq!(r_frame.headers().get("x-vdisplay-size").unwrap(), "1080x2400");
+    assert_eq!(*last_opts.read().await, Some((58, 480, None)));
+    let bytes = axum::body::to_bytes(r_frame.into_body(), 1024).await.unwrap();
+    assert_eq!(bytes.as_ref(), &[0xFF, 0xD8, 0xFF, 0xD9]);
+
+    // 2. Unchanged frame on matching since_seq -> 304 Not Modified
+    let r_unchanged = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/vdisplay/screenshot?max_dim=480&quality=58&since_seq=7")
+                .header(header::AUTHORIZATION, "Bearer tok_vd_prev_123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_unchanged.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        r_unchanged.headers().get("x-vdisplay-state").unwrap(),
+        "unchanged"
+    );
+    assert_eq!(
+        r_unchanged.headers().get("x-vdisplay-frame-seq").unwrap(),
+        "7"
+    );
+    assert_eq!(*last_opts.read().await, Some((58, 480, Some(7))));
+
+    // 3. Waiting frame -> 404 with x-vdisplay-state: waiting_frame
+    *mode.write().await = MockVDisplayMode::WaitingFrame;
+    let r_wait = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/vdisplay/screenshot")
+                .header(header::AUTHORIZATION, "Bearer tok_vd_prev_123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_wait.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        r_wait.headers().get("x-vdisplay-state").unwrap(),
+        "waiting_frame"
+    );
+    assert_eq!(r_wait.headers().get("x-vdisplay-size").unwrap(), "1080x2400");
+
+    // 4. Inactive -> 404 with x-vdisplay-state: inactive
+    *mode.write().await = MockVDisplayMode::Inactive;
+    let r_inact = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/vdisplay/screenshot")
+                .header(header::AUTHORIZATION, "Bearer tok_vd_prev_123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_inact.status(), StatusCode::NOT_FOUND);
+    assert_eq!(r_inact.headers().get("x-vdisplay-state").unwrap(), "inactive");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

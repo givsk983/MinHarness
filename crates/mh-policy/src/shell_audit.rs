@@ -141,6 +141,144 @@ pub(crate) fn audit_shell_command(command: &str) -> Option<String> {
     None
 }
 
+const FORBIDDEN_SSH_SUBSTRINGS: &[&str] = &[
+    "systemctl poweroff",
+    "systemctl halt",
+    "systemctl reboot",
+    "init 0",
+    "init 6",
+    "> /dev/sd",
+    ">/dev/sd",
+    "> /dev/nvme",
+    ">/dev/nvme",
+    "> /dev/md",
+    ">/dev/md",
+    "zpool destroy",
+    ":(){",
+];
+
+fn check_ssh_destructive_segment(seg: &str) -> Option<String> {
+    let tokens: Vec<&str> = seg.split_whitespace().collect();
+    let mut idx = 0;
+    while idx < tokens.len()
+        && matches!(
+            tokens[idx],
+            "busybox" | "toybox" | "env" | "command" | "nohup" | "sudo" | "doas"
+        )
+    {
+        idx += 1;
+    }
+    let bin = tokens.get(idx).copied()?;
+    let bin_base = bin.rsplit('/').next().unwrap_or(bin);
+
+    if matches!(
+        bin_base,
+        "shutdown" | "poweroff" | "halt" | "wipefs" | "parted" | "fdisk" | "shred"
+    ) {
+        return Some(format!("blocked destructive SSH command '{}'", bin_base));
+    }
+
+    if bin_base != "rm" {
+        return None;
+    }
+
+    let mut has_r = false;
+    let mut has_f = false;
+    let mut targets = Vec::new();
+    for &tok in &tokens[idx + 1..] {
+        if tok.starts_with('-') && tok != "--" {
+            let t = tok.trim_start_matches('-');
+            if t == "recursive" || t.contains('r') {
+                has_r = true;
+            }
+            if t == "force" || t.contains('f') {
+                has_f = true;
+            }
+        } else if tok != "--" {
+            targets.push(tok);
+        }
+    }
+
+    if has_r || has_f {
+        for tgt in targets {
+            let is_home_root = tgt == "~" || tgt == "~/" || tgt == "~/*";
+            let is_critical_dir = [
+                "/etc", "/usr", "/var", "/boot", "/home", "/root", "/bin", "/sbin", "/lib",
+                "/opt", "/srv", "/mnt",
+            ]
+            .iter()
+            .any(|p| tgt == *p || tgt.starts_with(&format!("{}/", p)))
+                || tgt == "/volume"
+                || tgt.starts_with("/volume");
+            if is_home_root || is_critical_dir {
+                return Some(format!(
+                    "blocked destructive remote rm targeting critical path '{}'",
+                    tgt
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Audit a remote SSH command against obfuscated shell bypasses and host-destructive patterns.
+pub(crate) fn audit_ssh_command(command: &str) -> Option<String> {
+    if let Some(reason) = audit_shell_command(command) {
+        return Some(reason);
+    }
+    let norm = normalize_shell_for_audit(command);
+    for pat in FORBIDDEN_SSH_SUBSTRINGS {
+        if norm.contains(pat) {
+            return Some(format!("blocked destructive SSH pattern '{}'", pat));
+        }
+    }
+    for seg in norm.split([';', '\n', '|', '&', '(', ')']) {
+        let seg = seg.trim();
+        if !seg.is_empty() {
+            if let Some(msg) = check_ssh_destructive_segment(seg) {
+                return Some(msg);
+            }
+        }
+    }
+    None
+}
+
+/// Detect token-level privilege escalation (`sudo`, `doas`, `su`) in shell/SSH commands.
+pub(crate) fn has_privilege_escalation(command: &str) -> bool {
+    let norm = normalize_shell_for_audit(command);
+    for seg in norm.split([';', '\n', '|', '&', '(', ')', '`']) {
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            let t = tokens[idx];
+            if matches!(
+                t,
+                "do" | "then" | "else" | "if" | "elif" | "while" | "until" | "!" | "env"
+                    | "command" | "nohup" | "time"
+            ) || is_var_assignment(t)
+            {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+        if let Some(cmd) = tokens.get(idx).copied() {
+            let bin = cmd.rsplit('/').next().unwrap_or(cmd);
+            if matches!(bin, "sudo" | "doas" | "su") {
+                return true;
+            }
+            if bin == "xargs"
+                && tokens[idx + 1..]
+                    .iter()
+                    .any(|a| matches!(a.rsplit('/').next().unwrap_or(a), "sudo" | "doas" | "su"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Audit persisted Skill or Memory text against destructive shell patterns, shell bypasses,
 /// and plaintext API keys / tokens / private keys.
 pub fn audit_persisted_text(text: &str) -> Option<String> {
@@ -406,7 +544,102 @@ fn is_readonly_simple_command(tokens: &[String]) -> bool {
         | "sha256sum" | "md5sum" | "cksum" | "file" | "which" | "test" | "[" | "[[" | "id"
         | "whoami" | "uname" | "uptime" | "date" | "df" | "du" | "free" | "ps" | "pgrep"
         | "pidof" | "lsof" | "getprop" | "getenforce" | "lsmod" | "nproc" | "lscpu" | "ss"
-        | "netstat" | "read" | "seq" => true,
+        | "netstat" | "read" | "seq" | "hostname" | "lsblk" | "blkid" | "mountpoint"
+        | "vmstat" | "iostat" | "mpstat" | "sensors" | "w" | "who" | "last" => true,
+
+        "systemctl" => {
+            let mut sub_idx = 0usize;
+            while let Some(arg) = args.get(sub_idx) {
+                if matches!(
+                    *arg,
+                    "--no-pager" | "-l" | "--full" | "-a" | "--all" | "-q" | "--quiet"
+                ) {
+                    sub_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            matches!(
+                args.get(sub_idx).copied(),
+                Some(
+                    "status"
+                        | "is-active"
+                        | "is-enabled"
+                        | "is-failed"
+                        | "list-units"
+                        | "list-unit-files"
+                        | "list-timers"
+                        | "show"
+                )
+            )
+        }
+        "journalctl" => !args.iter().any(|a| {
+            a.starts_with("--vacuum")
+                || matches!(
+                    *a,
+                    "--rotate"
+                        | "--flush"
+                        | "--relinquish-var"
+                        | "-f"
+                        | "--follow"
+                        | "--setup-keys"
+                        | "--update-catalog"
+                )
+        }),
+        "docker" => {
+            matches!(
+                args.first().copied(),
+                Some(
+                    "ps" | "images" | "info" | "version" | "stats" | "logs" | "inspect" | "top"
+                        | "port"
+                )
+            ) && !args.iter().any(|a| matches!(*a, "-f" | "--follow"))
+        }
+        "git" => {
+            if args.iter().any(|a| {
+                matches!(
+                    *a,
+                    "-c" | "--config-env"
+                        | "--upload-pack"
+                        | "--exec-path"
+                        | "-d"
+                        | "-D"
+                        | "--delete"
+                        | "-m"
+                        | "-M"
+                        | "--output"
+                ) || a.starts_with("--upload-pack=")
+                    || a.starts_with("--exec-path=")
+                    || a.starts_with("--output=")
+            }) {
+                false
+            } else {
+                match args.first().copied() {
+                    Some("status" | "log" | "diff" | "rev-parse" | "show") => true,
+                    Some("branch") => args[1..].iter().all(|a| {
+                        matches!(
+                            *a,
+                            "-a" | "--all"
+                                | "-r"
+                                | "--remotes"
+                                | "-v"
+                                | "-vv"
+                                | "--verbose"
+                                | "--list"
+                                | "--show-current"
+                        )
+                    }),
+                    Some("tag") => args[1..].iter().all(|a| matches!(*a, "-l" | "--list")),
+                    Some("remote") => {
+                        args.len() == 1
+                            || matches!(args.get(1).copied(), Some("-v" | "--verbose" | "show"))
+                    }
+                    _ => false,
+                }
+            }
+        }
+        "zpool" => matches!(args.first().copied(), Some("status" | "list" | "iostat")),
+        "zfs" => matches!(args.first().copied(), Some("list" | "get")),
 
         "sed" => !args.iter().any(|a| {
             *a == "-i"

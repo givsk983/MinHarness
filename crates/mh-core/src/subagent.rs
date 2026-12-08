@@ -20,6 +20,8 @@ pub fn build_child_agent_config(
     child.profile = profile;
     child.subagent_depth = parent.subagent_depth.saturating_add(1);
     child.max_steps = max_steps.unwrap_or(12).clamp(1, 25);
+    child.planner_model.clear();
+    child.executor_model.clear();
     child
 }
 

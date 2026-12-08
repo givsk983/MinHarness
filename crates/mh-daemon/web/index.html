@@ -161,6 +161,7 @@
     <button class="secondary" onclick="openPilotModal()">🧬 LSPilot</button>
     <button class="secondary" onclick="openForensicsModal()">⚡ 功耗帧率</button>
     <button class="secondary" onclick="openMcpModal()">🔌 MCP</button>
+    <button class="secondary" onclick="openChannelsModal()">📡 远程通道</button>
     <button class="secondary" onclick="observeNow()">👁️ 观察屏幕</button>
     <button class="secondary" onclick="openSettings()">⚙️ 配置</button>
   </div>
@@ -453,6 +454,11 @@
       </div>
       <div class="field"><label>子 Agent 专用模型（留空则沿用主模型）</label><input id="cfg-subagent-model" placeholder="如 deepseek-chat 或 provider:model" /></div>
     </div>
+    <div class="grid2">
+      <div class="field"><label>规划脑模型 Planner（留空跟随主模型）</label><input id="cfg-planner-model" placeholder="如 deepseek:deepseek-v4-pro" /></div>
+      <div class="field"><label>执行脑模型 Executor（留空跟随主模型）</label><input id="cfg-executor-model" placeholder="如 deepseek:deepseek-flash" /></div>
+    </div>
+    <div class="field"><label>视觉眼模型 Vision（带图/视觉回退时自动切换）</label><input id="cfg-vision-model" placeholder="如 gemini:gemini-4-neon" /></div>
     <div class="field"><label>超长输出磁盘溢写阈值（字符数，0 = 禁用溢写）</label><input id="cfg-spill-chars" type="number" min="0" max="200000" placeholder="12000" /></div>
     <div class="field">
       <label>单次任务最大步数（填 0 或留空 = 无限制，不设上限）</label>
@@ -463,6 +469,7 @@
     <label class="chk"><input type="checkbox" id="cfg-skills" /> 启用 Skill 技能库与自主培养工具</label>
     <label class="chk"><input type="checkbox" id="cfg-shell" /> 启用 Root / KernelSU 极客工具链</label>
     <label class="chk"><input type="checkbox" id="cfg-vision" /> 启用按需多模态视觉兜底（需多模态模型）</label>
+    <label class="chk"><input type="checkbox" id="cfg-som-overlay" /> 启用 Set-of-Mark (SoM) 截图编号标注</label>
     <label class="chk"><input type="checkbox" id="cfg-ss" /> 保留每步屏幕截图</label>
     <label class="chk"><input type="checkbox" id="cfg-ks" /> 启用音量下键 3 连按物理急停</label>
     <div class="row" style="justify-content:flex-end;margin-top:14px;">
@@ -590,20 +597,90 @@
       <button class="success sm" onclick="copyMcpConfig()">📋 复制 MCP 配置</button>
     </div>
     <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;">
-    <div style="font-weight:700;font-size:13px;margin-bottom:8px;">🌐 外部 HTTP/SSE MCP 客户端（挂载远程工具）</div>
-    <div id="mcp-clients-list" style="max-height:180px;overflow-y:auto;margin-bottom:10px;">加载中...</div>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <span style="font-weight:700;font-size:13px;">🌐 外部 HTTP/SSE MCP Fleet（桌面 / NAS / 服务）</span>
+      <button class="secondary sm" onclick="probeAllMcpClients()">⚡ 批量探测</button>
+    </div>
+    <div id="mcp-clients-list" style="max-height:170px;overflow-y:auto;margin-bottom:10px;">加载中...</div>
     <div class="card" style="padding:10px;margin-bottom:0;">
       <div class="split-2">
-        <div class="field"><label>Server ID（英文/下划线）</label><input id="mcp-c-id" placeholder="如 deepseek_ocr" /></div>
-        <div class="field"><label>显示名称</label><input id="mcp-c-name" placeholder="如 DeepSeek-OCR-2 服务" /></div>
+        <div class="field"><label>Server ID（英文/下划线）</label><input id="mcp-c-id" placeholder="如 mac_studio" /></div>
+        <div class="field"><label>显示名称</label><input id="mcp-c-name" placeholder="如 Mac Desktop MCP" /></div>
       </div>
       <div class="split-2">
         <div class="field"><label>Endpoint URL</label><input id="mcp-c-endpoint" placeholder="https://host:port/mcp" /></div>
         <div class="field"><label>Bearer Token（留空保持不变）</label><input id="mcp-c-token" type="password" placeholder="可选鉴权令牌" /></div>
       </div>
+      <div class="split-2">
+        <div class="field"><label>分组</label><select id="mcp-c-group"><option value="desktop">desktop</option><option value="nas">nas</option><option value="server" selected>server</option></select></div>
+        <div class="field"><label>标签（逗号分隔）</label><input id="mcp-c-tags" placeholder="如 work,macos" /></div>
+      </div>
+      <div class="field"><label>工具白名单（逗号分隔，支持 * 前缀，留空不限制）</label><input id="mcp-c-allow" placeholder="如 fs_*,git_status" /></div>
       <div class="row" style="justify-content:space-between;">
         <input id="mcp-c-desc" style="flex:1;min-width:160px;" placeholder="用途说明（帮助模型按需挑选）" />
         <button class="success sm" onclick="saveMcpClient()">+ 保存并接入</button>
+      </div>
+    </div>
+    <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <span style="font-weight:700;font-size:13px;">🔑 受控 SSH 主机（仅公钥 BatchMode，经 shell_audit 审批）</span>
+      <button class="secondary sm" onclick="probeAllSshHosts()">⚡ 批量探测</button>
+    </div>
+    <div id="ssh-hosts-list" style="max-height:170px;overflow-y:auto;margin-bottom:10px;">加载中...</div>
+    <div class="card" style="padding:10px;margin-bottom:0;">
+      <div class="split-2">
+        <div class="field"><label>Host ID</label><input id="ssh-h-id" placeholder="如 nas_main" /></div>
+        <div class="field"><label>显示名称</label><input id="ssh-h-name" placeholder="如 Synology NAS" /></div>
+      </div>
+      <div class="split-2">
+        <div class="field"><label>主机 IP / 域名</label><input id="ssh-h-host" placeholder="192.168.1.50" /></div>
+        <div class="field"><label>端口 / 用户名</label><div class="row"><input id="ssh-h-port" type="number" value="22" style="width:76px;" /><input id="ssh-h-user" style="flex:1;" placeholder="admin" /></div></div>
+      </div>
+      <div class="split-2">
+        <div class="field"><label>私钥路径（禁止密码）</label><input id="ssh-h-key" placeholder="/data/local/tmp/.ssh/id_ed25519" /></div>
+        <div class="field"><label>分组 / 标签</label><div class="row"><select id="ssh-h-group" style="width:96px;"><option value="desktop">desktop</option><option value="nas">nas</option><option value="server" selected>server</option></select><input id="ssh-h-tags" style="flex:1;" placeholder="docker,storage" /></div></div>
+      </div>
+      <div class="row" style="justify-content:space-between;">
+        <label style="font-size:12px;"><input id="ssh-h-verify" type="checkbox" checked /> 校验 known_hosts 指纹</label>
+        <input id="ssh-h-desc" style="flex:1;min-width:120px;" placeholder="说明" />
+        <button class="success sm" onclick="saveSshHost()">+ 登记公钥主机</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Remote Channels Modal -->
+<div class="modal-backdrop" id="channels-modal">
+  <div class="modal wide">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <h3 style="margin:0;">📡 远程消息通道（Telegram / 飞书 / Matrix / Webhook）</h3>
+      <button class="secondary sm" onclick="closeChannelsModal()">关闭</button>
+    </div>
+    <div class="muted" style="margin-bottom:8px;">默认拒绝未在允许列表内的会话与用户（禁通配符 *）。支持 /new /stop /status /approve /reject 与运行中 steer 插话。</div>
+    <div id="channels-list" style="max-height:190px;overflow-y:auto;margin-bottom:10px;">加载中...</div>
+    <div class="card" style="padding:10px;margin-bottom:0;">
+      <div class="split-2">
+        <div class="field"><label>Channel ID</label><input id="ch-id" placeholder="tg_main" /></div>
+        <div class="field"><label>平台类型</label><select id="ch-kind"><option value="telegram">telegram</option><option value="feishu">feishu</option><option value="matrix">matrix</option><option value="webhook">webhook</option></select></div>
+      </div>
+      <div class="split-2">
+        <div class="field"><label>显示名称</label><input id="ch-name" placeholder="我的远程助手" /></div>
+        <div class="field"><label>允许会话 ID（逗号分隔）</label><input id="ch-chats" placeholder="123456 / oc_xxx / !room:org" /></div>
+      </div>
+      <div class="split-2">
+        <div class="field"><label>允许用户 ID（逗号分隔）</label><input id="ch-users" placeholder="123456 / ou_xxx / @u:org" /></div>
+        <div class="field"><label>凭证 Secret（Bot Token / App Secret / Access Token / HMAC Secret，留空保持）</label><input id="ch-secret" type="password" /></div>
+      </div>
+      <div class="split-2">
+        <div class="field"><label>飞书 App ID / Webhook 入站 Bearer</label><input id="ch-app-id" placeholder="cli_xxx 或入站 Bearer" /></div>
+        <div class="field"><label>API Base / Homeserver / Webhook 出站 URL</label><input id="ch-base-url" placeholder="默认官方或自定义 URL" /></div>
+      </div>
+      <div class="row" style="justify-content:space-between;">
+        <label style="font-size:12px;"><input id="ch-enabled" type="checkbox" checked /> 启用</label>
+        <label style="font-size:12px;"><input id="ch-vdisp" type="checkbox" /> 虚拟屏</label>
+        <label style="font-size:12px;"><input id="ch-snap" type="checkbox" checked /> 回传截图</label>
+        <label style="font-size:12px;"><input id="ch-pro" type="checkbox" checked /> 主动汇报</label>
+        <button class="success sm" onclick="saveChannel()">+ 保存通道</button>
       </div>
     </div>
   </div>
@@ -1128,9 +1205,14 @@ function renderEvent(ev, sessionId, isReplay) {
     const calls = (ev.tool_calls || []).map(c => `${c.function.name}(${c.function.arguments})`).join('\n');
     const reasonHtml = ev.reasoning ? `<details><summary>思考过程</summary><pre>${esc(ev.reasoning)}</pre></details>` : '';
     const contentHtml = ev.content ? `<div style="margin-top:4px;">${esc(ev.content)}</div>` : '';
+    const roleLabelMap = { planner: '规划脑', executor: '执行脑', vision: '视觉眼', primary: '主模型' };
+    const roleBadge = (ev.model_role && ev.model_role !== 'primary')
+      ? `<span class="badge purple">${esc(roleLabelMap[ev.model_role] || ev.model_role)} · ${esc(ev.model || '')}</span>`
+      : (ev.model ? `<span class="muted">${esc(ev.model)}</span>` : '');
     div.innerHTML = `
       <div class="event-head">
         <span class="badge">MODEL #${ev.step}</span>
+        ${roleBadge}
         <span class="muted">${ev.latency_ms}ms · cache_hit=${ev.usage?.prompt_cache_hit_tokens ?? 0}</span>
       </div>
       ${reasonHtml}${contentHtml}
@@ -1837,6 +1919,9 @@ async function openSettings() {
     document.getElementById('cfg-gh-proxy').value = c.github_proxy || '';
     if (document.getElementById('cfg-profile')) document.getElementById('cfg-profile').value = c.profile || 'full';
     if (document.getElementById('cfg-subagent-model')) document.getElementById('cfg-subagent-model').value = c.subagent_model || '';
+    if (document.getElementById('cfg-planner-model')) document.getElementById('cfg-planner-model').value = c.planner_model || '';
+    if (document.getElementById('cfg-executor-model')) document.getElementById('cfg-executor-model').value = c.executor_model || '';
+    if (document.getElementById('cfg-vision-model')) document.getElementById('cfg-vision-model').value = c.vision_model || '';
     if (document.getElementById('cfg-spill-chars')) document.getElementById('cfg-spill-chars').value = typeof c.max_inline_tool_chars === 'number' ? c.max_inline_tool_chars : 12000;
     const ms = (typeof c.max_steps === 'number' && c.max_steps >= 0) ? c.max_steps : 40;
     const stepsInp = document.getElementById('cfg-steps');
@@ -1855,6 +1940,7 @@ async function openSettings() {
     document.getElementById('cfg-skills').checked = c.enable_skills !== false;
     document.getElementById('cfg-shell').checked = !!c.include_shell_tool;
     document.getElementById('cfg-vision').checked = !!c.enable_vision;
+    if (document.getElementById('cfg-som-overlay')) document.getElementById('cfg-som-overlay').checked = c.enable_som_overlay !== false;
     document.getElementById('cfg-ss').checked = !!c.capture_screenshots;
     document.getElementById('cfg-ks').checked = !!c.enable_volume_killswitch;
   }
@@ -1880,12 +1966,16 @@ async function saveSettings() {
     github_proxy: document.getElementById('cfg-gh-proxy').value.trim(),
     profile: document.getElementById('cfg-profile')?.value || 'full',
     subagent_model: (document.getElementById('cfg-subagent-model')?.value || '').trim(),
+    planner_model: (document.getElementById('cfg-planner-model')?.value || '').trim(),
+    executor_model: (document.getElementById('cfg-executor-model')?.value || '').trim(),
+    vision_model: (document.getElementById('cfg-vision-model')?.value || '').trim(),
     max_inline_tool_chars: Number.isFinite(spillVal) && spillVal >= 0 ? spillVal : 12000,
     enable_memory: document.getElementById('cfg-memory')?.checked !== false,
     max_steps: parsedSteps,
     enable_skills: document.getElementById('cfg-skills').checked,
     include_shell_tool: document.getElementById('cfg-shell').checked,
     enable_vision: document.getElementById('cfg-vision').checked,
+    enable_som_overlay: document.getElementById('cfg-som-overlay')?.checked !== false,
     capture_screenshots: document.getElementById('cfg-ss').checked,
     enable_volume_killswitch: document.getElementById('cfg-ks').checked,
   };
@@ -2003,6 +2093,7 @@ async function runForensics() {
 async function openMcpModal() {
   document.getElementById('mcp-modal').classList.add('open');
   loadMcpClients();
+  loadSshHosts();
   try {
     const [mcp, dev] = await Promise.all([
       apiFetch('/api/mcp/info').then(x => x.json()),
@@ -2163,7 +2254,10 @@ async function loadMcpClients() {
       const info = document.createElement('div');
       info.style.flex = '1';
       const tok = c.has_token ? ` · Token:${esc(c.token_preview)}` : '';
-      info.innerHTML = `<div><b>${esc(c.name || c.id)}</b> <code>${esc(c.id)}</code></div><div class="muted">${esc(c.endpoint)}${tok}</div>${c.description ? `<div class="muted">${esc(c.description)}</div>` : ''}`;
+      const grp = c.group ? `[${esc(c.group)}] ` : '';
+      const allow = (c.tool_allowlist || []).length ? ` · 白名单:${esc(c.tool_allowlist.join(','))}` : '';
+      const cacheInfo = c.cached_tools_count != null ? ` · 缓存:${c.cached_tools_count}工具/${c.last_probe_latency_ms || 0}ms` : '';
+      info.innerHTML = `<div><b>${grp}${esc(c.name || c.id)}</b> <code>${esc(c.id)}</code></div><div class="muted">${esc(c.endpoint)}${tok}${allow}${cacheInfo}</div>${c.description ? `<div class="muted">${esc(c.description)}</div>` : ''}`;
       const btns = document.createElement('div');
       btns.style.display = 'flex';
       btns.style.gap = '4px';
@@ -2192,15 +2286,104 @@ async function saveMcpClient() {
   const endpoint = document.getElementById('mcp-c-endpoint').value.trim();
   const bearer_token = document.getElementById('mcp-c-token').value.trim();
   const description = document.getElementById('mcp-c-desc').value.trim();
+  const group = document.getElementById('mcp-c-group').value;
+  const tags = document.getElementById('mcp-c-tags').value.split(',').map(s => s.trim()).filter(Boolean);
+  const tool_allowlist = document.getElementById('mcp-c-allow').value.split(',').map(s => s.trim()).filter(Boolean);
   if (!id || !endpoint) return alert('请填写 Server ID 与 Endpoint URL');
   const r = await apiFetch('/api/mcp/clients', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id, name, endpoint, bearer_token, description })
+    body: JSON.stringify({ id, name, endpoint, bearer_token, description, group, tags, tool_allowlist })
   }).then(x => x.json());
   if (!r.ok) return alert('保存失败: ' + (r.error || 'unknown'));
   document.getElementById('mcp-c-token').value = '';
   loadMcpClients();
+}
+
+async function probeAllMcpClients() {
+  const r = await apiFetch('/api/mcp/clients/probe-all', { method: 'POST' }).then(x => x.json());
+  if (!r.ok) return alert('批量探测失败: ' + (r.error || 'unknown'));
+  const lines = (r.reports || []).map(x => `${x.ok ? '✅' : '❌'} ${x.server_id} [${x.group}] ${x.ok ? (x.tools_count + '工具 ' + x.latency_ms + 'ms') : (x.error || 'err')}`);
+  alert(`MCP 批量探测：${r.online}/${r.total} 在线\n` + (lines.join('\n') || '(无)'));
+  loadMcpClients();
+}
+
+async function loadSshHosts() {
+  const box = document.getElementById('ssh-hosts-list');
+  if (!box) return;
+  try {
+    const r = await apiFetch('/api/ssh/hosts').then(x => x.json());
+    if (!r.ok) { box.textContent = '加载失败: ' + (r.error || 'unknown'); return; }
+    const hosts = r.hosts || [];
+    if (!hosts.length) { box.innerHTML = '<div class="muted">暂未登记 SSH 主机</div>'; return; }
+    box.innerHTML = '';
+    for (const h of hosts) {
+      const card = document.createElement('div');
+      card.className = 'list-card';
+      const info = document.createElement('div');
+      info.style.flex = '1';
+      info.innerHTML = `<div><b>[${esc(h.group || 'server')}] ${esc(h.name || h.id)}</b> <code>${esc(h.id)}</code></div><div class="muted">${esc(h.user)}@${esc(h.host)}:${h.port} · key=${esc(h.identity_file)} · verify=${!!h.verify_host_key}</div>`;
+      const btns = document.createElement('div');
+      btns.style.display = 'flex';
+      btns.style.gap = '4px';
+      const pb = document.createElement('button');
+      pb.className = 'secondary sm';
+      pb.textContent = '🔍 探测';
+      pb.addEventListener('click', (e) => { e.stopPropagation(); probeSshHost(h.id); });
+      const db = document.createElement('button');
+      db.className = 'danger sm';
+      db.textContent = '删';
+      db.addEventListener('click', (e) => { e.stopPropagation(); deleteSshHost(h.id); });
+      btns.appendChild(pb);
+      btns.appendChild(db);
+      card.appendChild(info);
+      card.appendChild(btns);
+      box.appendChild(card);
+    }
+  } catch (e) {
+    box.textContent = '加载失败: ' + (e?.message || e);
+  }
+}
+
+async function saveSshHost() {
+  const id = document.getElementById('ssh-h-id').value.trim();
+  const name = document.getElementById('ssh-h-name').value.trim();
+  const host = document.getElementById('ssh-h-host').value.trim();
+  const port = parseInt(document.getElementById('ssh-h-port').value, 10) || 22;
+  const user = document.getElementById('ssh-h-user').value.trim();
+  const identity_file = document.getElementById('ssh-h-key').value.trim();
+  const group = document.getElementById('ssh-h-group').value;
+  const tags = document.getElementById('ssh-h-tags').value.split(',').map(s => s.trim()).filter(Boolean);
+  const verify_host_key = document.getElementById('ssh-h-verify').checked;
+  const description = document.getElementById('ssh-h-desc').value.trim();
+  if (!id || !host || !user || !identity_file) return alert('请填写 Host ID、主机、用户名与私钥路径');
+  const r = await apiFetch('/api/ssh/hosts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, name, host, port, user, identity_file, verify_host_key, group, tags, description })
+  }).then(x => x.json());
+  if (!r.ok) return alert('保存失败: ' + (r.error || 'unknown'));
+  loadSshHosts();
+}
+
+async function probeSshHost(id) {
+  const r = await apiFetch('/api/ssh/hosts/' + encodeURIComponent(id) + '/probe', { method: 'POST' }).then(x => x.json());
+  if (!r.ok) return alert('SSH 探测失败: ' + (r.error || 'unknown'));
+  alert(`SSH ${id} 连通 (${r.report.latency_ms}ms):\n${r.report.remote_banner}`);
+}
+
+async function probeAllSshHosts() {
+  const r = await apiFetch('/api/ssh/hosts/probe-all', { method: 'POST' }).then(x => x.json());
+  if (!r.ok) return alert('批量探测失败: ' + (r.error || 'unknown'));
+  const lines = (r.reports || []).map(x => `${x.ok ? '✅' : '❌'} ${x.host_id} [${x.group}] ${x.ok ? (x.remote_banner + ' (' + x.latency_ms + 'ms)') : (x.error || 'err')}`);
+  alert(`SSH 批量探测：${r.online}/${r.total} 在线\n` + (lines.join('\n') || '(无)'));
+}
+
+async function deleteSshHost(id) {
+  if (!confirm(`确认移除 SSH 主机 ${id}？`)) return;
+  const r = await apiFetch('/api/ssh/hosts/' + encodeURIComponent(id), { method: 'DELETE' }).then(x => x.json());
+  if (!r.ok) return alert('移除失败: ' + (r.error || 'unknown'));
+  loadSshHosts();
 }
 
 async function probeMcpClient(id) {
@@ -2215,6 +2398,66 @@ async function deleteMcpClient(id) {
   const r = await apiFetch('/api/mcp/clients/' + encodeURIComponent(id), { method: 'DELETE' }).then(x => x.json());
   if (!r.ok) return alert('移除失败: ' + (r.error || 'unknown'));
   loadMcpClients();
+}
+
+function openChannelsModal() { document.getElementById('channels-modal').classList.add('open'); loadChannels(); }
+function closeChannelsModal() { document.getElementById('channels-modal').classList.remove('open'); }
+async function loadChannels() {
+  const box = document.getElementById('channels-list');
+  if (!box) return;
+  try {
+    const r = await apiFetch('/api/channels').then(x => x.json());
+    const list = r.channels || [];
+    if (!list.length) { box.innerHTML = '<div class="muted">暂未配置远程消息通道</div>'; return; }
+    box.innerHTML = '';
+    for (const c of list) {
+      const card = document.createElement('div');
+      card.className = 'list-card';
+      const st = c.runtime?.status || 'stopped';
+      const err = c.runtime?.last_error ? ` · ${esc(c.runtime.last_error)}` : '';
+      const info = document.createElement('div');
+      info.style.flex = '1';
+      info.innerHTML = `<div><b>[${esc(c.kind)}] ${esc(c.name || c.id)}</b> <code>${esc(c.id)}</code> · ${esc(st)}</div><div class="muted">入站:${c.runtime?.inbound_count||0} 出站:${c.runtime?.outbound_count||0} 绑定:${c.runtime?.active_bindings||0}${err}</div>`;
+      const btns = document.createElement('div');
+      btns.style.display = 'flex'; btns.style.gap = '4px';
+      const tb = document.createElement('button'); tb.className = 'secondary sm'; tb.textContent = '测'; tb.onclick = () => channelOp(c.id, 'test');
+      const sb = document.createElement('button'); sb.className = 'secondary sm'; sb.textContent = st === 'running' ? '停' : '启'; sb.onclick = () => channelOp(c.id, st === 'running' ? 'stop' : 'start');
+      const db = document.createElement('button'); db.className = 'danger sm'; db.textContent = '删'; db.onclick = () => deleteChannel(c.id);
+      btns.append(tb, sb, db); card.append(info, btns); box.appendChild(card);
+    }
+  } catch (e) { box.textContent = '加载失败: ' + (e?.message || e); }
+}
+async function saveChannel() {
+  const id = document.getElementById('ch-id').value.trim();
+  const kind = document.getElementById('ch-kind').value;
+  const name = document.getElementById('ch-name').value.trim();
+  const allowed_chat_ids = document.getElementById('ch-chats').value.split(',').map(s => s.trim()).filter(Boolean);
+  const allowed_user_ids = document.getElementById('ch-users').value.split(',').map(s => s.trim()).filter(Boolean);
+  const sec = document.getElementById('ch-secret').value.trim();
+  const appOrBearer = document.getElementById('ch-app-id').value.trim();
+  const baseUrl = document.getElementById('ch-base-url').value.trim();
+  if (!id) return alert('请填写 Channel ID');
+  const body = { id, kind, name, allowed_chat_ids, allowed_user_ids, enabled: document.getElementById('ch-enabled').checked, virtual_display: document.getElementById('ch-vdisp').checked, send_screenshots: document.getElementById('ch-snap').checked, proactive_reports: document.getElementById('ch-pro').checked };
+  if (kind === 'telegram') { body.telegram_bot_token = sec; body.telegram_api_base = baseUrl; }
+  else if (kind === 'feishu') { body.feishu_app_id = appOrBearer; body.feishu_app_secret = sec; body.feishu_api_base = baseUrl; }
+  else if (kind === 'matrix') { body.matrix_homeserver_url = baseUrl; body.matrix_access_token = sec; }
+  else if (kind === 'webhook') { body.webhook_inbound_bearer_token = appOrBearer; body.webhook_hmac_secret = sec; body.webhook_outbound_url = baseUrl; }
+  const r = await apiFetch('/api/channels', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(x => x.json());
+  if (!r.ok) return alert('保存失败: ' + (r.error || 'unknown'));
+  document.getElementById('ch-secret').value = '';
+  loadChannels();
+}
+async function channelOp(id, op) {
+  const r = await apiFetch('/api/channels/' + encodeURIComponent(id) + '/' + op, { method: 'POST' }).then(x => x.json());
+  if (op === 'test') alert(r.report?.summary || r.error || JSON.stringify(r));
+  else if (!r.ok) alert(r.error || '操作失败');
+  loadChannels();
+}
+async function deleteChannel(id) {
+  if (!confirm(`确认删除通道 ${id}？`)) return;
+  const r = await apiFetch('/api/channels/' + encodeURIComponent(id), { method: 'DELETE' }).then(x => x.json());
+  if (!r.ok) return alert(r.error || '删除失败');
+  loadChannels();
 }
 
 function openKvmModal() {

@@ -265,6 +265,7 @@ pub(crate) async fn spawn_agent_task(
         .with_memory(st_clone.memory.clone())
         .with_jobs(st_clone.jobs.clone())
         .with_mcp_clients(st_clone.mcp_clients.clone())
+        .with_ssh_hosts(st_clone.ssh_hosts.clone())
         .with_scheduler(st_clone.scheduler.clone(), st_clone.scheduler_notify.clone())
         .with_model_factory(build_model_factory(cfg_snapshot.clone()))
         .with_resource_locks(st_clone.resource_locks.clone());

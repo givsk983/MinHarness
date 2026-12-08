@@ -38,6 +38,8 @@ use mh_android::{Bounds, GuiAction, ScreenSize, UiNode, UiSnapshot};
             capture_ms: 10,
             screenshot_png: None,
             screenshot_mime: None,
+            som_annotated: false,
+            som_marks: Vec::new(),
         }
     }
 
@@ -664,7 +666,12 @@ use mh_android::{Bounds, GuiAction, ScreenSize, UiNode, UiSnapshot};
         };
         assert_eq!(observe.evaluate(&jstat, &snap), PolicyDecision::Allow);
 
-        let mcp_list = GuiAction::McpListTools { server_id: None };
+        let mcp_list = GuiAction::McpListTools {
+            server_id: None,
+            group: None,
+            tag: None,
+            refresh: false,
+        };
         assert_eq!(observe.evaluate(&mcp_list, &snap), PolicyDecision::Allow);
 
         // Destructive shell job must be DENIED even in FullAuto
@@ -1322,5 +1329,136 @@ fn m6_contacts_search_rejects_control_whitespace_only_queries() {
             &snap
         ),
         PolicyDecision::Deny { .. }
+    ));
+}
+
+#[test]
+fn m2_ssh_policy_audits_destructive_gates_writes_and_allows_readonly_scopes() {
+    let snap = sample_snapshot("com.android.settings", "", false);
+    let observe = PolicyEngine::new(PolicyConfig {
+        mode: PolicyMode::ObserveOnly,
+        ..Default::default()
+    });
+    let safe = PolicyEngine::new(PolicyConfig::default());
+    let full = PolicyEngine::new(PolicyConfig {
+        mode: PolicyMode::FullAuto,
+        ..Default::default()
+    });
+
+    let list_act = GuiAction::SshListHosts {
+        group: Some("nas".into()),
+        tag: None,
+    };
+    assert_eq!(observe.evaluate(&list_act, &snap), PolicyDecision::Allow);
+    assert_eq!(safe.evaluate(&list_act, &snap), PolicyDecision::Allow);
+    assert_eq!(full.evaluate(&list_act, &snap), PolicyDecision::Allow);
+
+    // 1. Destructive / obfuscated SSH commands are ALWAYS denied, even in FullAuto
+    for evil in [
+        "r'm' -rf /etc/nginx",
+        "rm -rf /volume1/media",
+        "sudo rm -rf ~/",
+        "zpool destroy tank",
+        "shutdown -h now",
+        "echo cm0gLXJmIC8= | base64 -d | sh",
+        "wipefs -a /dev/nvme0n1",
+    ] {
+        let act = GuiAction::SshExec {
+            host_id: "nas_main".into(),
+            command: evil.into(),
+            timeout_secs: None,
+            purpose: None,
+        };
+        assert!(
+            matches!(full.evaluate(&act, &snap), PolicyDecision::Deny { .. }),
+            "expected FullAuto Deny for '{}'",
+            evil
+        );
+    }
+
+    // 2. ObserveOnly blocks all ssh_exec
+    let ro_uname = GuiAction::SshExec {
+        host_id: "nas_main".into(),
+        command: "uname -a && df -h && docker ps && systemctl status nginx".into(),
+        timeout_secs: None,
+        purpose: Some("检查 NAS 系统、磁盘与容器状态".into()),
+    };
+    assert!(matches!(
+        observe.evaluate(&ro_uname, &snap),
+        PolicyDecision::Deny { .. }
+    ));
+
+    // 3. SafeGui marks readonly diagnostic commands as RiskLevel::Low
+    assert!(matches!(
+        safe.evaluate(&ro_uname, &snap),
+        PolicyDecision::RequireApproval {
+            risk: RiskLevel::Low,
+            ..
+        }
+    ));
+    assert_eq!(full.evaluate(&ro_uname, &snap), PolicyDecision::Allow);
+
+    // Benign grep mentioning sudo must not be treated as privilege escalation
+    let ro_grep_sudo = GuiAction::SshExec {
+        host_id: "nas_main".into(),
+        command: "grep sudo /var/log/auth.log | tail -n 20".into(),
+        timeout_secs: None,
+        purpose: None,
+    };
+    assert!(matches!(
+        safe.evaluate(&ro_grep_sudo, &snap),
+        PolicyDecision::RequireApproval {
+            risk: RiskLevel::Low,
+            ..
+        }
+    ));
+
+    // 4. Write/mutating commands require High approval in SafeGui (allowed in FullAuto)
+    for write_cmd in [
+        "systemctl restart nginx",
+        "echo hello > /tmp/test.txt",
+        "git branch evil_new_branch",
+        "docker logs -f myapp",
+    ] {
+        let act = GuiAction::SshExec {
+            host_id: "desktop_dev".into(),
+            command: write_cmd.into(),
+            timeout_secs: None,
+            purpose: None,
+        };
+        assert!(
+            matches!(
+                safe.evaluate(&act, &snap),
+                PolicyDecision::RequireApproval {
+                    risk: RiskLevel::High,
+                    ..
+                }
+            ),
+            "expected SafeGui High approval for '{}'",
+            write_cmd
+        );
+        assert_eq!(full.evaluate(&act, &snap), PolicyDecision::Allow);
+    }
+
+    // 5. Privilege escalation requires Critical approval in BOTH SafeGui and FullAuto
+    let sudo_cmd = GuiAction::SshExec {
+        host_id: "nas_main".into(),
+        command: "sudo cat /etc/shadow".into(),
+        timeout_secs: None,
+        purpose: None,
+    };
+    assert!(matches!(
+        safe.evaluate(&sudo_cmd, &snap),
+        PolicyDecision::RequireApproval {
+            risk: RiskLevel::Critical,
+            ..
+        }
+    ));
+    assert!(matches!(
+        full.evaluate(&sudo_cmd, &snap),
+        PolicyDecision::RequireApproval {
+            risk: RiskLevel::Critical,
+            ..
+        }
     ));
 }

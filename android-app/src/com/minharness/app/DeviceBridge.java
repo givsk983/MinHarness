@@ -9,9 +9,15 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.DashPathEffect;
+import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.Point;
 import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.Typeface;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.hardware.display.VirtualDisplayConfig;
@@ -33,11 +39,13 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.InputStreamReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -60,12 +68,15 @@ public final class DeviceBridge {
     private static HandlerThread vdisplayThread;
     private static final Object vdisplayLock = new Object();
     private static Image latestVirtualImage;
+    private static long virtualFrameSeq = 0L;
     private static int virtualDisplayId = -1;
     private static int virtualWidth = 0;
     private static int virtualHeight = 0;
     private static int virtualDpi = 0;
     private static int virtualFlags = 0;
     private static int virtualTier = 0;
+    private static Typeface somTypeface = null;
+    private static boolean somTypefaceResolved = false;
 
     public static void main(String[] args) {
         if (Looper.myLooper() == null) {
@@ -349,7 +360,27 @@ public final class DeviceBridge {
                     return dumpUiTree(req.optInt("display_id", 0));
 
                 case "screenshot":
-                    return captureScreenshot(req.optInt("quality", 78), req.optInt("display_id", 0));
+                    return captureScreenshot(
+                        req.optInt("quality", 78),
+                        req.optInt("display_id", 0),
+                        req.optInt("max_dim", 1080)
+                    );
+
+                case "vdisplay_screenshot":
+                    return captureVirtualDisplayScreenshot(
+                        req.optInt("quality", 80),
+                        req.optInt("max_dim", 1080),
+                        req.optLong("since_seq", 0L)
+                    );
+
+                case "screenshot_som":
+                    return captureSomScreenshot(
+                        req.optInt("quality", 82),
+                        req.optInt("display_id", 0),
+                        req.optInt("src_width", 0),
+                        req.optInt("src_height", 0),
+                        req.optJSONArray("marks")
+                    );
 
                 case "camera_info":
                     return CameraCaptureHelper.listCameras(resolveAppContext());
@@ -478,6 +509,7 @@ public final class DeviceBridge {
                             }
                         }
                         latestVirtualImage = img;
+                        virtualFrameSeq++;
                     }
                 }
             } catch (Throwable ignored) {
@@ -873,15 +905,36 @@ public final class DeviceBridge {
         sb.append('"');
     }
 
-    private static JSONObject captureScreenshot(int quality, int displayId) throws Exception {
-        JSONObject out = new JSONObject();
-        Bitmap bmp = null;
+    private static Bitmap copyImageToBitmap(Image img) {
+        if (img == null) return null;
+        Image.Plane[] planes = img.getPlanes();
+        if (planes == null || planes.length == 0) {
+            return null;
+        }
+        ByteBuffer buffer = planes[0].getBuffer();
+        buffer.rewind();
+        int pixelStride = planes[0].getPixelStride();
+        int rowStride = planes[0].getRowStride();
+        int imgW = img.getWidth();
+        int imgH = img.getHeight();
+        int rowPadding = rowStride - pixelStride * imgW;
+        int bufW = imgW + (pixelStride > 0 ? rowPadding / pixelStride : 0);
+        Bitmap full = Bitmap.createBitmap(bufW, imgH, Bitmap.Config.ARGB_8888);
+        full.copyPixelsFromBuffer(buffer);
+        if (bufW != imgW) {
+            Bitmap cropped = Bitmap.createBitmap(full, 0, 0, imgW, imgH);
+            full.recycle();
+            return cropped;
+        }
+        return full;
+    }
 
+    private static Bitmap acquireRawScreenshotBitmap(int displayId, JSONObject errOut) throws Exception {
         if (displayId > 0) {
             if (displayId != virtualDisplayId || virtualImageReader == null) {
-                out.put("ok", false);
-                out.put("error", "virtual display #" + displayId + " is not active");
-                return out;
+                errOut.put("ok", false);
+                errOut.put("error", "virtual display #" + displayId + " is not active");
+                return null;
             }
             synchronized (vdisplayLock) {
                 try {
@@ -894,58 +947,56 @@ public final class DeviceBridge {
                             }
                         }
                         latestVirtualImage = fresh;
+                        virtualFrameSeq++;
                     }
                 } catch (Throwable ignored) {
                 }
                 if (latestVirtualImage == null) {
-                    out.put("ok", false);
-                    out.put("error", "virtual display has no rendered frame yet; launch an app first");
-                    return out;
+                    errOut.put("ok", false);
+                    errOut.put("error", "virtual display has no rendered frame yet; launch an app first");
+                    return null;
                 }
-                Image.Plane[] planes = latestVirtualImage.getPlanes();
-                if (planes == null || planes.length == 0) {
-                    out.put("ok", false);
-                    out.put("error", "virtual display image has no planes");
-                    return out;
+                Bitmap copied = copyImageToBitmap(latestVirtualImage);
+                if (copied == null) {
+                    errOut.put("ok", false);
+                    errOut.put("error", "virtual display image has no planes");
+                    return null;
                 }
-                ByteBuffer buffer = planes[0].getBuffer();
-                buffer.rewind();
-                int pixelStride = planes[0].getPixelStride();
-                int rowStride = planes[0].getRowStride();
-                int imgW = latestVirtualImage.getWidth();
-                int imgH = latestVirtualImage.getHeight();
-                int rowPadding = rowStride - pixelStride * imgW;
-                int bufW = imgW + (pixelStride > 0 ? rowPadding / pixelStride : 0);
-                Bitmap full = Bitmap.createBitmap(bufW, imgH, Bitmap.Config.ARGB_8888);
-                full.copyPixelsFromBuffer(buffer);
-                if (bufW != imgW) {
-                    bmp = Bitmap.createBitmap(full, 0, 0, imgW, imgH);
-                    full.recycle();
-                } else {
-                    bmp = full;
-                }
-            }
-        } else {
-            if (uiAutomation == null) {
-                out.put("ok", false);
-                out.put("error", "UiAutomation unavailable");
-                return out;
-            }
-            bmp = uiAutomation.takeScreenshot();
-            if (bmp == null) {
-                out.put("ok", false);
-                out.put("error", "takeScreenshot returned null");
-                return out;
+                return copied;
             }
         }
+        if (uiAutomation == null) {
+            errOut.put("ok", false);
+            errOut.put("error", "UiAutomation unavailable");
+            return null;
+        }
+        Bitmap shot = uiAutomation.takeScreenshot();
+        if (shot == null) {
+            errOut.put("ok", false);
+            errOut.put("error", "takeScreenshot returned null");
+            return null;
+        }
+        return shot;
+    }
 
+    private static JSONObject captureScreenshot(int quality, int displayId) throws Exception {
+        return captureScreenshot(quality, displayId, 1080);
+    }
+
+    private static JSONObject captureScreenshot(int quality, int displayId, int maxDim) throws Exception {
+        JSONObject out = new JSONObject();
+        Bitmap bmp = acquireRawScreenshotBitmap(displayId, out);
+        if (bmp == null) {
+            return out;
+        }
+
+        Bitmap target = bmp;
         try {
-            Bitmap target = bmp;
-            int maxDim = 1080;
+            int effMaxDim = Math.max(240, Math.min(2160, maxDim));
             int w = bmp.getWidth();
             int h = bmp.getHeight();
-            if (Math.max(w, h) > maxDim) {
-                float scale = (float) maxDim / Math.max(w, h);
+            if (Math.max(w, h) > effMaxDim) {
+                float scale = (float) effMaxDim / Math.max(w, h);
                 target = Bitmap.createScaledBitmap(
                     bmp,
                     Math.max(1, Math.round(w * scale)),
@@ -954,17 +1005,371 @@ public final class DeviceBridge {
                 );
             }
             ByteArrayOutputStream bos = new ByteArrayOutputStream(65536);
-            int q = Math.max(40, Math.min(95, quality));
+            int q = Math.max(30, Math.min(95, quality));
             target.compress(Bitmap.CompressFormat.JPEG, q, bos);
-            if (target != bmp) target.recycle();
             String b64 = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
             out.put("ok", true);
             out.put("mime", "image/jpeg");
             out.put("b64", b64);
             return out;
         } finally {
+            if (target != bmp) target.recycle();
             bmp.recycle();
         }
+    }
+
+    private static JSONObject captureVirtualDisplayScreenshot(int quality, int maxDim, long sinceSeq) throws Exception {
+        JSONObject out = new JSONObject();
+        if (virtualDisplay == null || virtualDisplayId <= 0 || virtualImageReader == null) {
+            out.put("ok", true);
+            out.put("state", "inactive");
+            return out;
+        }
+
+        Bitmap bmp;
+        long seq;
+        int dispId;
+        int vw;
+        int vh;
+        synchronized (vdisplayLock) {
+            if (virtualDisplay == null || virtualDisplayId <= 0 || virtualImageReader == null) {
+                out.put("ok", true);
+                out.put("state", "inactive");
+                return out;
+            }
+            try {
+                Image fresh = virtualImageReader.acquireLatestImage();
+                if (fresh != null) {
+                    if (latestVirtualImage != null) {
+                        try {
+                            latestVirtualImage.close();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    latestVirtualImage = fresh;
+                    virtualFrameSeq++;
+                }
+            } catch (Throwable ignored) {
+            }
+            dispId = virtualDisplayId;
+            vw = virtualWidth;
+            vh = virtualHeight;
+            if (latestVirtualImage == null) {
+                out.put("ok", true);
+                out.put("state", "waiting_frame");
+                out.put("display_id", dispId);
+                out.put("width", vw);
+                out.put("height", vh);
+                return out;
+            }
+            if (sinceSeq > 0 && virtualFrameSeq == sinceSeq) {
+                out.put("ok", true);
+                out.put("state", "unchanged");
+                out.put("frame_seq", virtualFrameSeq);
+                out.put("display_id", dispId);
+                out.put("width", vw);
+                out.put("height", vh);
+                return out;
+            }
+            bmp = copyImageToBitmap(latestVirtualImage);
+            seq = virtualFrameSeq;
+        }
+
+        if (bmp == null) {
+            out.put("ok", false);
+            out.put("error", "virtual display image has no planes");
+            return out;
+        }
+
+        Bitmap target = bmp;
+        try {
+            int effMaxDim = Math.max(240, Math.min(2160, maxDim));
+            int w = bmp.getWidth();
+            int h = bmp.getHeight();
+            if (Math.max(w, h) > effMaxDim) {
+                float scale = (float) effMaxDim / Math.max(w, h);
+                target = Bitmap.createScaledBitmap(
+                    bmp,
+                    Math.max(1, Math.round(w * scale)),
+                    Math.max(1, Math.round(h * scale)),
+                    true
+                );
+            }
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(32768);
+            int q = Math.max(30, Math.min(95, quality));
+            target.compress(Bitmap.CompressFormat.JPEG, q, bos);
+            String b64 = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
+            out.put("ok", true);
+            out.put("state", "frame");
+            out.put("mime", "image/jpeg");
+            out.put("b64", b64);
+            out.put("frame_seq", seq);
+            out.put("display_id", dispId);
+            out.put("width", vw);
+            out.put("height", vh);
+            return out;
+        } finally {
+            if (target != bmp) target.recycle();
+            bmp.recycle();
+        }
+    }
+
+    private static JSONObject captureSomScreenshot(
+        int quality,
+        int displayId,
+        int srcWidth,
+        int srcHeight,
+        JSONArray marks
+    ) throws Exception {
+        JSONObject out = new JSONObject();
+        Bitmap bmp = acquireRawScreenshotBitmap(displayId, out);
+        if (bmp == null) {
+            return out;
+        }
+
+        Bitmap scaled = bmp;
+        Bitmap canvasBmp = null;
+        try {
+            int maxDim = 1080;
+            int rawW = bmp.getWidth();
+            int rawH = bmp.getHeight();
+            if (Math.max(rawW, rawH) > maxDim) {
+                float scale = (float) maxDim / Math.max(rawW, rawH);
+                scaled = Bitmap.createScaledBitmap(
+                    bmp,
+                    Math.max(1, Math.round(rawW * scale)),
+                    Math.max(1, Math.round(rawH * scale)),
+                    true
+                );
+            }
+            if (scaled.isMutable() && scaled.getConfig() == Bitmap.Config.ARGB_8888) {
+                canvasBmp = scaled;
+            } else {
+                canvasBmp = scaled.copy(Bitmap.Config.ARGB_8888, true);
+            }
+            if (canvasBmp == null) {
+                out.put("ok", false);
+                out.put("error", "failed to allocate mutable ARGB_8888 bitmap for SoM");
+                return out;
+            }
+
+            int effSrcW = srcWidth > 0 ? srcWidth : rawW;
+            int effSrcH = srcHeight > 0 ? srcHeight : rawH;
+            int drawnCount = drawSomMarks(canvasBmp, effSrcW, effSrcH, marks);
+
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(65536);
+            int q = Math.max(45, Math.min(95, quality));
+            canvasBmp.compress(Bitmap.CompressFormat.JPEG, q, bos);
+            String b64 = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
+            out.put("ok", true);
+            out.put("mime", "image/jpeg");
+            out.put("b64", b64);
+            out.put("som_count", drawnCount);
+            out.put("width", canvasBmp.getWidth());
+            out.put("height", canvasBmp.getHeight());
+            return out;
+        } finally {
+            if (canvasBmp != null && canvasBmp != scaled && canvasBmp != bmp) {
+                canvasBmp.recycle();
+            }
+            if (scaled != bmp) {
+                scaled.recycle();
+            }
+            bmp.recycle();
+        }
+    }
+
+    private static int drawSomMarks(Bitmap canvasBmp, int srcWidth, int srcHeight, JSONArray marks) {
+        if (marks == null || marks.length() == 0) {
+            return 0;
+        }
+        int canvasW = canvasBmp.getWidth();
+        int canvasH = canvasBmp.getHeight();
+        float sx = (float) canvasW / Math.max(1, srcWidth);
+        float sy = (float) canvasH / Math.max(1, srcHeight);
+
+        final int[] palette = new int[] {
+            0xFFE53935,
+            0xFF1E88E5,
+            0xFF2E7D32,
+            0xFFF4511E,
+            0xFF8E24AA,
+            0xFF00897B
+        };
+
+        Canvas canvas = new Canvas(canvasBmp);
+        Paint haloPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        haloPaint.setStyle(Paint.Style.STROKE);
+        haloPaint.setStrokeWidth(4.5f);
+        haloPaint.setColor(0xCCFFFFFF);
+
+        Paint boxPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        boxPaint.setStyle(Paint.Style.STROKE);
+        boxPaint.setStrokeWidth(2.6f);
+        DashPathEffect scrollDash = new DashPathEffect(new float[] {10f, 6f}, 0f);
+
+        Paint badgeBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        badgeBgPaint.setStyle(Paint.Style.FILL);
+
+        Paint badgeBorderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        badgeBorderPaint.setStyle(Paint.Style.STROKE);
+        badgeBorderPaint.setStrokeWidth(1.5f);
+        badgeBorderPaint.setColor(Color.WHITE);
+
+        float textSize = Math.max(15f, Math.min(24f, canvasW * 0.022f));
+        Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        textPaint.setColor(Color.WHITE);
+        textPaint.setTextSize(textSize);
+        Typeface tf = resolveSomTypeface();
+        if (tf != null) {
+            textPaint.setTypeface(tf);
+        }
+        if (tf == null || !tf.isBold()) {
+            textPaint.setFakeBoldText(true);
+        }
+
+        Paint.FontMetrics fm = textPaint.getFontMetrics();
+        float textH = fm.descent - fm.ascent;
+        float padV = Math.max(3f, textSize * 0.18f);
+        float padH = Math.max(6f, textSize * 0.34f);
+        float badgeH = textH + padV * 2f;
+
+        ArrayList<RectF> placedBadges = new ArrayList<>();
+        int drawn = 0;
+
+        for (int i = 0; i < marks.length(); i++) {
+            JSONObject m = marks.optJSONObject(i);
+            if (m == null) continue;
+            int id = m.optInt("id", -1);
+            if (id <= 0) continue;
+
+            float x1 = Math.max(1f, Math.min(canvasW - 1f, m.optInt("l", 0) * sx));
+            float y1 = Math.max(1f, Math.min(canvasH - 1f, m.optInt("t", 0) * sy));
+            float x2 = Math.max(1f, Math.min(canvasW - 1f, m.optInt("r", 0) * sx));
+            float y2 = Math.max(1f, Math.min(canvasH - 1f, m.optInt("b", 0) * sy));
+            if (x2 - x1 < 4f || y2 - y1 < 4f) continue;
+
+            String kind = m.optString("k", "click");
+            int baseColor = "edit".equals(kind)
+                ? 0xFF1565C0
+                : palette[(id - 1) % palette.length];
+            boolean isScroll = "scroll".equals(kind);
+
+            haloPaint.setPathEffect(isScroll ? scrollDash : null);
+            boxPaint.setPathEffect(isScroll ? scrollDash : null);
+            boxPaint.setColor(baseColor);
+
+            RectF boxRect = new RectF(x1, y1, x2, y2);
+            canvas.drawRoundRect(boxRect, 6f, 6f, haloPaint);
+            canvas.drawRoundRect(boxRect, 6f, 6f, boxPaint);
+
+            String label = String.valueOf(id);
+            float textW = textPaint.measureText(label);
+            float badgeW = Math.max(badgeH, textW + padH * 2f);
+
+            float maxBx = Math.max(2f, canvasW - badgeW - 2f);
+            float maxBy = Math.max(2f, canvasH - badgeH - 2f);
+
+            float[][] candidates = new float[][] {
+                { x1, y1 - badgeH - 1f },
+                { x1 + 2f, y1 + 2f },
+                { x2 - badgeW, y1 - badgeH - 1f },
+                { x2 - badgeW - 2f, y1 + 2f },
+                { x1 + 2f, y2 - badgeH - 2f },
+                { x1, y2 + 1f }
+            };
+
+            RectF bestRect = null;
+            float bestOverlap = Float.MAX_VALUE;
+            for (float[] cand : candidates) {
+                float bx = Math.max(2f, Math.min(maxBx, cand[0]));
+                float by = Math.max(2f, Math.min(maxBy, cand[1]));
+                RectF r = new RectF(bx, by, bx + badgeW, by + badgeH);
+                float overlap = totalBadgeOverlap(r, placedBadges);
+                if (overlap < bestOverlap) {
+                    bestOverlap = overlap;
+                    bestRect = r;
+                    if (overlap == 0f) break;
+                }
+            }
+
+            if (bestRect != null) {
+                placedBadges.add(bestRect);
+                int badgeColor = (baseColor & 0x00FFFFFF) | 0xEA000000;
+                badgeBgPaint.setColor(badgeColor);
+                canvas.drawRoundRect(bestRect, 6f, 6f, badgeBgPaint);
+                canvas.drawRoundRect(bestRect, 6f, 6f, badgeBorderPaint);
+                float tx = bestRect.left + (badgeW - textW) * 0.5f;
+                float ty = bestRect.top + padV - fm.ascent;
+                canvas.drawText(label, tx, ty, textPaint);
+            }
+            drawn++;
+        }
+        return drawn;
+    }
+
+    private static Typeface resolveSomTypeface() {
+        if (somTypefaceResolved) {
+            return somTypeface;
+        }
+        somTypefaceResolved = true;
+        if (Typeface.DEFAULT_BOLD == null && Typeface.SANS_SERIF == null) {
+            try {
+                Method m = Typeface.class.getDeclaredMethod("loadPreinstalledSystemFontMap");
+                m.setAccessible(true);
+                m.invoke(null);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (Typeface.DEFAULT_BOLD != null) {
+            somTypeface = Typeface.DEFAULT_BOLD;
+            return somTypeface;
+        }
+        if (Typeface.SANS_SERIF != null) {
+            try {
+                Typeface bold = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD);
+                if (bold != null) {
+                    somTypeface = bold;
+                    return somTypeface;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        String[] fontPaths = new String[] {
+            "/system/fonts/Roboto-Bold.ttf",
+            "/system/fonts/DroidSans-Bold.ttf",
+            "/system/fonts/Roboto-Regular.ttf",
+            "/system/fonts/DroidSans.ttf",
+            "/system/fonts/DroidSansMono.ttf",
+            "/system/fonts/NotoSansCJK-Bold.ttc"
+        };
+        for (String path : fontPaths) {
+            try {
+                File f = new File(path);
+                if (f.isFile()) {
+                    Typeface tf = Typeface.createFromFile(f);
+                    if (tf != null) {
+                        somTypeface = tf;
+                        return somTypeface;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static float totalBadgeOverlap(RectF cand, ArrayList<RectF> placed) {
+        float sum = 0f;
+        for (int i = 0; i < placed.size(); i++) {
+            RectF p = placed.get(i);
+            float ox = Math.min(cand.right, p.right) - Math.max(cand.left, p.left);
+            float oy = Math.min(cand.bottom, p.bottom) - Math.max(cand.top, p.top);
+            if (ox > 0f && oy > 0f) {
+                sum += ox * oy;
+            }
+        }
+        return sum;
     }
 
     private static JSONArray listLaunchableApps() throws Exception {

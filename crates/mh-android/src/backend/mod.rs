@@ -15,7 +15,7 @@ use crate::apps::AppEntry;
 use crate::bridge::{DeviceBridgeClient, VirtualDisplayInfo};
 use crate::dev_builder::DevConfig;
 use crate::dex_analyzer::ApkAnalyzeRequest;
-use crate::types::{DeviceInfo, DisplayTarget, GuiAction, UiSnapshot};
+use crate::types::{DeviceInfo, DisplayTarget, GuiAction, UiSnapshot, VDisplayFrameResult};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -97,6 +97,12 @@ pub trait DeviceBackend: Send + Sync {
     async fn observe_on(&self, _target: DisplayTarget, capture_screenshot: bool) -> Result<UiSnapshot> {
         self.observe(capture_screenshot).await
     }
+    async fn observe_som_on(&self, target: DisplayTarget) -> Result<UiSnapshot> {
+        let mut snap = self.observe_on(target, true).await?;
+        snap.som_marks = crate::som::select_som_marks(&snap.nodes, snap.screen);
+        snap.som_annotated = false;
+        Ok(snap)
+    }
     async fn execute_action(&self, action: &GuiAction, last_snapshot: &UiSnapshot) -> Result<String>;
     async fn execute_action_on(
         &self,
@@ -171,6 +177,22 @@ pub trait DeviceBackend: Send + Sync {
     }
     async fn virtual_display_screenshot(&self) -> Result<(Vec<u8>, String)> {
         Err(anyhow!("virtual display screenshot unavailable on this backend"))
+    }
+    async fn virtual_display_screenshot_with_options(
+        &self,
+        _quality: u8,
+        _max_dim: u32,
+        _since_seq: Option<u64>,
+    ) -> Result<VDisplayFrameResult> {
+        let (bytes, mime) = self.virtual_display_screenshot().await?;
+        Ok(VDisplayFrameResult::Frame {
+            bytes,
+            mime,
+            frame_seq: 0,
+            display_id: 0,
+            width: 0,
+            height: 0,
+        })
     }
     async fn run_forensics(
         &self,
@@ -377,6 +399,16 @@ impl DeviceBackend for ShellDeviceBackend {
         self.virtual_display_screenshot_impl().await
     }
 
+    async fn virtual_display_screenshot_with_options(
+        &self,
+        quality: u8,
+        max_dim: u32,
+        since_seq: Option<u64>,
+    ) -> Result<VDisplayFrameResult> {
+        self.virtual_display_screenshot_with_options_impl(quality, max_dim, since_seq)
+            .await
+    }
+
     async fn run_forensics(
         &self,
         focus: &str,
@@ -400,6 +432,10 @@ impl DeviceBackend for ShellDeviceBackend {
 
     async fn observe_on(&self, target: DisplayTarget, capture_screenshot: bool) -> Result<UiSnapshot> {
         self.observe_on_impl(target, capture_screenshot).await
+    }
+
+    async fn observe_som_on(&self, target: DisplayTarget) -> Result<UiSnapshot> {
+        self.observe_som_on_impl(target).await
     }
 
     async fn execute_action(&self, action: &GuiAction, last_snapshot: &UiSnapshot) -> Result<String> {

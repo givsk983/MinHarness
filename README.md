@@ -15,6 +15,17 @@ Lightweight Rust AI GUI & Root/KernelSU Automation Harness for Rooted Android (A
 
 ## Highlights
 
+- **Heterogeneous Fast/Slow Model Routing (`planner_model` / `executor_model` / `vision_model`) & Set-of-Mark (SoM)**:
+  - Lightweight routing state machine (`agent/router.rs`) splits initial planning/recovery (`planner_model`), routine GUI execution (`executor_model`), and visual steps (`vision_model`), while preserving byte-immutable `messages[0]` KV Prefix Cache, cross-role `reasoning_content` cleanup, and zero-config single-model fallback (`ModelRoutingSheet`).
+  - Native `DeviceBridge.screenshot_som` (`som.rs`) renders crisp numbered bounding boxes (`[1] [2] ...`) directly onto screenshots for `inspect_visual` and automatic stuck/sparse-UI fallback, enabling accurate unlabeled icon tapping via `tap_element` while strictly respecting `privacy_blocked_packages`.
+- **Bidirectional Phone ↔ Desktop/NAS Cooperation (MCP Fleet + Key-Only Controlled SSH + Enhanced `/mcp`)**:
+  - External MCP Fleet (`mcp_client.rs`) adds `desktop` / `nas` / `server` grouping, tags, wildcard `tool_allowlist` filtering, 120s TTL tool-list caching, and concurrent `probe_fleet`.
+  - Key-only controlled SSH (`ssh_hosts.rs` + `RemoteHostsSheet`) provides `ssh_list_hosts` / `ssh_exec` (`BatchMode=yes`, `SpillStore` overflow, `PasswordAuthentication=no`), guarded in `mh-policy` `shell_audit` (`SafeGui` session-scoped read-only vs HITL approval for writes and hard blocks on destructive commands).
+  - Inbound MCP Server (`/mcp` & `stdio`) expands to `14` guarded tools (adding `android_install_apk`, `android_logcat`, plus `android_observe(som)` and `android_action(display_id)`) and `5` read-only resources (adding `minharness://remote/hosts`).
+- **Remote Messaging Channels (`Telegram` / `Feishu` / `Matrix` / `Webhook`)**:
+  - Zero-public-IP gateway (`channels/` + `ChannelsSheet`) connects **Telegram Bot** (`getUpdates` + InlineKeyboard), **Feishu / Lark** (official `tokio-tungstenite` WS `pbbp2` + interactive cards), **Matrix** (`/sync` long polling), and **Webhook** (Bearer + HMAC-SHA256 anti-replay verification & SSRF-hardened callbacks).
+  - Enforces default-deny `allowed_chat_ids` / `allowed_user_ids` allowlists, `/new` / `/stop` / `/status` / `/approve` / `/reject`, automatic mid-run `steer` injection, screenshot/approval/summary pushback, and proactive Cron/sentinel reporting.
+
 - **Lazy-Observe `assistant` Profile, Mid-Run Steering & True Dual-Display Concurrency**:
   - 6 scenario profiles (`full`, `assistant`, `gui_minimal`, `lspilot`, `kvm`, `dev`) plus `observe_mode` (`auto | always | lazy`) and on-demand `observe_screen`: pure Q&A, web, memory, and personal-data turns skip initial screen capture for instant low-token responses while keeping full Root/GUI tools reachable on demand.
   - Real-time mid-run steering (`POST /api/tasks/:session_id/steer`, `HarnessEvent::UserSteered`) lets you inject corrections from the chat box, Floating Overlay, or Web UI without aborting the running task.
@@ -46,7 +57,7 @@ Lightweight Rust AI GUI & Root/KernelSU Automation Harness for Rooted Android (A
   - Compiles, DEXes, zipaligns, v3-signs, and installs standalone Android APKs and **LSPosed / Xposed modules** directly on-device on Android ART (`aapt2` + `ecj` + `d8` + `apksigner`), bundled in `minharness-dev-sdk-arm64.tar.gz`.
   - Ships a self-contained `compileOnly` `lib/xposed-api-82.jar` stub, `template="lsposed"` starter scaffolding (`assets/xposed_init`, `HookEntry.java`, `res/values/arrays.xml` `xposedscope`, LSPosed manifest metadata), and read-only `dev_inspect_app` (package metadata, Top Activity view hierarchy, and Zygisk LSPosed module logs).
 - **Standard MCP Server (`POST /mcp` & `stdio`) + Root Power/Thermal/FPS Forensics**:
-  - Exposes a compliant JSON-RPC 2.0 MCP Server (`protocolVersion: "2024-11-05"`) over authenticated HTTP Streamable (`POST /mcp`) and `minharness mcp` (`stdio`), offering 12 guarded tools (`android_device_info`, `android_observe`, `android_action`, `android_virtual_display`, `android_probe_system`, `android_forensics`, `android_shell`, `android_dev_project`, `android_list_apps`, `android_run_task`, `android_kvm`, `android_pilot`) and 4 read-only resources enforced by `mh-policy`.
+  - Exposes a compliant JSON-RPC 2.0 MCP Server (`protocolVersion: "2024-11-05"`) over authenticated HTTP Streamable (`POST /mcp`) and `minharness mcp` (`stdio`), offering 14 guarded tools (`android_device_info`, `android_observe`, `android_action`, `android_virtual_display`, `android_probe_system`, `android_forensics`, `android_shell`, `android_dev_project`, `android_list_apps`, `android_install_apk`, `android_logcat`, `android_run_task`, `android_kvm`, `android_pilot`) and 5 read-only resources enforced by `mh-policy`.
   - Read-only `forensics` (`minharness forensics`) samples live battery voltage/current/wattage, CPU/GPU frequencies, `/sys/class/wakeup/*` & `batterystats` wakelocks/alarms, `gfxinfo` / display refresh rates, and `thermalservice` CPU policy throttling.
 - **Multi-AI Access, Custom Daemon Port & Tool-Call Reliability (`mh-model`)**:
   - Supports **OpenAI Codex** (`/v1/responses` & ChatGPT OAuth `codex_oauth` via `~/.codex/auth.json` with auto-refresh), **Anthropic Claude** (`/v1/messages` with Extended Thinking & prompt caching), **Google Gemini** (`generateContent` / SSE with thinking depth & vision), and **DeepSeek / OpenAI Chat / OpenRouter / Ollama & Custom Relays**, with live model discovery, mid-session switching, and `sanitize_tool_call_history` + atomic sibling `tool_result` recovery.
@@ -59,13 +70,13 @@ Lightweight Rust AI GUI & Root/KernelSU Automation Harness for Rooted Android (A
 
 ## Architecture
 
-- **`crates/mh-android`**: Dual-transport Android backend (`adb` / `local`, parameterized `DisplayTarget`), persistent `DeviceBridge` RPC client (including VirtualDisplay, multi-display UiAutomation, and calendar/contacts/PDF `PersonalDataBridge`), `quick-xml` UI tree pruner, pure-Rust DEX/ARSC & sandboxed `local_docs` analyzer, `LSPilot` (`pilot`), `L3 Physical AI KVM` (`kvm`), on-device Method A builder (`dev`), Root/KSU & forensics probes, and `AsyncFd` hardware kill switch.
-- **`crates/mh-policy`**: 3-tier safety engine (`observe_only` / `safe_gui` / `full_auto`), 4-tier risk classification (`low` / `medium` / `high` / `critical`), quote-aware read-only shell analyzer, SSRF validator, privacy package guard & PII redactor, anti-bypass & Skill/Memory/Scheduler persistence auditing, personal-data & sensitive UI interception, and HITL gating.
+- **`crates/mh-android`**: Dual-transport Android backend (`adb` / `local`, parameterized `DisplayTarget`), persistent `DeviceBridge` RPC client (including VirtualDisplay, multi-display UiAutomation, Set-of-Mark `som.rs`, and calendar/contacts/PDF `PersonalDataBridge`), `quick-xml` UI tree pruner, pure-Rust DEX/ARSC & sandboxed `local_docs` analyzer, `LSPilot` (`pilot`), `L3 Physical AI KVM` (`kvm`), on-device Method A builder (`dev`), Root/KSU & forensics probes, and `AsyncFd` hardware kill switch.
+- **`crates/mh-policy`**: 3-tier safety engine (`observe_only` / `safe_gui` / `full_auto`), 4-tier risk classification (`low` / `medium` / `high` / `critical`), quote-aware read-only shell & controlled SSH analyzer, SSRF validator, privacy package guard & PII redactor, anti-bypass & Skill/Memory/Scheduler persistence auditing, personal-data & sensitive UI interception, and HITL gating.
 - **`crates/mh-model`**: Multi-protocol AI engine (`rustls`, zero OpenSSL) supporting `openai_chat`, `openai_responses`, `codex_oauth`, `anthropic`, and `gemini`, with SSE streaming, vision, `sanitize_tool_call_history`, exponential backoff retry, OAuth renewal, and remote model discovery.
-- **`crates/mh-core`**: Multi-turn Agent Loop (with `HarnessProfile` pruning, `ObserveMode`, mid-run steering, `DeviceResourceLocks`, `SpillStore`, prefix-cache-safe `compaction.rs`, SQLite + FTS5 `MemoryStore`, `web_tools`, `JobManager`, bounded `delegate_subagent`, `McpClientStore`, automatic VirtualDisplay routing, LSPilot/KVM/personal-data/scheduler tools, and atomic sibling `tool_result` recovery), `SkillStore` & `SkillCultivator`, `ApprovalBroker` (with session-scope grants), and atomic JSONL `TrajectoryStore` (`checkpoints.jsonl` & `fork_session`).
+- **`crates/mh-core`**: Multi-turn Agent Loop (with `agent/dispatch/` split, `agent/router.rs` fast/slow routing, `HarnessProfile` pruning, `ObserveMode`, mid-run steering, `DeviceResourceLocks`, `SpillStore`, prefix-cache-safe `compaction.rs`, SQLite + FTS5 `MemoryStore`, `web_tools`, `JobManager`, bounded `delegate_subagent`, grouped `McpClientStore`, key-only `SshHostStore`, automatic VirtualDisplay routing, LSPilot/KVM/personal-data/scheduler tools, and atomic sibling `tool_result` recovery), `SkillStore` & `SkillCultivator`, `ApprovalBroker` (with session-scope grants), and atomic JSONL `TrajectoryStore` (`checkpoints.jsonl` & `fork_session`).
 - **`crates/mh-scheduler`**: SQLite-backed persistent 5-field Cron scheduler (`cron.rs`), zero-token local sentinel evaluator (`sentinel.rs`: Notification, Battery/Thermal, USB uevent, Wi-Fi), and Linux `timerfd` / `NETLINK_KOBJECT_UEVENT` wakeup monitors (`wakeup.rs`) with cooldown, quiet-hours, and budget guardrails.
-- **`crates/mh-daemon`**: Single-binary CLI + authenticated Axum HTTP/SSE/WebSocket daemon with `validate_server_bind`, standard JSON-RPC 2.0 MCP Server (`12` tools over HTTP `/mcp` & `stdio`), concurrent task/steering/scheduler/sentinel/memory/jobs/fork/compact/MCP client REST endpoints, background `scheduler_runner`, and embedded Web UI.
-- **`android-app/`**: Pure Android SDK (zero Gradle/Maven bloat) native app + `DeviceBridge` + `PersonalDataBridge` + `ShareIntentRouter` + `QuickAskTileService` + `MinHarnessNotificationListener` + `SentinelMonitor` + `SchedulerTickReceiver` + `SchedulerSheet` + `ComposerController` + `AttachmentHelper` + `AssistantTurnView` + `PilotHookEntry`/`PilotBridge`/`PilotShimDex` + `CameraCaptureHelper` + `UiSheets` + `su -M` `DaemonManager` + `FloatingControlService` + Android 16+ `LiveUpdateNotifier`.
+- **`crates/mh-daemon`**: Single-binary CLI + authenticated Axum HTTP/SSE/WebSocket daemon with `validate_server_bind`, standard JSON-RPC 2.0 MCP Server (`14` tools / `5` resources over HTTP `/mcp` & `stdio`), remote messaging gateway (`channels/` for Telegram / Feishu / Matrix / Webhook), concurrent task/steering/scheduler/sentinel/memory/jobs/fork/compact/remote-host/channel REST endpoints, background `scheduler_runner`, and embedded Web UI.
+- **`android-app/`**: Pure Android SDK (zero Gradle/Maven bloat) native app + `DeviceBridge` + `PersonalDataBridge` + `ShareIntentRouter` + `QuickAskTileService` + `MinHarnessNotificationListener` + `SentinelMonitor` + `SchedulerTickReceiver` + `SchedulerSheet` + `ModelRoutingSheet` + `RemoteHostsSheet` + `ChannelsSheet` + `ComposerController` + `AttachmentHelper` + `AssistantTurnView` + `PilotHookEntry`/`PilotBridge`/`PilotShimDex` + `CameraCaptureHelper` + `UiSheets` + `su -M` `DaemonManager` + `FloatingControlService` + Android 16+ `LiveUpdateNotifier`.
 
 ## Quick Start
 
@@ -94,11 +105,12 @@ cargo run -- --transport adb forensics --focus all --sample-secs 3
 cargo run -- --transport adb mcp
 cargo run -- --transport adb serve --bind 127.0.0.1:18080 --port 18080
 
-# 4. Manage AI providers, Skills, persistent Memory, external MCP clients & session checkpoints
+# 4. Manage AI providers, Skills, persistent Memory, external MCP clients, SSH hosts & session checkpoints
 cargo run -- providers list
 cargo run -- skills cultivate --goal "Check unread messages and summarize daily tasks"
 cargo run -- memory list
 cargo run -- mcp-clients list
+cargo run -- ssh-hosts list
 cargo run -- sessions fork <session_id> --step 2
 cargo run -- sessions compact <session_id>
 ```

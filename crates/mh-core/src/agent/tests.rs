@@ -84,6 +84,8 @@ impl DeviceBackend for MockDevice {
             capture_ms: 5,
             screenshot_png: None,
             screenshot_mime: None,
+            som_annotated: false,
+            som_marks: Vec::new(),
         })
     }
 
@@ -555,6 +557,8 @@ async fn recovers_corrupted_legacy_checkpoint_on_continuation() {
             profile: HarnessProfile::Full,
             parent_session_id: None,
             forked_from_step: None,
+            role_call_counts: std::collections::BTreeMap::new(),
+            model_call_counts: std::collections::BTreeMap::new(),
         })
         .await
         .unwrap();
@@ -655,6 +659,8 @@ impl DeviceBackend for HugeSystemDevice {
             capture_ms: 3,
             screenshot_png: None,
             screenshot_mime: None,
+            som_annotated: false,
+            som_marks: Vec::new(),
         })
     }
 
@@ -1237,6 +1243,8 @@ impl DeviceBackend for CountingObserveDevice {
             capture_ms: 4,
             screenshot_png: None,
             screenshot_mime: None,
+            som_annotated: false,
+            som_marks: Vec::new(),
         })
     }
 
@@ -1783,6 +1791,8 @@ impl DeviceBackend for PrivacyAppDevice {
             capture_ms: 3,
             screenshot_png: Some(vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4]),
             screenshot_mime: Some("image/png".into()),
+            som_annotated: false,
+            som_marks: Vec::new(),
         })
     }
     async fn execute_action(&self, _action: &GuiAction, _snap: &UiSnapshot) -> Result<String> {
@@ -2421,6 +2431,8 @@ impl DeviceBackend for DualScreenBarrierDevice {
             capture_ms: 2,
             screenshot_png: None,
             screenshot_mime: None,
+            som_annotated: false,
+            som_marks: Vec::new(),
         })
     }
     async fn execute_action(&self, action: &GuiAction, snap: &UiSnapshot) -> Result<String> {
@@ -2611,6 +2623,8 @@ impl DeviceBackend for ClipboardSerialDevice {
             capture_ms: 1,
             screenshot_png: None,
             screenshot_mime: None,
+            som_annotated: false,
+            som_marks: Vec::new(),
         })
     }
     async fn execute_action(&self, action: &GuiAction, snap: &UiSnapshot) -> Result<String> {
@@ -2785,6 +2799,8 @@ impl DeviceBackend for CollisionAgentDevice {
             capture_ms: 1,
             screenshot_png: None,
             screenshot_mime: None,
+            som_annotated: false,
+            som_marks: Vec::new(),
         })
     }
     async fn execute_action(&self, action: &GuiAction, snap: &UiSnapshot) -> Result<String> {
@@ -2951,4 +2967,763 @@ async fn m4_v06_approval_broker_times_out_and_auto_denies() {
         .unwrap_or("")
         .contains("timed out"));
     assert!(broker.list_pending().await.is_empty());
+}
+
+struct M1SomMockDevice {
+    som_calls: Arc<AtomicUsize>,
+    step_phase: Arc<AtomicUsize>,
+    privacy_pkg_mode: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl DeviceBackend for M1SomMockDevice {
+    async fn device_info(&self) -> Result<DeviceInfo> {
+        HugeSystemDevice.device_info().await
+    }
+    async fn list_packages(&self) -> Result<Vec<String>> {
+        Ok(vec!["com.example.canvas".into(), "com.icbc".into()])
+    }
+    async fn observe(&self, capture_screenshot: bool) -> Result<UiSnapshot> {
+        self.observe_on(mh_android::DisplayTarget::Main, capture_screenshot)
+            .await
+    }
+    async fn observe_on(
+        &self,
+        _target: mh_android::DisplayTarget,
+        capture_screenshot: bool,
+    ) -> Result<UiSnapshot> {
+        let is_priv = self.privacy_pkg_mode.load(Ordering::SeqCst);
+        let phase = self.step_phase.load(Ordering::SeqCst);
+        let pkg = if is_priv {
+            "com.icbc"
+        } else {
+            "com.example.canvas"
+        };
+        let screen = ScreenSize {
+            width: 1080,
+            height: 2400,
+        };
+        let nodes = vec![UiNode {
+            id: 1,
+            class_short: "Button".into(),
+            text: if phase == 0 { "打开菜单" } else { "图标按钮" }.into(),
+            content_desc: String::new(),
+            resource_id: "btn_1".into(),
+            bounds: Bounds {
+                left: 440,
+                top: 200,
+                right: 640,
+                bottom: 300,
+            },
+            norm_bounds: [407, 83, 593, 125],
+            clickable: true,
+            long_clickable: false,
+            scrollable: false,
+            checkable: false,
+            checked: false,
+            editable: false,
+            focused: false,
+            password: false,
+            enabled: true,
+        }];
+        Ok(UiSnapshot {
+            foreground_package: pkg.into(),
+            foreground_activity: ".Main".into(),
+            screen,
+            display_id: 0,
+            rotation: 0,
+            screen_on: true,
+            screen_locked: false,
+            keyboard_visible: false,
+            nodes,
+            state_hash: format!("m1_h_{}_{}", pkg, phase),
+            capture_ms: 4,
+            screenshot_png: if capture_screenshot {
+                Some(vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4])
+            } else {
+                None
+            },
+            screenshot_mime: if capture_screenshot {
+                Some("image/png".into())
+            } else {
+                None
+            },
+            som_annotated: false,
+            som_marks: Vec::new(),
+        })
+    }
+    async fn observe_som_on(&self, target: mh_android::DisplayTarget) -> Result<UiSnapshot> {
+        self.som_calls.fetch_add(1, Ordering::SeqCst);
+        let mut snap = self.observe_on(target, true).await?;
+        snap.som_marks = mh_android::select_som_marks(&snap.nodes, snap.screen);
+        snap.som_annotated = !snap.som_marks.is_empty();
+        snap.screenshot_png = Some(vec![0xFF, 0xD8, 0xFF, 0xE0, 0x53, 0x4F, 0x4D]);
+        snap.screenshot_mime = Some("image/jpeg".into());
+        Ok(snap)
+    }
+    async fn execute_action(&self, _action: &GuiAction, _snap: &UiSnapshot) -> Result<String> {
+        self.step_phase.fetch_add(1, Ordering::SeqCst);
+        Ok("ok".into())
+    }
+    async fn run_shell(&self, _cmd: &str, _as_root: bool) -> Result<String> {
+        Ok(String::new())
+    }
+}
+
+struct M1RoleModel {
+    role_tag: &'static str,
+    name: &'static str,
+    log: Arc<Mutex<Vec<(String, String, bool, bool, bool)>>>,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl ModelProvider for M1RoleModel {
+    fn model_name(&self) -> &str {
+        self.name
+    }
+    async fn chat(
+        &self,
+        messages: &[ChatMessage],
+        _tools: &[ToolDefinition],
+    ) -> Result<ModelResponse> {
+        let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        let sys_text = messages
+            .first()
+            .and_then(|m| m.content.as_ref())
+            .and_then(|c| c.as_text())
+            .unwrap_or_default()
+            .to_string();
+        let any_foreign_reasoning = messages
+            .iter()
+            .any(|m| m.role == "assistant" && m.reasoning_content.is_some());
+        let any_image_parts = messages.iter().any(|m| {
+            matches!(
+                &m.content,
+                Some(mh_model::MessageContent::Parts(parts))
+                    if parts.iter().any(|p| matches!(p, mh_model::ContentPart::ImageUrl { .. }))
+            )
+        });
+        let saw_som_prompt = messages.iter().any(|m| {
+            m.content
+                .as_ref()
+                .map(|c| c.combined_text().contains("Set-of-Mark SoM Screenshot"))
+                .unwrap_or(false)
+        });
+        self.log.lock().await.push((
+            self.role_tag.to_string(),
+            sys_text,
+            any_foreign_reasoning,
+            any_image_parts,
+            saw_som_prompt,
+        ));
+
+        let (reasoning, tc) = match self.role_tag {
+            "planner" => (
+                Some("planner deep thought".to_string()),
+                ToolCall {
+                    id: format!("p_{}", idx),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "tap".into(),
+                        arguments: r#"{"element_id":1}"#.into(),
+                    },
+                },
+            ),
+            "executor" if idx == 0 => (
+                None,
+                ToolCall {
+                    id: "e_vis".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "inspect_screen_visual".into(),
+                        arguments: r#"{"reason":"识别图标"}"#.into(),
+                    },
+                },
+            ),
+            "vision" => (
+                Some("vision eye reasoning".to_string()),
+                ToolCall {
+                    id: "v_tap".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "tap_element".into(),
+                        arguments: r#"{"mark_id":1}"#.into(),
+                    },
+                },
+            ),
+            _ => (
+                None,
+                ToolCall {
+                    id: format!("e_done_{}", idx),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "done".into(),
+                        arguments: r#"{"summary":"异构路由与SoM协同完成"}"#.into(),
+                    },
+                },
+            ),
+        };
+        Ok(ModelResponse {
+            content: None,
+            reasoning_content: reasoning,
+            tool_calls: vec![tc],
+            usage: TokenUsage {
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                total_tokens: 120,
+                prompt_cache_hit_tokens: 80,
+                prompt_cache_miss_tokens: 20,
+            },
+        })
+    }
+}
+
+#[tokio::test]
+async fn m1_heterogeneous_routing_e2e_preserves_kv_prefix_and_records_role_stats() {
+    let tmp = std::env::temp_dir().join(format!("mh_m1_route_e2e_{}", Uuid::new_v4()));
+    let store = TrajectoryStore::new(&tmp);
+    let (tx, mut rx) = broadcast::channel(64);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let planner_calls = Arc::new(AtomicUsize::new(0));
+    let executor_calls = Arc::new(AtomicUsize::new(0));
+    let vision_calls = Arc::new(AtomicUsize::new(0));
+    let som_calls = Arc::new(AtomicUsize::new(0));
+
+    let log_c = log.clone();
+    let p_c = planner_calls.clone();
+    let e_c = executor_calls.clone();
+    let v_c = vision_calls.clone();
+    let factory: crate::ModelFactory = Arc::new(move |spec: &str| {
+        if spec.contains("v4-pro") {
+            Ok(Arc::new(M1RoleModel {
+                role_tag: "planner",
+                name: "deepseek-v4-pro",
+                log: log_c.clone(),
+                calls: p_c.clone(),
+            }))
+        } else if spec.contains("flash") {
+            Ok(Arc::new(M1RoleModel {
+                role_tag: "executor",
+                name: "deepseek-flash",
+                log: log_c.clone(),
+                calls: e_c.clone(),
+            }))
+        } else {
+            Ok(Arc::new(M1RoleModel {
+                role_tag: "vision",
+                name: "gemini-4-neon",
+                log: log_c.clone(),
+                calls: v_c.clone(),
+            }))
+        }
+    });
+
+    let runner = AgentRunner::new(
+        AgentConfig {
+            profile: HarnessProfile::Full,
+            observe_mode: ObserveMode::Always,
+            enable_vision: false,
+            enable_som_overlay: true,
+            planner_model: "deepseek:deepseek-v4-pro".into(),
+            executor_model: "deepseek:deepseek-flash".into(),
+            vision_model: "gemini:gemini-4-neon".into(),
+            settle_delay_ms: 0,
+            stuck_threshold: 4,
+            ..Default::default()
+        },
+        Arc::new(M1SomMockDevice {
+            som_calls: som_calls.clone(),
+            step_phase: Arc::new(AtomicUsize::new(0)),
+            privacy_pkg_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }),
+        Arc::new(M1RoleModel {
+            role_tag: "primary",
+            name: "deepseek-flash",
+            log: log.clone(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        Arc::new(PolicyEngine::new(PolicyConfig::default())),
+        store.clone(),
+        Arc::new(ApprovalBroker::new()),
+        tx,
+    )
+    .with_model_factory(factory);
+
+    let res = runner
+        .run("用异构快慢路由完成带视觉标注的任务", CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(res.status, SessionStatus::Completed);
+    assert_eq!(res.total_steps, 4);
+    assert_eq!(planner_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(executor_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(vision_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(som_calls.load(Ordering::SeqCst), 1);
+
+    let entries = log.lock().await;
+    assert_eq!(entries.len(), 4);
+    let sys0 = &entries[0].1;
+    assert!(entries.iter().all(|e| &e.1 == sys0), "KV prefix messages[0] must remain identical across roles");
+    // Step 2 (executor) must NOT see planner's foreign reasoning_content
+    assert_eq!(entries[1].0, "executor");
+    assert!(!entries[1].2, "foreign reasoning_content must be stripped across model switch");
+    // Step 3 (vision) must see SoM screenshot & image parts
+    assert_eq!(entries[2].0, "vision");
+    assert!(entries[2].3, "vision model must receive ImageUrl parts");
+    assert!(entries[2].4, "vision model must receive Set-of-Mark prompt");
+    // Step 4 (executor) must NOT receive ImageUrl parts or vision reasoning
+    assert_eq!(entries[3].0, "executor");
+    assert!(!entries[3].2, "vision reasoning_content must be stripped for executor");
+    assert!(!entries[3].3, "historical image must be stripped for text-only executor");
+
+    let meta = store.read_meta(&res.session_id).await.unwrap();
+    assert_eq!(meta.role_call_counts.get("planner"), Some(&1));
+    assert_eq!(meta.role_call_counts.get("executor"), Some(&2));
+    assert_eq!(meta.role_call_counts.get("vision"), Some(&1));
+
+    let audit = store.audit_session(&res.session_id).await.unwrap();
+    assert_eq!(audit.role_call_counts.get("planner"), Some(&1));
+    assert_eq!(audit.role_call_counts.get("executor"), Some(&2));
+    assert_eq!(audit.role_call_counts.get("vision"), Some(&1));
+
+    let mut roles_emitted = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let HarnessEvent::ModelResponded { model_role, .. } = ev.event {
+            if let Some(r) = model_role {
+                roles_emitted.push(r);
+            }
+        }
+    }
+    assert_eq!(
+        roles_emitted,
+        vec![
+            ModelRole::Planner,
+            ModelRole::Executor,
+            ModelRole::Vision,
+            ModelRole::Executor,
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn m1_som_auto_fallback_and_privacy_block_on_inspect_visual() {
+    let tmp = std::env::temp_dir().join(format!("mh_m1_som_priv_{}", Uuid::new_v4()));
+    let store = TrajectoryStore::new(&tmp);
+    let (tx, _rx) = broadcast::channel(64);
+    let som_calls = Arc::new(AtomicUsize::new(0));
+    let priv_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    struct VisOnlyModel {
+        step: AtomicUsize,
+        priv_mode: Arc<std::sync::atomic::AtomicBool>,
+        saw_auto_som: Arc<Mutex<bool>>,
+        saw_priv_blocked: Arc<Mutex<bool>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for VisOnlyModel {
+        fn model_name(&self) -> &str {
+            "gemini-4-neon"
+        }
+        async fn chat(
+            &self,
+            messages: &[ChatMessage],
+            _tools: &[ToolDefinition],
+        ) -> Result<ModelResponse> {
+            let s = self.step.fetch_add(1, Ordering::SeqCst);
+            if s == 1 {
+                // After step 0 tap, sparse tree (1 node <= 3) should auto-attach SoM image!
+                let has_som = messages.iter().any(|m| {
+                    m.content
+                        .as_ref()
+                        .map(|c| c.combined_text().contains("Set-of-Mark SoM Screenshot"))
+                        .unwrap_or(false)
+                });
+                *self.saw_auto_som.lock().await = has_som;
+                self.priv_mode.store(true, Ordering::SeqCst);
+                return Ok(ModelResponse {
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "vis_priv".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "inspect_screen_visual".into(),
+                            arguments: r#"{"reason":"check bank"}"#.into(),
+                        },
+                    }],
+                    usage: TokenUsage::default(),
+                });
+            } else if s == 2 {
+                // Step 1's inspect_screen_visual hit privacy_blocked package -> must NOT attach image after last assistant
+                let last_assistant = messages.iter().rposition(|m| m.role == "assistant").unwrap();
+                let leaked_img = messages[last_assistant + 1..].iter().any(|m| {
+                    matches!(
+                        &m.content,
+                        Some(mh_model::MessageContent::Parts(parts))
+                            if parts.iter().any(|p| matches!(p, mh_model::ContentPart::ImageUrl { .. }))
+                    )
+                });
+                assert!(!leaked_img, "privacy-blocked app must never attach screenshot to LLM");
+                let blocked_note = messages[last_assistant + 1..].iter().any(|m| {
+                    m.content
+                        .as_ref()
+                        .and_then(|c| c.as_text())
+                        .map(|t| t.contains("Privacy guard blocked"))
+                        .unwrap_or(false)
+                });
+                *self.saw_priv_blocked.lock().await = blocked_note;
+                return Ok(ModelResponse {
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "done_priv".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "done".into(),
+                            arguments: r#"{"summary":"blocked safely"}"#.into(),
+                        },
+                    }],
+                    usage: TokenUsage::default(),
+                });
+            }
+            Ok(ModelResponse {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![ToolCall {
+                    id: "tap_0".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "tap".into(),
+                        arguments: r#"{"element_id":1}"#.into(),
+                    },
+                }],
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    let saw_auto_som = Arc::new(Mutex::new(false));
+    let saw_priv_blocked = Arc::new(Mutex::new(false));
+
+    let runner = AgentRunner::new(
+        AgentConfig {
+            profile: HarnessProfile::Full,
+            observe_mode: ObserveMode::Always,
+            enable_vision: true,
+            enable_som_overlay: true,
+            settle_delay_ms: 0,
+            ..Default::default()
+        },
+        Arc::new(M1SomMockDevice {
+            som_calls: som_calls.clone(),
+            step_phase: Arc::new(AtomicUsize::new(0)),
+            privacy_pkg_mode: priv_mode.clone(),
+        }),
+        Arc::new(VisOnlyModel {
+            step: AtomicUsize::new(0),
+            priv_mode: priv_mode.clone(),
+            saw_auto_som: saw_auto_som.clone(),
+            saw_priv_blocked: saw_priv_blocked.clone(),
+        }),
+        Arc::new(PolicyEngine::new(PolicyConfig::default())),
+        store,
+        Arc::new(ApprovalBroker::new()),
+        tx,
+    );
+
+    let res = runner
+        .run("测试稀疏节点自动 SoM 与隐私阻断", CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(res.status, SessionStatus::Completed);
+    assert!(*saw_auto_som.lock().await, "sparse screen should auto-upgrade to SoM");
+    assert!(*saw_priv_blocked.lock().await, "privacy-blocked inspect_visual must return guard message");
+    assert!(som_calls.load(Ordering::SeqCst) >= 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn m2_agent_ssh_list_spill_and_session_scope_approval_flow() {
+    use crate::ssh_hosts::{SshExecResult, SshHostConfig, SshHostStore, SshTransport};
+    use std::time::Duration;
+
+    struct AgentMockSshTransport;
+
+    #[async_trait]
+    impl SshTransport for AgentMockSshTransport {
+        async fn exec(
+            &self,
+            host: &SshHostConfig,
+            command: &str,
+            _timeout: Duration,
+        ) -> Result<SshExecResult> {
+            if command.contains("journalctl") {
+                let mut big = String::new();
+                for i in 1..=80 {
+                    big.push_str(&format!(
+                        "line_{:03}: [nas] service log payload {}\n",
+                        i,
+                        "X".repeat(24)
+                    ));
+                }
+                return Ok(SshExecResult {
+                    host_id: host.id.clone(),
+                    exit_code: 0,
+                    stdout: big,
+                    stderr: String::new(),
+                    duration_ms: 15,
+                    timed_out: false,
+                });
+            }
+            Ok(SshExecResult {
+                host_id: host.id.clone(),
+                exit_code: 0,
+                stdout: format!("ssh_ok:{}:{}", host.id, command),
+                stderr: String::new(),
+                duration_ms: 10,
+                timed_out: false,
+            })
+        }
+    }
+
+    struct SshScenarioModel {
+        step: AtomicUsize,
+        spill_id_holder: Arc<Mutex<Option<String>>>,
+        saw_middle_line: Arc<Mutex<bool>>,
+        saw_write_approved_output: Arc<Mutex<bool>>,
+        saw_destructive_blocked: Arc<Mutex<bool>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for SshScenarioModel {
+        fn model_name(&self) -> &str {
+            "m2-ssh-scenario-mock"
+        }
+
+        async fn chat(
+            &self,
+            messages: &[ChatMessage],
+            _tools: &[ToolDefinition],
+        ) -> Result<ModelResponse> {
+            let s = self.step.fetch_add(1, Ordering::SeqCst);
+            let last_tool_text = messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "tool")
+                .and_then(|m| m.content.as_ref())
+                .map(|c| c.combined_text())
+                .unwrap_or_default();
+
+            let tc = match s {
+                0 => ToolCall {
+                    id: "ssh_1_list".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "ssh_list_hosts".into(),
+                        arguments: r#"{"group":"nas"}"#.into(),
+                    },
+                },
+                1 => {
+                    assert!(last_tool_text.contains("nas_main"));
+                    ToolCall {
+                        id: "ssh_2_journal".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "ssh_exec".into(),
+                            arguments: r#"{"host_id":"nas_main","command":"journalctl -n 80","purpose":"读取 NAS 日志"}"#.into(),
+                        },
+                    }
+                }
+                2 => {
+                    // Should have spilled! Extract spill_id from inline preview
+                    let sid = last_tool_text
+                        .split("spill_id=\"")
+                        .nth(1)
+                        .and_then(|r| r.split('"').next())
+                        .unwrap_or("")
+                        .to_string();
+                    assert!(!sid.is_empty(), "expected spill_id in: {}", last_tool_text);
+                    *self.spill_id_holder.lock().await = Some(sid.clone());
+                    ToolCall {
+                        id: "ssh_3_read_spill".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "read_spilled_output".into(),
+                            arguments: serde_json::json!({
+                                "spill_id": sid,
+                                "start_line": 40,
+                                "max_lines": 5
+                            })
+                            .to_string(),
+                        },
+                    }
+                }
+                3 => {
+                    *self.saw_middle_line.lock().await = last_tool_text.contains("line_042:");
+                    // Second readonly command on same host should auto-approve via session scope!
+                    ToolCall {
+                        id: "ssh_4_df".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "ssh_exec".into(),
+                            arguments: r#"{"host_id":"nas_main","command":"df -h","purpose":"检查磁盘容量"}"#.into(),
+                        },
+                    }
+                }
+                4 => {
+                    assert!(last_tool_text.contains("ssh_ok:nas_main:df -h"));
+                    // Write command must NOT reuse ssh_readonly scope -> requires separate approval
+                    ToolCall {
+                        id: "ssh_5_write".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "ssh_exec".into(),
+                            arguments: r#"{"host_id":"nas_main","command":"systemctl restart nginx","purpose":"重启 nginx 服务"}"#.into(),
+                        },
+                    }
+                }
+                5 => {
+                    *self.saw_write_approved_output.lock().await =
+                        last_tool_text.contains("ssh_ok:nas_main:systemctl restart nginx");
+                    // Destructive command must be blocked by PolicyDecision::Deny
+                    ToolCall {
+                        id: "ssh_6_evil".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "ssh_exec".into(),
+                            arguments: r#"{"host_id":"nas_main","command":"zpool destroy tank","purpose":"test block"}"#.into(),
+                        },
+                    }
+                }
+                _ => {
+                    *self.saw_destructive_blocked.lock().await =
+                        last_tool_text.contains("BLOCKED by safety policy");
+                    ToolCall {
+                        id: "ssh_7_done".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "done".into(),
+                            arguments: r#"{"summary":"SSH 协同与审计验证通过"}"#.into(),
+                        },
+                    }
+                }
+            };
+
+            Ok(ModelResponse {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![tc],
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!("mh_m2_ssh_agent_{}", Uuid::new_v4()));
+    let store = TrajectoryStore::new(&tmp);
+    let ssh_store = SshHostStore::with_transport(tmp.join("ssh_hosts"), Arc::new(AgentMockSshTransport));
+    ssh_store
+        .upsert_host(SshHostConfig {
+            id: "nas_main".into(),
+            name: "Home NAS".into(),
+            host: "192.168.1.50".into(),
+            port: 22,
+            user: "admin".into(),
+            identity_file: "/data/local/tmp/id_ed25519".into(),
+            verify_host_key: true,
+            known_hosts_file: String::new(),
+            group: "nas".into(),
+            enabled: true,
+            tags: vec!["docker".into()],
+            timeout_secs: 20,
+            description: "Synology NAS".into(),
+        })
+        .await
+        .unwrap();
+
+    let approvals = Arc::new(ApprovalBroker::new());
+    let (tx, mut rx) = broadcast::channel::<TimestampedEvent>(128);
+    let saw_middle_line = Arc::new(Mutex::new(false));
+    let saw_write_approved_output = Arc::new(Mutex::new(false));
+    let saw_destructive_blocked = Arc::new(Mutex::new(false));
+
+    let appr_handler = approvals.clone();
+    let seen_scopes = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let seen_scopes_c = seen_scopes.clone();
+    let driver = tokio::spawn(async move {
+        while let Ok(ev) = rx.recv().await {
+            if let HarnessEvent::ApprovalRequested {
+                request_id,
+                scope_key,
+                ..
+            } = ev.event
+            {
+                seen_scopes_c.lock().await.push(scope_key.clone());
+                let allow_scope = scope_key.is_some();
+                let _ = appr_handler
+                    .resolve(
+                        &request_id,
+                        ApprovalOutcome {
+                            approved: true,
+                            note: None,
+                            allow_session_scope: allow_scope,
+                        },
+                    )
+                    .await;
+            }
+        }
+    });
+
+    let runner = AgentRunner::new(
+        AgentConfig {
+            profile: HarnessProfile::Assistant,
+            observe_mode: ObserveMode::Lazy,
+            max_inline_tool_chars: 700,
+            settle_delay_ms: 0,
+            ..Default::default()
+        },
+        Arc::new(CountingObserveDevice {
+            observe_calls: Arc::new(AtomicUsize::new(0)),
+            action_calls: Arc::new(AtomicUsize::new(0)),
+            vdisplay_calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        Arc::new(SshScenarioModel {
+            step: AtomicUsize::new(0),
+            spill_id_holder: Arc::new(Mutex::new(None)),
+            saw_middle_line: saw_middle_line.clone(),
+            saw_write_approved_output: saw_write_approved_output.clone(),
+            saw_destructive_blocked: saw_destructive_blocked.clone(),
+        }),
+        Arc::new(PolicyEngine::new(PolicyConfig::default())),
+        store,
+        approvals,
+        tx,
+    )
+    .with_ssh_hosts(ssh_store);
+
+    let res = runner
+        .run("检查 NAS 日志并重启 nginx", CancellationToken::new())
+        .await
+        .unwrap();
+    driver.abort();
+
+    assert_eq!(res.status, SessionStatus::Completed);
+    assert!(*saw_middle_line.lock().await);
+    assert!(*saw_write_approved_output.lock().await);
+    assert!(*saw_destructive_blocked.lock().await);
+
+    // Exactly 2 approvals requested:
+    // 1) journalctl -> Some("ssh_readonly:nas_main"), which auto-allowed subsequent `df -h`
+    // 2) systemctl restart nginx -> None (must confirm per-call; zpool destroy was hard-denied)
+    let scopes = seen_scopes.lock().await.clone();
+    assert_eq!(
+        scopes,
+        vec![Some("ssh_readonly:nas_main".to_string()), None]
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

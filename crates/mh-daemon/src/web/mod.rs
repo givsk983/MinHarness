@@ -1,5 +1,7 @@
 mod routes_ai;
+mod routes_channels;
 mod routes_device;
+mod routes_remote;
 mod routes_scheduler;
 mod routes_workspace;
 mod state;
@@ -176,15 +178,65 @@ pub fn router(state: Arc<WebState>) -> Router {
         )
         .route(
             "/api/mcp/clients",
-            get(routes_ai::list_mcp_clients_handler).post(routes_ai::save_mcp_client_handler),
+            get(routes_remote::list_mcp_clients_handler)
+                .post(routes_remote::save_mcp_client_handler),
+        )
+        .route(
+            "/api/mcp/clients/probe-all",
+            post(routes_remote::probe_all_mcp_clients_handler),
         )
         .route(
             "/api/mcp/clients/:id",
-            delete(routes_ai::delete_mcp_client_handler),
+            delete(routes_remote::delete_mcp_client_handler),
         )
         .route(
             "/api/mcp/clients/:id/probe",
-            post(routes_ai::probe_mcp_client_handler),
+            post(routes_remote::probe_mcp_client_handler),
+        )
+        .route(
+            "/api/ssh/hosts",
+            get(routes_remote::list_ssh_hosts_handler).post(routes_remote::save_ssh_host_handler),
+        )
+        .route(
+            "/api/ssh/hosts/probe-all",
+            post(routes_remote::probe_all_ssh_hosts_handler),
+        )
+        .route(
+            "/api/ssh/hosts/:id",
+            delete(routes_remote::delete_ssh_host_handler),
+        )
+        .route(
+            "/api/ssh/hosts/:id/probe",
+            post(routes_remote::probe_ssh_host_handler),
+        )
+        // Remote messaging channels (Telegram / Feishu / Matrix / Webhook)
+        .route(
+            "/api/channels",
+            get(routes_channels::list_channels_handler).post(routes_channels::save_channel_handler),
+        )
+        .route(
+            "/api/channels/bindings",
+            get(routes_channels::list_bindings_handler),
+        )
+        .route(
+            "/api/channels/:id",
+            delete(routes_channels::delete_channel_handler),
+        )
+        .route(
+            "/api/channels/:id/start",
+            post(routes_channels::start_channel_handler),
+        )
+        .route(
+            "/api/channels/:id/stop",
+            post(routes_channels::stop_channel_handler),
+        )
+        .route(
+            "/api/channels/:id/test",
+            post(routes_channels::test_channel_handler),
+        )
+        .route(
+            "/api/channels/:id/bindings/:chat_id",
+            delete(routes_channels::clear_binding_handler),
         )
         // Task execution, SSE, WS, approvals & trajectories
         .route("/api/events", get(tasks::sse_handler))
@@ -234,6 +286,14 @@ pub fn router(state: Arc<WebState>) -> Router {
     Router::new()
         .route("/", get(index_handler))
         .route("/api/health", get(health_handler))
+        .route(
+            "/api/channels/webhook/inbound",
+            post(routes_channels::webhook_inbound_default_handler),
+        )
+        .route(
+            "/api/channels/webhook/:id/inbound",
+            post(routes_channels::webhook_inbound_by_id_handler),
+        )
         .merge(protected)
         .with_state(state)
 }

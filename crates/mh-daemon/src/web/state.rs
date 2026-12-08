@@ -3,7 +3,8 @@ use chrono::{DateTime, Utc};
 use mh_android::{DeviceBackend, KillSwitchHub};
 use mh_core::{
     events::TimestampedEvent, ApprovalBroker, DeviceResourceLocks, JobManager, McpClientStore,
-    McpHttpTransport, MemoryStore, ModelFactory, SkillStore, TrajectoryStore,
+    McpHttpTransport, MemoryStore, ModelFactory, SkillStore, SshHostStore, SshTransport,
+    TrajectoryStore,
 };
 use mh_model::build_provider;
 use std::collections::HashMap;
@@ -50,6 +51,8 @@ pub struct WebState {
     pub memory: MemoryStore,
     pub jobs: Arc<JobManager>,
     pub mcp_clients: McpClientStore,
+    pub ssh_hosts: SshHostStore,
+    pub channels: Arc<crate::channels::ChannelManager>,
     pub scheduler: mh_scheduler::SchedulerStore,
     pub scheduler_notify: Arc<tokio::sync::Notify>,
     pub sentinel_eval: Arc<mh_scheduler::SentinelEvaluator>,
@@ -99,7 +102,7 @@ impl WebState {
         store: TrajectoryStore,
         skills: SkillStore,
     ) -> Arc<Self> {
-        Self::new_with_transport(cfg, config_path, auth_token, device, store, skills, None)
+        Self::new_with_transports(cfg, config_path, auth_token, device, store, skills, None, None)
     }
 
     #[cfg(test)]
@@ -112,7 +115,7 @@ impl WebState {
         skills: SkillStore,
         mcp_transport: Arc<dyn McpHttpTransport>,
     ) -> Arc<Self> {
-        Self::new_with_transport(
+        Self::new_with_transports(
             cfg,
             config_path,
             auth_token,
@@ -120,10 +123,12 @@ impl WebState {
             store,
             skills,
             Some(mcp_transport),
+            None,
         )
     }
 
-    fn new_with_transport(
+    #[cfg(test)]
+    pub fn with_transports(
         cfg: AppConfig,
         config_path: PathBuf,
         auth_token: String,
@@ -131,6 +136,30 @@ impl WebState {
         store: TrajectoryStore,
         skills: SkillStore,
         mcp_transport: Option<Arc<dyn McpHttpTransport>>,
+        ssh_transport: Option<Arc<dyn SshTransport>>,
+    ) -> Arc<Self> {
+        Self::new_with_transports(
+            cfg,
+            config_path,
+            auth_token,
+            device,
+            store,
+            skills,
+            mcp_transport,
+            ssh_transport,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_transports(
+        cfg: AppConfig,
+        config_path: PathBuf,
+        auth_token: String,
+        device: Arc<dyn DeviceBackend>,
+        store: TrajectoryStore,
+        skills: SkillStore,
+        mcp_transport: Option<Arc<dyn McpHttpTransport>>,
+        ssh_transport: Option<Arc<dyn SshTransport>>,
     ) -> Arc<Self> {
         let killswitch = KillSwitchHub::start(cfg.policy.enable_volume_killswitch);
         let (events_tx, _) = broadcast::channel(512);
@@ -148,6 +177,14 @@ impl WebState {
             Some(transport) => McpClientStore::with_transport(mcp_dir, transport),
             None => McpClientStore::new(mcp_dir),
         };
+        let ssh_dir = store.root_dir().join("ssh_hosts");
+        let ssh_hosts = match ssh_transport {
+            Some(transport) => SshHostStore::with_transport(ssh_dir, transport),
+            None => SshHostStore::new(ssh_dir),
+        };
+        let channels = Arc::new(crate::channels::ChannelManager::new(
+            store.root_dir().join("channels"),
+        ));
         let scheduler = mh_scheduler::SchedulerStore::new(store.root_dir().join("scheduler.db"));
         let scheduler_notify = Arc::new(tokio::sync::Notify::new());
         let sentinel_eval = Arc::new(mh_scheduler::SentinelEvaluator::new());
@@ -161,6 +198,8 @@ impl WebState {
             memory,
             jobs: Arc::new(JobManager::new()),
             mcp_clients,
+            ssh_hosts,
+            channels,
             scheduler,
             scheduler_notify,
             sentinel_eval,
@@ -176,6 +215,79 @@ impl WebState {
             running_tasks: RwLock::new(HashMap::new()),
             resource_locks: DeviceResourceLocks::default(),
         })
+    }
+
+    pub(crate) async fn running_tasks_count(&self) -> usize {
+        self.running_tasks.read().await.len()
+    }
+
+    pub(crate) async fn is_session_running(&self, session_id: &str) -> bool {
+        self.running_tasks.read().await.contains_key(session_id)
+    }
+
+    pub(crate) async fn running_session_info(
+        &self,
+        session_id: &str,
+    ) -> Option<(String, DateTime<Utc>, bool)> {
+        self.running_tasks
+            .read()
+            .await
+            .get(session_id)
+            .map(|t| (t.task.clone(), t.started_at, t.virtual_display))
+    }
+
+    pub(crate) async fn steer_running_task(
+        &self,
+        session_id: &str,
+        text: String,
+    ) -> Result<(), String> {
+        let guard = self.running_tasks.read().await;
+        let Some(task) = guard.get(session_id) else {
+            return Err("session is not running".to_string());
+        };
+        task.steer_tx
+            .send(text)
+            .map_err(|_| "task steer channel closed".to_string())
+    }
+
+    pub(crate) async fn stop_running_task(&self, session_id: Option<&str>) -> Vec<String> {
+        let mut stopped = Vec::new();
+        let guard = self.running_tasks.read().await;
+        if let Some(sid) = session_id {
+            if let Some(task) = guard.get(sid) {
+                task.cancel.cancel();
+                stopped.push(sid.to_string());
+            }
+        } else {
+            for (sid, task) in guard.iter() {
+                task.cancel.cancel();
+                stopped.push(sid.clone());
+            }
+        }
+        stopped
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn insert_test_active_task(
+        &self,
+        session_id: &str,
+        task: &str,
+        cancel: CancellationToken,
+        steer_tx: mpsc::UnboundedSender<String>,
+    ) {
+        self.running_tasks.write().await.insert(
+            session_id.to_string(),
+            ActiveTask {
+                session_id: session_id.to_string(),
+                task: task.to_string(),
+                cancel,
+                steer_tx,
+                started_at: Utc::now(),
+                virtual_display: false,
+                exclusive_gui: false,
+                gui_lane: GuiLane::None,
+            },
+        );
     }
 
     pub(super) async fn persist_config(&self, cfg: &AppConfig) -> Result<(), String> {

@@ -1,6 +1,9 @@
 use super::dispatch::{TurnDispatchCtx, TurnDispatchOutcome};
 use super::observe::{strip_images_for_checkpoint, wrap_screen_observation};
 use super::prompt::build_system_prompt;
+use super::router::{
+    has_pending_user_image, prepare_messages_for_model, ModelRole, ModelRouter, StepRoutingInput,
+};
 use super::{
     model_likely_supports_vision, AgentRunResult, AgentRunner, ObserveMode, RunOptions,
     TaskAttachment,
@@ -18,7 +21,7 @@ use anyhow::Result;
 use chrono::Utc;
 use mh_android::{ActionCard, DisplayTarget, UiSnapshot};
 use mh_model::{sanitize_tool_call_history, ChatMessage, ContentPart, DeltaSink, ImageUrlPart, MessageContent, RetrySink};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -64,6 +67,7 @@ impl AgentRunner {
         let memory_active = self.cfg.enable_memory && self.memory.is_some();
         let subagent_enabled = self.cfg.subagent_depth < MAX_SUBAGENT_DEPTH;
         let mcp_clients_enabled = self.mcp_clients.is_some();
+        let ssh_hosts_enabled = self.ssh_hosts.is_some();
         let effective_max_prompt_tokens = opts
             .max_prompt_tokens
             .filter(|&v| v > 0)
@@ -72,6 +76,7 @@ impl AgentRunner {
             .approval_timeout_secs
             .unwrap_or(self.cfg.approval_timeout_secs);
 
+        let vision_enabled = self.cfg.enable_vision || !self.cfg.vision_model.trim().is_empty();
         let (session_id, mut meta, mut messages, step_offset, effective_profile) =
             if let Some((mut prev_meta, mut prev_state)) = existing {
                 // Strip old reasoning_content from previous turns (DeepSeek multi-turn protocol)
@@ -134,6 +139,8 @@ impl AgentRunner {
                     profile: eff_profile,
                     parent_session_id: None,
                     forked_from_step: None,
+                    role_call_counts: BTreeMap::new(),
+                    model_call_counts: BTreeMap::new(),
                 };
                 self.store.init_session(&m).await?;
                 self.emit(
@@ -148,12 +155,13 @@ impl AgentRunner {
                 let sys_prompt = build_system_prompt(
                     eff_profile,
                     self.cfg.include_shell_tool,
-                    self.cfg.enable_vision,
+                    vision_enabled,
                     self.cfg.enable_dev_tools,
                     memory_active,
                     spill_enabled,
                     subagent_enabled,
                     mcp_clients_enabled,
+                    ssh_hosts_enabled,
                     &catalog,
                 );
                 (
@@ -175,6 +183,7 @@ impl AgentRunner {
             enable_spill: spill_enabled,
             enable_subagent: subagent_enabled,
             enable_mcp_clients: mcp_clients_enabled,
+            enable_ssh_hosts: ssh_hosts_enabled,
         });
         let mut activated_skill_ids: HashSet<String> = HashSet::new();
         let spill_store = SpillStore::new(self.store.root_dir());
@@ -348,6 +357,19 @@ impl AgentRunner {
         let mut total_steps: u32 = step_offset;
         let mut local_step: u32 = 0;
         let mut last_checkpointed_step: u32 = step_offset;
+        let mut router = ModelRouter::new(
+            &self.cfg.planner_model,
+            &self.cfg.executor_model,
+            &self.cfg.vision_model,
+            self.model.model_name(),
+        );
+        let mut assistant_origins: HashMap<usize, String> = HashMap::new();
+        let mut consecutive_action_errors: u32 = 0;
+        let mut last_effective_stuck: u32 = 0;
+        let mut last_step_was_complex_tool: bool = false;
+        let mut pending_visual_fallback: bool = false;
+        let mut steps_since_planner: u32 = 0;
+        let mut user_steered_since_last_step: bool = false;
 
         'agent_loop: loop {
             if self.cfg.max_steps > 0 && local_step >= self.cfg.max_steps {
@@ -393,6 +415,7 @@ impl AgentRunner {
                 )
                 .await
                 {
+                    assistant_origins.clear();
                     self.emit(
                         &session_id,
                         HarnessEvent::ContextCompacted {
@@ -408,7 +431,9 @@ impl AgentRunner {
             }
 
             // Drain any pending mid-run steering messages before invoking the LLM
-            drain_steer_messages(self, &session_id, step, &mut steer_rx, &mut messages).await;
+            if drain_steer_messages(self, &session_id, step, &mut steer_rx, &mut messages).await {
+                user_steered_since_last_step = true;
+            }
 
             let t_model = Instant::now();
             let delta_sink: Option<DeltaSink> = if self.cfg.enable_streaming {
@@ -446,23 +471,33 @@ impl AgentRunner {
                 })
             };
 
-            let has_images = messages_have_images(&messages);
-            let vision_spec = self.cfg.vision_model.trim();
-            let prefer_vision_fallback = has_images
-                && !vision_spec.is_empty()
-                && !model_likely_supports_vision(self.model.model_name());
-            let routed_vision = if prefer_vision_fallback {
-                self.model_factory
-                    .as_ref()
-                    .and_then(|f| f(vision_spec).ok())
-            } else {
-                None
-            };
-            let active_model = routed_vision.as_ref().unwrap_or(&self.model);
+            let has_pending_image = has_pending_user_image(&messages);
+            let decision = router.decide(&StepRoutingInput {
+                local_step,
+                has_pending_image,
+                is_visual_fallback: pending_visual_fallback,
+                effective_stuck: last_effective_stuck,
+                stuck_threshold: self.cfg.stuck_threshold,
+                consecutive_action_errors,
+                user_steered_since_last_step,
+                last_step_was_complex_tool,
+                steps_since_planner,
+            });
+            let (mut active_model, mut actual_role, mut actual_reason) =
+                router.resolve_provider(&decision, &self.model, self.model_factory.as_ref());
+
+            let target_supports_vision = actual_role == ModelRole::Vision
+                || model_likely_supports_vision(active_model.model_name());
+            let prepared_messages = prepare_messages_for_model(
+                &messages,
+                &assistant_origins,
+                active_model.model_name(),
+                target_supports_vision,
+            );
 
             let mut model_result = active_model
                 .chat_stream(
-                    &messages,
+                    &prepared_messages,
                     &tools,
                     delta_sink.as_ref(),
                     Some(&retry_sink),
@@ -472,23 +507,30 @@ impl AgentRunner {
 
             if model_result.is_err()
                 && !cancel.is_cancelled()
-                && has_images
-                && routed_vision.is_none()
-                && !vision_spec.is_empty()
+                && has_pending_image
+                && actual_role != ModelRole::Vision
+                && !self.cfg.vision_model.trim().is_empty()
             {
-                if let Some(fallback_prov) = self
-                    .model_factory
-                    .as_ref()
-                    .and_then(|f| f(vision_spec).ok())
+                if let Some(fallback_prov) =
+                    router.resolve_vision_fallback(self.model_factory.as_ref())
                 {
                     warn!(
-                        primary = %self.model.model_name(),
+                        primary = %active_model.model_name(),
                         vision_model = %fallback_prov.model_name(),
-                        "primary model failed on multimodal turn; retrying with configured vision_model"
+                        "active model failed on multimodal turn; retrying with configured vision_model"
                     );
-                    model_result = fallback_prov
+                    let fallback_messages = prepare_messages_for_model(
+                        &messages,
+                        &assistant_origins,
+                        fallback_prov.model_name(),
+                        true,
+                    );
+                    active_model = fallback_prov;
+                    actual_role = ModelRole::Vision;
+                    actual_reason = "vision_runtime_fallback";
+                    model_result = active_model
                         .chat_stream(
-                            &messages,
+                            &fallback_messages,
                             &tools,
                             delta_sink.as_ref(),
                             Some(&retry_sink),
@@ -520,12 +562,21 @@ impl AgentRunner {
                 }
             };
             let latency_ms = t_model.elapsed().as_millis() as u64;
+            let actual_model_name = active_model.model_name().to_string();
 
             meta.total_prompt_tokens += resp.usage.prompt_tokens;
             meta.total_cache_hit_tokens += resp.usage.prompt_cache_hit_tokens;
             meta.total_completion_tokens += resp.usage.completion_tokens;
             meta.total_steps = total_steps;
             meta.updated_at = Utc::now();
+            *meta
+                .role_call_counts
+                .entry(actual_role.as_str().to_string())
+                .or_insert(0) += 1;
+            *meta
+                .model_call_counts
+                .entry(actual_model_name.clone())
+                .or_insert(0) += 1;
             let _ = self.store.write_meta(&meta).await;
 
             self.emit(
@@ -537,6 +588,9 @@ impl AgentRunner {
                     tool_calls: resp.tool_calls.clone(),
                     usage: resp.usage.clone(),
                     latency_ms,
+                    model: Some(actual_model_name.clone()),
+                    model_role: Some(actual_role),
+                    route_reason: Some(actual_reason.to_string()),
                 },
             )
             .await;
@@ -550,6 +604,14 @@ impl AgentRunner {
                     Some(resp.tool_calls.clone())
                 },
             ));
+            assistant_origins.insert(messages.len() - 1, actual_model_name);
+            if actual_role == ModelRole::Planner {
+                steps_since_planner = 0;
+            } else {
+                steps_since_planner = steps_since_planner.saturating_add(1);
+            }
+            user_steered_since_last_step = false;
+            pending_visual_fallback = false;
 
             if resp.tool_calls.is_empty() {
                 if let Some(direct_text) = resp
@@ -585,6 +647,7 @@ impl AgentRunner {
                 last_snap: &mut last_snap,
                 prev_hash: &mut prev_hash,
                 identical_count: &mut identical_count,
+                last_effective_stuck: &mut last_effective_stuck,
                 recent_history: &mut recent_history,
             };
 
@@ -592,7 +655,15 @@ impl AgentRunner {
                 .dispatch_tool_calls(&resp.tool_calls, &mut dispatch_ctx)
                 .await
             {
-                TurnDispatchOutcome::Continue => {}
+                TurnDispatchOutcome::Continue(fb) => {
+                    if fb.had_action_error && !fb.had_action_success {
+                        consecutive_action_errors = consecutive_action_errors.saturating_add(1);
+                    } else {
+                        consecutive_action_errors = 0;
+                    }
+                    last_step_was_complex_tool = fb.had_complex_tool;
+                    pending_visual_fallback = fb.attached_visual_fallback;
+                }
                 TurnDispatchOutcome::Terminate {
                     status,
                     summary,
@@ -606,7 +677,9 @@ impl AgentRunner {
             }
 
             // Inject any mid-run user steering delivered while tools executed
-            drain_steer_messages(self, &session_id, step, &mut steer_rx, &mut messages).await;
+            if drain_steer_messages(self, &session_id, step, &mut steer_rx, &mut messages).await {
+                user_steered_since_last_step = true;
+            }
 
             // Append per-step checkpoint for deterministic session/fork branching.
             let cp_messages = strip_images_for_checkpoint(&sanitize_tool_call_history(&messages));
@@ -748,15 +821,17 @@ async fn drain_steer_messages(
     step: u32,
     steer_rx: &mut Option<mpsc::UnboundedReceiver<String>>,
     messages: &mut Vec<ChatMessage>,
-) {
+) -> bool {
     let Some(rx) = steer_rx.as_mut() else {
-        return;
+        return false;
     };
+    let mut received = false;
     while let Ok(raw) = rx.try_recv() {
         let text = raw.trim().to_string();
         if text.is_empty() {
             continue;
         }
+        received = true;
         runner
             .emit(
                 session_id,
@@ -771,18 +846,7 @@ async fn drain_steer_messages(
             text
         )));
     }
-}
-
-fn messages_have_images(messages: &[ChatMessage]) -> bool {
-    messages.iter().any(|m| {
-        matches!(
-            &m.content,
-            Some(MessageContent::Parts(parts))
-                if parts
-                    .iter()
-                    .any(|p| matches!(p, ContentPart::ImageUrl { .. }))
-        )
-    })
+    received
 }
 
 async fn prepare_turn_attachments(

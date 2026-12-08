@@ -15,7 +15,31 @@ impl AgentRunner {
         holds_display_lock: bool,
         cancel: &CancellationToken,
     ) -> Result<Option<UiSnapshot>> {
-        let want_ss = self.cfg.capture_screenshots
+        self.observe_and_record_with_som(
+            session_id,
+            step,
+            sub_idx,
+            display_target,
+            holds_display_lock,
+            false,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn observe_and_record_with_som(
+        &self,
+        session_id: &str,
+        step: u32,
+        sub_idx: u32,
+        display_target: DisplayTarget,
+        holds_display_lock: bool,
+        use_som: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Option<UiSnapshot>> {
+        let want_ss = use_som
+            || self.cfg.capture_screenshots
             || self.cfg.enable_vision
             || !self.cfg.vision_model.trim().is_empty();
         let _gui_guard = if holds_display_lock {
@@ -28,7 +52,13 @@ impl AgentRunner {
         };
         let mut snap = tokio::select! {
             _ = cancel.cancelled() => return Ok(None),
-            r = self.device.observe_on(display_target, want_ss) => r?,
+            r = async {
+                if use_som {
+                    self.device.observe_som_on(display_target).await
+                } else {
+                    self.device.observe_on(display_target, want_ss).await
+                }
+            } => r?,
         };
         drop(_gui_guard);
         if self
@@ -37,7 +67,7 @@ impl AgentRunner {
         {
             snap = UiSnapshot::privacy_blocked(&snap.foreground_package);
         }
-        let screenshot_file = if self.cfg.capture_screenshots {
+        let screenshot_file = if self.cfg.capture_screenshots && !snap.is_privacy_blocked() {
             if let Some(ref bytes) = snap.screenshot_png {
                 self.store
                     .save_screenshot_ext(

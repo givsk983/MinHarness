@@ -1,6 +1,7 @@
 use crate::apps::AppEntry;
 use crate::backend::{shell_single_quote, DeviceConfig, TransportMode};
-use crate::types::ScreenSize;
+use crate::som::SomMark;
+use crate::types::{ScreenSize, VDisplayFrameResult};
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -247,6 +248,67 @@ impl DeviceBridgeClient {
         Ok(())
     }
 
+    pub async fn virtual_display_screenshot(
+        &self,
+        quality: u8,
+        max_dim: u32,
+        since_seq: Option<u64>,
+    ) -> Result<VDisplayFrameResult> {
+        let v = self
+            .call(
+                json!({
+                    "op": "vdisplay_screenshot",
+                    "quality": quality.clamp(30, 95),
+                    "max_dim": max_dim.clamp(240, 2160),
+                    "since_seq": since_seq.unwrap_or(0)
+                }),
+                2500,
+            )
+            .await?;
+        let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("");
+        let display_id = v.get("display_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let width = v.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let height = v.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let frame_seq = v.get("frame_seq").and_then(|x| x.as_u64()).unwrap_or(0);
+        match state {
+            "inactive" => Ok(VDisplayFrameResult::Inactive),
+            "waiting_frame" => Ok(VDisplayFrameResult::WaitingFrame {
+                display_id,
+                width,
+                height,
+            }),
+            "unchanged" => Ok(VDisplayFrameResult::Unchanged {
+                frame_seq,
+                display_id,
+                width,
+                height,
+            }),
+            "frame" => {
+                let b64 = v
+                    .get("b64")
+                    .and_then(|s| s.as_str())
+                    .ok_or_else(|| anyhow!("missing b64 in vdisplay_screenshot"))?;
+                let mime = v
+                    .get("mime")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("image/jpeg")
+                    .to_string();
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .context("invalid base64 screenshot from bridge")?;
+                Ok(VDisplayFrameResult::Frame {
+                    bytes,
+                    mime,
+                    frame_seq,
+                    display_id,
+                    width,
+                    height,
+                })
+            }
+            other => Err(anyhow!("unexpected vdisplay_screenshot state '{}'", other)),
+        }
+    }
+
     pub async fn dump_ui(&self) -> Result<(String, Option<String>, Option<BridgeDisplayInfo>)> {
         self.dump_ui_on_display(0).await
     }
@@ -304,6 +366,47 @@ impl DeviceBridgeClient {
             .decode(b64)
             .context("invalid base64 screenshot from bridge")?;
         Ok((bytes, mime))
+    }
+
+    pub async fn screenshot_som_on_display(
+        &self,
+        jpeg_quality: u8,
+        display_id: u32,
+        src_screen: ScreenSize,
+        marks: &[SomMark],
+    ) -> Result<(Vec<u8>, String, usize)> {
+        let marks_json: Vec<Value> = marks.iter().map(SomMark::to_bridge_json).collect();
+        let v = self
+            .call(
+                json!({
+                    "op": "screenshot_som",
+                    "quality": jpeg_quality,
+                    "display_id": display_id,
+                    "src_width": src_screen.width,
+                    "src_height": src_screen.height,
+                    "marks": marks_json
+                }),
+                5500,
+            )
+            .await?;
+        let b64 = v
+            .get("b64")
+            .and_then(|s| s.as_str())
+            .ok_or_else(|| anyhow!("missing b64 in screenshot_som"))?;
+        let mime = v
+            .get("mime")
+            .and_then(|s| s.as_str())
+            .unwrap_or("image/jpeg")
+            .to_string();
+        let som_count = v
+            .get("som_count")
+            .and_then(|n| n.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(marks.len());
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .context("invalid base64 SoM screenshot from bridge")?;
+        Ok((bytes, mime, som_count))
     }
 
     pub async fn clip_get(&self) -> Result<String> {

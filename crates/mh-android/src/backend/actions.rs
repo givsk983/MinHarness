@@ -344,7 +344,9 @@ impl ShellDeviceBackend {
             | GuiAction::JobCancel { .. }
             | GuiAction::DelegateSubagent { .. }
             | GuiAction::McpListTools { .. }
-            | GuiAction::McpCallTool { .. } => {
+            | GuiAction::McpCallTool { .. }
+            | GuiAction::SshListHosts { .. }
+            | GuiAction::SshExec { .. } => {
                 Ok("core harness actions are handled by mh-core AgentRunner".to_string())
             }
             GuiAction::DevSdkStatus => {

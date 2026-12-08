@@ -1,3 +1,4 @@
+use crate::agent::ModelRole;
 use chrono::{DateTime, Utc};
 use mh_android::{ActionCard, GuiAction, TodoItem};
 use mh_model::{TokenUsage, ToolCall};
@@ -63,6 +64,12 @@ pub enum HarnessEvent {
         tool_calls: Vec<ToolCall>,
         usage: TokenUsage,
         latency_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_role: Option<ModelRole>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route_reason: Option<String>,
     },
     RetryNotice {
         step: u32,

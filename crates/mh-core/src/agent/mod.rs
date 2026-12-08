@@ -2,8 +2,11 @@ mod dispatch;
 mod loop_core;
 mod observe;
 mod prompt;
+mod router;
 #[cfg(test)]
 mod tests;
+
+pub use router::ModelRole;
 
 use crate::events::{HarnessEvent, SessionStatus, TimestampedEvent};
 use crate::jobs::JobManager;
@@ -11,6 +14,7 @@ use crate::mcp_client::McpClientStore;
 use crate::memory::MemoryStore;
 use crate::profile::HarnessProfile;
 use crate::skills::SkillStore;
+use crate::ssh_hosts::SshHostStore;
 use crate::subagent::ModelFactory;
 use crate::trajectory::TrajectoryStore;
 use crate::web_tools::WebSearchConfig;
@@ -141,6 +145,15 @@ pub struct AgentConfig {
     /// used automatically when images are present and the primary model is text-only or errors on vision.
     #[serde(default)]
     pub vision_model: String,
+    /// Optional slow/high-reasoning planning brain model ID/spec (e.g. `deepseek:deepseek-v4-pro`).
+    #[serde(default)]
+    pub planner_model: String,
+    /// Optional fast/low-latency GUI execution brain model ID/spec (e.g. `deepseek:deepseek-flash`).
+    #[serde(default)]
+    pub executor_model: String,
+    /// Draw Set-of-Mark (SoM) numbered bounding boxes on screenshots during visual inspection/fallback.
+    #[serde(default = "default_true")]
+    pub enable_som_overlay: bool,
     /// Optional timeout (seconds) for interactive HITL approvals (`0` = wait indefinitely; background scheduler jobs set e.g. `90`).
     #[serde(default)]
     pub approval_timeout_secs: u64,
@@ -169,6 +182,9 @@ impl Default for AgentConfig {
             subagent_model: String::new(),
             web_search: WebSearchConfig::default(),
             vision_model: String::new(),
+            planner_model: String::new(),
+            executor_model: String::new(),
+            enable_som_overlay: true,
             approval_timeout_secs: 0,
         }
     }
@@ -349,6 +365,7 @@ pub struct AgentRunner {
     memory: Option<MemoryStore>,
     jobs: Arc<JobManager>,
     mcp_clients: Option<McpClientStore>,
+    ssh_hosts: Option<SshHostStore>,
     scheduler: Option<mh_scheduler::SchedulerStore>,
     scheduler_notify: Option<Arc<tokio::sync::Notify>>,
     model_factory: Option<ModelFactory>,
@@ -377,6 +394,7 @@ impl AgentRunner {
             memory: None,
             jobs: Arc::new(JobManager::new()),
             mcp_clients: None,
+            ssh_hosts: None,
             scheduler: None,
             scheduler_notify: None,
             model_factory: None,
@@ -403,6 +421,11 @@ impl AgentRunner {
 
     pub fn with_mcp_clients(mut self, mcp_clients: McpClientStore) -> Self {
         self.mcp_clients = Some(mcp_clients);
+        self
+    }
+
+    pub fn with_ssh_hosts(mut self, ssh_hosts: SshHostStore) -> Self {
+        self.ssh_hosts = Some(ssh_hosts);
         self
     }
 

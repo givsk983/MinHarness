@@ -7,6 +7,7 @@ pub mod memory;
 pub mod profile;
 pub mod skills;
 pub mod spill;
+pub mod ssh_hosts;
 pub mod subagent;
 pub mod tools;
 pub mod trajectory;
@@ -14,7 +15,7 @@ pub mod web_tools;
 
 pub use agent::{
     model_likely_supports_vision, AgentConfig, AgentRunResult, AgentRunner, ApprovalBroker,
-    ApprovalOutcome, DeviceResourceLocks, ObserveMode, PendingApproval, RunOptions,
+    ApprovalOutcome, DeviceResourceLocks, ModelRole, ObserveMode, PendingApproval, RunOptions,
     TaskAttachment,
 };
 pub use compaction::{
@@ -23,7 +24,10 @@ pub use compaction::{
 };
 pub use events::{HarnessEvent, SessionStatus, TimestampedEvent};
 pub use jobs::{JobManager, JobSnapshot, JobState};
-pub use mcp_client::{McpClientStore, McpHttpTransport, McpRemoteTool, McpServerConfig};
+pub use mcp_client::{
+    effective_group_label, is_tool_allowed, McpClientStore, McpHttpTransport, McpProbeReport,
+    McpRemoteTool, McpServerConfig,
+};
 pub use memory::{
     render_for_turn_preamble, ConsolidationResult, MemoryCategory, MemoryEntry,
     MemoryMaintenanceReport, MemoryStore, SaveMemoryInput,
@@ -34,6 +38,10 @@ pub use skills::{
     SkillLesson, SkillMeta, SkillRevision, SkillStage, SkillStore,
 };
 pub use spill::{SpillStore, SpillSummary};
+pub use ssh_hosts::{
+    build_ssh_args, format_ssh_exec_output, validate_and_normalize_host, SshExecResult,
+    SshHostConfig, SshHostStore, SshProbeReport, SshTransport, SystemSshTransport,
+};
 pub use subagent::{build_child_agent_config, ModelFactory, MAX_SUBAGENT_DEPTH};
 pub use tools::{
     build_gui_tools, build_gui_tools_full, build_gui_tools_with_caps, build_gui_tools_with_dev,

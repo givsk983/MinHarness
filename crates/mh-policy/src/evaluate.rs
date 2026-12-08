@@ -5,7 +5,8 @@ use crate::config::{
 use crate::network::validate_outbound_url;
 use crate::shell_audit::{
     audit_ksu_scripts, audit_persisted_text, audit_pilot_java_source, audit_shell_command,
-    audit_skill_content, clip_chars, is_readonly_shell_command, summarize_shell_fallback,
+    audit_skill_content, audit_ssh_command, clip_chars, has_privilege_escalation,
+    is_readonly_shell_command, summarize_shell_fallback,
 };
 use mh_android::{AndroidKey, GuiAction, UiSnapshot};
 
@@ -95,7 +96,8 @@ impl PolicyEngine {
             | GuiAction::UpdateTodo { .. }
             | GuiAction::JobStatus { .. }
             | GuiAction::SchedulerList
-            | GuiAction::McpListTools { .. } => return PolicyDecision::Allow,
+            | GuiAction::McpListTools { .. }
+            | GuiAction::SshListHosts { .. } => return PolicyDecision::Allow,
             GuiAction::KsuModule { operation, .. } if operation.eq_ignore_ascii_case("list") => {
                 return PolicyDecision::Allow;
             }
@@ -489,6 +491,77 @@ impl PolicyEngine {
                         risk: RiskLevel::Medium,
                     },
                     PolicyMode::FullAuto => PolicyDecision::Allow,
+                };
+            }
+            GuiAction::SshExec {
+                host_id,
+                command,
+                purpose,
+                ..
+            } => {
+                let clean_host = host_id.trim();
+                let clean_cmd = command.trim();
+                if clean_host.is_empty() || clean_cmd.is_empty() {
+                    return PolicyDecision::Deny {
+                        reason: "ssh_exec requires non-empty host_id and command".to_string(),
+                    };
+                }
+                if let Some(reason) = audit_ssh_command(clean_cmd) {
+                    return PolicyDecision::Deny { reason };
+                }
+                if self.cfg.mode == PolicyMode::ObserveOnly {
+                    return PolicyDecision::Deny {
+                        reason: "remote SSH execution is disabled in observe_only mode".to_string(),
+                    };
+                }
+                let readonly = is_readonly_shell_command(clean_cmd);
+                let priv_esc = has_privilege_escalation(clean_cmd);
+                let human_purpose = purpose
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| clip_chars(s, 140))
+                    .unwrap_or_else(|| summarize_shell_fallback(clean_cmd, readonly));
+
+                return match self.cfg.mode {
+                    PolicyMode::ObserveOnly => unreachable!(),
+                    PolicyMode::SafeGui => {
+                        if readonly && !priv_esc {
+                            PolicyDecision::RequireApproval {
+                                reason: format!(
+                                    "【SSH 只读诊断 · {}】{}\n静态检测：远程只读诊断命令，未发现写入或系统变更，可勾选本会话同类放行。",
+                                    clean_host, human_purpose
+                                ),
+                                risk: RiskLevel::Low,
+                            }
+                        } else {
+                            let risk = if priv_esc {
+                                RiskLevel::Critical
+                            } else {
+                                RiskLevel::High
+                            };
+                            PolicyDecision::RequireApproval {
+                                reason: format!(
+                                    "【SSH 变更命令 · {}】{}\n静态检测：远程命令可能写入文件、变更服务或提权，需逐次人工确认。",
+                                    clean_host, human_purpose
+                                ),
+                                risk,
+                            }
+                        }
+                    }
+                    PolicyMode::FullAuto => {
+                        if priv_esc {
+                            PolicyDecision::RequireApproval {
+                                reason: format!(
+                                    "【SSH 提权操作 · {}】{}\n静态检测：远程命令包含 sudo/doas/su 提权，全自动模式下仍需人工确认。",
+                                    clean_host, human_purpose
+                                ),
+                                risk: RiskLevel::Critical,
+                            }
+                        } else {
+                            PolicyDecision::Allow
+                        }
+                    }
                 };
             }
             _ => {}
