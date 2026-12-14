@@ -26,6 +26,8 @@ pub struct TimestampedEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HarnessEvent {
+    /// Fail closed if an event cannot be represented safely.
+    Redacted,
     SessionStarted {
         task: String,
         model: String,
@@ -38,6 +40,11 @@ pub enum HarnessEvent {
     UserSteered {
         step: u32,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steer_id: Option<String>,
+    },
+    SteerUndelivered {
+        steer_id: String,
     },
     StepObserved {
         step: u32,

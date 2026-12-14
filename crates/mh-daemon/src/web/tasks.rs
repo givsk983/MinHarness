@@ -1,4 +1,4 @@
-use super::state::{build_model_factory, ActiveTask, GuiLane, WebState};
+use super::state::{build_model_factory, ActiveTask, GuiLane, SteerError, WebState};
 use axum::{
     body::Bytes,
     extract::{
@@ -76,6 +76,7 @@ pub(super) struct StartTaskReq {
 
 pub(crate) struct StartTaskParams {
     pub task: String,
+    pub new_session_id: Option<String>,
     pub session_id: Option<String>,
     pub provider_id: Option<String>,
     pub model: Option<String>,
@@ -131,6 +132,7 @@ pub(crate) async fn spawn_agent_task(
     let continue_sid = req.session_id.filter(|s| !s.trim().is_empty());
     let effective_sid = continue_sid
         .clone()
+        .or(req.new_session_id)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
     {
@@ -178,6 +180,9 @@ pub(crate) async fn spawn_agent_task(
     let (steer_tx, steer_rx) = mpsc::unbounded_channel();
     let started_at = chrono::Utc::now();
 
+    let session = st.store.prepare_session(effective_sid.clone(), continue_sid.is_some())
+        .await.map_err(|err| (StatusCode::CONFLICT, err.to_string()))?;
+
     let should_bind_killswitch = {
         let mut running = st.running_tasks.write().await;
         if running.contains_key(&effective_sid) {
@@ -211,7 +216,7 @@ pub(crate) async fn spawn_agent_task(
             effective_sid.clone(),
             ActiveTask {
                 session_id: effective_sid.clone(),
-                task: task_text.clone(),
+                task: mh_policy::redact_record_text(&task_text),
                 cancel: cancel.clone(),
                 steer_tx,
                 started_at,
@@ -271,17 +276,31 @@ pub(crate) async fn spawn_agent_task(
         .with_resource_locks(st_clone.resource_locks.clone());
         info!(
             session_id = %sid_for_cleanup,
-            task = %task_text,
             continue_session = ?continue_sid,
             virtual_display = run_opts.virtual_display,
             exclusive_gui = exclusive_gui,
             "starting agent task via api"
         );
-        if let Err(err) = runner
-            .run_with_options_and_steer(&task_text, run_opts, Some(steer_rx), cancel)
+        if runner
+            .run_prepared_with_steer_receipts(session, &task_text, run_opts, steer_rx, cancel)
             .await
+            .is_err()
         {
-            error!(error = %err, session_id = %sid_for_cleanup, "agent task errored");
+            error!(session_id = %sid_for_cleanup, "agent task errored");
+            // Storage itself may be unavailable. Close live subscribers without
+            // writing to a possibly damaged session or exposing raw I/O errors.
+            let _ = st_clone.events_tx.send(mh_core::TrajectoryStore::make_event(
+                &sid_for_cleanup,
+                mh_core::events::HarnessEvent::SessionFinished {
+                    status: mh_core::SessionStatus::Failed,
+                    summary: "会话记录写入失败，请检查存储后再继续".into(),
+                    total_steps: 0,
+                    total_prompt_tokens: 0,
+                    total_cache_hit_tokens: 0,
+                    total_completion_tokens: 0,
+                    action_cards: Vec::new(),
+                },
+            ));
         }
         let next_cancel = {
             let mut map = st_clone.running_tasks.write().await;
@@ -310,6 +329,7 @@ pub(super) async fn start_task_handler(
         &st,
         StartTaskParams {
             task: req.task,
+            new_session_id: None,
             session_id: req.session_id,
             provider_id: req.provider_id,
             model: req.model,
@@ -340,38 +360,36 @@ pub(super) async fn start_task_handler(
     }
 }
 
-#[derive(Deserialize, Default)]
-pub(super) struct StopTaskReq {
-    session_id: Option<String>,
-    #[serde(default)]
-    all: bool,
+// Externally tagged JSON requires exactly one key. Never default to global stop.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StopTaskReq {
+    SessionId(String),
+    All(bool),
 }
 
 pub(super) async fn stop_task_handler(
     State(st): State<Arc<WebState>>,
     body: Bytes,
 ) -> impl IntoResponse {
-    let req: StopTaskReq = if body.is_empty() {
-        StopTaskReq::default()
-    } else {
-        serde_json::from_slice(&body).unwrap_or_default()
-    };
-    let target_sid = req.session_id.filter(|s| !s.trim().is_empty());
-    let mut stopped_ids = Vec::new();
-    {
-        let guard = st.running_tasks.read().await;
-        if let Some(ref sid) = target_sid {
-            if let Some(task) = guard.get(sid) {
-                task.cancel.cancel();
-                stopped_ids.push(sid.clone());
-            }
-        } else {
-            let _ = req.all;
-            for (sid, task) in guard.iter() {
-                task.cancel.cancel();
-                stopped_ids.push(sid.clone());
-            }
+    let target = match serde_json::from_slice::<StopTaskReq>(&body) {
+        Ok(StopTaskReq::SessionId(id)) if !id.is_empty() && id.trim() == id && id != "null" => {
+            Some(id)
         }
+        Ok(StopTaskReq::All(true)) => None,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"ok": false, "error": "expected session_id or all:true"})),
+            );
+        }
+    };
+    let stopped_ids = st.stop_running_task(target.as_deref()).await;
+    if target.is_some() && stopped_ids.is_empty() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"ok": false, "error": "task no longer running"})),
+        );
     }
     (
         StatusCode::OK,
@@ -400,21 +418,21 @@ pub(super) async fn steer_task_handler(
             Json(serde_json::json!({ "ok": false, "error": "steer text cannot be empty" })),
         );
     }
-    let guard = st.running_tasks.read().await;
-    let Some(task) = guard.get(&session_id) else {
-        return (
+    match st.steer_running_task(&session_id, text).await {
+        Ok(queued) => {
+            let result = serde_json::json!({
+                "ok": true, "session_id": session_id, "steer_id": queued.id, "status": "queued"
+            });
+            tokio::spawn(async move { queued.report(&st, &session_id).await });
+            (StatusCode::ACCEPTED, Json(result))
+        }
+        Err(SteerError::NotRunning) => (
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "ok": false, "error": "session is not running" })),
-        );
-    };
-    match task.steer_tx.send(text) {
-        Ok(()) => (
-            StatusCode::ACCEPTED,
-            Json(serde_json::json!({ "ok": true, "session_id": session_id })),
+            Json(serde_json::json!({ "ok": false, "status": "undelivered", "error": "session is not running" })),
         ),
-        Err(_) => (
+        Err(SteerError::Closed) => (
             StatusCode::GONE,
-            Json(serde_json::json!({ "ok": false, "error": "task steer channel closed" })),
+            Json(serde_json::json!({ "ok": false, "status": "undelivered", "error": "task steer channel closed" })),
         ),
     }
 }

@@ -13,6 +13,11 @@ use tokio::sync::{broadcast, Mutex};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod s03;
+mod budget_m4;
+mod storage_m3;
+mod steering_m5;
+
 struct MockDevice {
     screen_idx: AtomicUsize,
     fail_observe: bool,
@@ -1134,7 +1139,7 @@ impl DeviceBackend for VDisplayMockDevice {
         if operation == "use_virtual" {
             self.vdisplay_calls.fetch_add(1, Ordering::SeqCst);
         }
-        Ok(serde_json::json!({ "ok": true }))
+        Ok(serde_json::json!({ "ok": true, "active": true, "display_id": 2 }))
     }
 }
 
@@ -1267,7 +1272,7 @@ impl DeviceBackend for CountingObserveDevice {
         if operation == "use_virtual" {
             self.vdisplay_calls.fetch_add(1, Ordering::SeqCst);
         }
-        Ok(serde_json::json!({ "ok": true }))
+        Ok(serde_json::json!({ "ok": true, "active": true, "display_id": 2 }))
     }
 }
 
@@ -2385,7 +2390,16 @@ fn m3_model_likely_supports_vision_heuristic() {
     assert!(!crate::model_likely_supports_vision(""));
 }
 
+enum DisplaySetup {
+    Ready,
+    Error,
+    Zero,
+    Inactive,
+    Pending(Arc<tokio::sync::Notify>),
+}
+
 struct DualScreenBarrierDevice {
+    setup: Mutex<DisplaySetup>,
     barrier: Arc<tokio::sync::Barrier>,
     observed_targets: Arc<Mutex<Vec<mh_android::DisplayTarget>>>,
     acted_targets: Arc<Mutex<Vec<(mh_android::DisplayTarget, String)>>>,
@@ -2460,9 +2474,21 @@ impl DeviceBackend for DualScreenBarrierDevice {
         _height: Option<u32>,
         _dpi: Option<u32>,
     ) -> Result<mh_android::VirtualDisplayInfo> {
+        // Only the first attempt is faulted. A retry must get the same lock and succeed.
+        let setup = std::mem::replace(&mut *self.setup.lock().await, DisplaySetup::Ready);
+        let (active, display_id) = match setup {
+            DisplaySetup::Ready => (true, 2),
+            DisplaySetup::Error => anyhow::bail!("mock backend failure"),
+            DisplaySetup::Zero => (true, 0),
+            DisplaySetup::Inactive => (false, 2),
+            DisplaySetup::Pending(entered) => {
+                entered.notify_one();
+                std::future::pending().await
+            }
+        };
         Ok(mh_android::VirtualDisplayInfo {
-            active: true,
-            display_id: 2,
+            active,
+            display_id,
             width: 1080,
             height: 2400,
             dpi: 420,
@@ -2516,6 +2542,135 @@ impl ModelProvider for TapThenDoneModel {
 }
 
 #[tokio::test]
+async fn m1_virtual_start_error() {
+    check_virtual_start(DisplaySetup::Error, false).await;
+}
+
+#[tokio::test]
+async fn m1_virtual_start_zero() {
+    check_virtual_start(DisplaySetup::Zero, false).await;
+}
+
+#[tokio::test]
+async fn m1_virtual_start_inactive() {
+    check_virtual_start(DisplaySetup::Inactive, false).await;
+}
+
+#[tokio::test]
+async fn m1_virtual_start_cancel_creating() {
+    check_virtual_start(DisplaySetup::Pending(Arc::default()), false).await;
+}
+
+#[tokio::test]
+async fn m1_virtual_start_cancel_waiting() {
+    check_virtual_start(DisplaySetup::Ready, true).await;
+}
+
+async fn check_virtual_start(setup: DisplaySetup, cancel_waiter: bool) {
+    let tmp = std::env::temp_dir().join(format!("mh_start_{}", Uuid::new_v4()));
+    let store = TrajectoryStore::new(&tmp);
+    let locks = DeviceResourceLocks::default();
+    let cancel = CancellationToken::new();
+    let expected = match &setup {
+        DisplaySetup::Pending(entered) => {
+            let entered = entered.clone();
+            let token = cancel.clone();
+            tokio::spawn(async move {
+                entered.notified().await;
+                token.cancel();
+            });
+            SessionStatus::Cancelled
+        }
+        DisplaySetup::Ready => SessionStatus::Cancelled,
+        _ => SessionStatus::Failed,
+    };
+    let device = Arc::new(DualScreenBarrierDevice {
+        setup: Mutex::new(setup),
+        barrier: Arc::new(tokio::sync::Barrier::new(1)),
+        observed_targets: Arc::default(),
+        acted_targets: Arc::default(),
+    });
+    let model = Arc::new(TapThenDoneModel {
+        step: AtomicUsize::new(0),
+    });
+    let (tx, mut events) = broadcast::channel(32);
+    let runner = AgentRunner::new(
+        AgentConfig {
+            profile: HarnessProfile::Full,
+            settle_delay_ms: 0,
+            capture_screenshots: false,
+            ..Default::default()
+        },
+        device.clone(),
+        model.clone(),
+        Arc::new(PolicyEngine::new(PolicyConfig::default())),
+        store.clone(),
+        Arc::new(ApprovalBroker::new()),
+        tx,
+    )
+    .with_resource_locks(locks.clone());
+    let run = |token| {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            runner.run_with_options(
+                "后台任务",
+                RunOptions {
+                    virtual_display: true,
+                    ..Default::default()
+                },
+                token,
+            ),
+        )
+    };
+    let held = if cancel_waiter {
+        let guard = locks.virtual_display_lock.lock().await;
+        let token = cancel.clone();
+        let mut started = events.resubscribe();
+        tokio::spawn(async move {
+            if let Ok(event) = started.recv().await {
+                assert!(matches!(event.event, HarnessEvent::SessionStarted { .. }));
+                token.cancel();
+            }
+        });
+        Some(guard)
+    } else {
+        None
+    };
+    let result = run(cancel).await.unwrap().unwrap();
+    drop(held);
+    assert_eq!(device.observed_targets.lock().await.as_slice(), &[]);
+    assert!(device.acted_targets.lock().await.is_empty());
+    assert_eq!(model.step.load(Ordering::SeqCst), 0);
+    assert_eq!(result.status, expected);
+    assert!(result.summary.contains("虚拟屏"));
+    assert_eq!(result.total_steps, 0);
+    assert!(matches!(
+        events.try_recv().unwrap().event,
+        HarnessEvent::SessionStarted { .. }
+    ));
+    assert!(matches!(
+        events.try_recv().unwrap().event,
+        HarnessEvent::SessionFinished { status, .. } if status == expected
+    ));
+    assert_eq!(
+        store.read_meta(&result.session_id).await.unwrap().status,
+        expected
+    );
+
+    assert_eq!(
+        run(CancellationToken::new()).await.unwrap().unwrap().status,
+        SessionStatus::Completed
+    );
+    let observations = device.observed_targets.lock().await;
+    assert!(!observations.is_empty());
+    assert!(observations.iter().all(|t| *t == DisplayTarget::Virtual(2)));
+    let actions = device.acted_targets.lock().await;
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].0, DisplayTarget::Virtual(2));
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[tokio::test]
 async fn m1_v06_main_and_virtual_display_true_concurrency() {
     let tmp = std::env::temp_dir().join(format!("mh_m1_v06_dual_{}", Uuid::new_v4()));
     let store = TrajectoryStore::new(&tmp);
@@ -2524,6 +2679,7 @@ async fn m1_v06_main_and_virtual_display_true_concurrency() {
     let observed = Arc::new(Mutex::new(Vec::new()));
     let acted = Arc::new(Mutex::new(Vec::new()));
     let device = Arc::new(DualScreenBarrierDevice {
+        setup: Mutex::new(DisplaySetup::Ready),
         barrier: Arc::new(tokio::sync::Barrier::new(2)),
         observed_targets: observed.clone(),
         acted_targets: acted.clone(),

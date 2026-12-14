@@ -1,0 +1,79 @@
+name: MinHarness checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: 1.99.1
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+      - run: cargo fetch --locked --target x86_64-unknown-linux-gnu
+      - run: cargo test --workspace --locked --offline
+      - run: python3 scripts/upgrade/test.py
+      - run: cargo clippy --workspace --all-targets --locked --offline
+      - name: Report existing formatting debt (M0 had 502 hunks)
+        run: |
+          if ! cargo fmt --all -- --check >fmt.log; then
+            count=$(grep -c '^Diff in ' fmt.log)
+            echo "::warning::rustfmt reports $count differences"
+            cat fmt.log
+            test "$count" -le 577
+          fi
+          rustfmt --edition 2021 --check --config skip_children=true scripts/upgrade/*.rs
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: node scripts/check-web.cjs
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: cargo fetch --locked --target x86_64-unknown-linux-gnu
+      - run: |
+          export MH_TEST_BROWSER="$(command -v google-chrome)"
+          test -x "$MH_TEST_BROWSER"
+          cargo test --offline --locked -p mh-daemon m6_browser_task_controls
+  android:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [dex, arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Select SDK
+        run: |
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+          echo "ANDROID_PLATFORM_JAR=$ANDROID_HOME/platforms/android-36/android.jar" >> "$GITHUB_ENV"
+          echo "ANDROID_BUILD_TOOLS=$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_ENV"
+      - if: matrix.mode == 'dex'
+        run: |
+          ./scripts/build-apk.sh --dex-only
+          cd android-app
+          javac --release 11 -d build/tests src/com/minharness/app/TaskSelection.java tests/TaskSelectionTest.java
+          java -ea -cp build/tests com.minharness.app.TaskSelectionTest
+          javac --release 11 -d build/tests src/com/minharness/app/DaemonProcess.java tests/DaemonProcessTest.java
+          java -ea -cp build/tests com.minharness.app.DaemonProcessTest
+      - if: matrix.mode == 'arm64'
+        run: |
+          sdkmanager 'ndk;27.0.12077973'
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
+          cargo fetch --locked --target aarch64-linux-android
+          ndk="$ANDROID_HOME/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$ndk/aarch64-linux-android35-clang"
+          export AR_aarch64_linux_android="$ndk/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          ./scripts/build-apk.sh --rebuild-rust
+          python3 scripts/verify-apk.py

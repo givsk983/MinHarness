@@ -9,7 +9,6 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
 
 pub struct OpenAiCompatProvider {
     cfg: ModelConfig,
@@ -200,16 +199,6 @@ impl OpenAiCompatProvider {
         cancel: &CancellationToken,
     ) -> std::result::Result<ModelResponse, AttemptError> {
         let req_body = self.build_request(messages, tools, stream);
-
-        debug!(
-            endpoint = %self.endpoint,
-            model = %self.cfg.model,
-            dialect = ?self.dialect,
-            effort = %self.cfg.reasoning_effort,
-            stream,
-            msg_count = messages.len(),
-            "sending chat completion request"
-        );
 
         let mut builder = self.http.post(&self.endpoint).json(&req_body);
         if !self.cfg.api_key.trim().is_empty() {

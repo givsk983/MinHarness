@@ -786,7 +786,7 @@ impl SkillCultivator {
 
         let messages = vec![
             ChatMessage::system(CULTIVATOR_SYSTEM_PROMPT),
-            ChatMessage::user(user_prompt),
+            ChatMessage::user(mh_policy::redact_pii_text(&user_prompt)),
         ];
 
         let resp = model.chat(&messages, &[]).await?;
@@ -890,7 +890,7 @@ impl SkillCultivator {
 
         let messages = vec![
             ChatMessage::system(CULTIVATOR_SYSTEM_PROMPT),
-            ChatMessage::user(user_prompt),
+            ChatMessage::user(mh_policy::redact_pii_text(&user_prompt)),
         ];
 
         let resp = model.chat(&messages, &[]).await?;
@@ -1033,7 +1033,7 @@ fn parse_cultivated_json(raw: &str) -> Result<CultivatedDraft> {
             }
         }
     }
-    warn!(raw = %trimmed.chars().take(300).collect::<String>(), "failed to parse cultivator JSON");
+    warn!("failed to parse cultivator JSON");
     Err(anyhow!(
         "Skill 培养模型未返回合法 JSON 格式，请重试或切换模型"
     ))
@@ -1066,7 +1066,8 @@ fn build_trajectory_digest(
                 step, tool_calls, ..
             } => {
                 for tc in tool_calls {
-                    let args_clip: String = tc.function.arguments.chars().take(240).collect();
+                    let args_clip: String = mh_policy::redact_record_text(&tc.function.arguments)
+                        .chars().take(240).collect();
                     out.push_str(&format!(
                         "- [Step {} Call] {}({})\n",
                         step, tc.function.name, args_clip
@@ -1076,7 +1077,7 @@ fn build_trajectory_digest(
             HarnessEvent::ActionExecuted {
                 step, ok, output, ..
             } => {
-                let out_clip: String = output.chars().take(260).collect();
+                let out_clip: String = mh_policy::redact_record_text(output).chars().take(260).collect();
                 out.push_str(&format!(
                     "- [Step {} Result ok={}] {}\n",
                     step,

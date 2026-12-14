@@ -1,15 +1,23 @@
 use crate::events::{HarnessEvent, SessionStatus, TimestampedEvent};
 use crate::profile::HarnessProfile;
+use crate::privacy::{event_bytes, filter_messages};
 use crate::spill::SpillStore;
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
 use mh_model::{sanitize_tool_call_history, ChatMessage};
+use mh_policy::redact_record_text;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
+
+mod checkpoints;
+mod session;
+pub(crate) use checkpoints::CheckpointWriter;
+pub use session::PreparedSession;
+use session::valid_history;
 
 fn default_turns() -> u32 {
     1
@@ -124,7 +132,10 @@ impl TrajectoryStore {
         fs::create_dir_all(&dir).await?;
         let tmp_path = dir.join("meta.json.tmp");
         let path = dir.join("meta.json");
-        let data = serde_json::to_vec_pretty(meta)?;
+        let mut safe = meta.clone();
+        safe.task = redact_record_text(&meta.task);
+        safe.summary = redact_record_text(&meta.summary);
+        let data = serde_json::to_vec_pretty(&safe)?;
         fs::write(&tmp_path, data)
             .await
             .with_context(|| format!("failed to write {}", tmp_path.display()))?;
@@ -138,8 +149,10 @@ impl TrajectoryStore {
         let bytes = fs::read(&path)
             .await
             .with_context(|| format!("failed to read {}", path.display()))?;
-        serde_json::from_slice(&bytes)
-            .with_context(|| format!("failed to parse {}", path.display()))
+        let meta: SessionMeta = serde_json::from_slice(&bytes)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        anyhow::ensure!(meta.session_id == session_id && meta.turns > 0, "invalid session metadata");
+        Ok(meta)
     }
 
     pub async fn save_conversation_state(&self, state: &ConversationState) -> Result<()> {
@@ -147,7 +160,9 @@ impl TrajectoryStore {
         fs::create_dir_all(&dir).await?;
         let tmp_path = dir.join("state.json.tmp");
         let path = dir.join("state.json");
-        let data = serde_json::to_vec(state)?;
+        let mut safe = state.clone();
+        filter_messages(&mut safe.messages, true);
+        let data = serde_json::to_vec(&safe)?;
         fs::write(&tmp_path, data).await?;
         fs::rename(&tmp_path, &path).await?;
         Ok(())
@@ -166,11 +181,19 @@ impl TrajectoryStore {
         if !ev.event.should_persist() {
             return Ok(());
         }
-        let dir = self.session_dir(&ev.session_id);
+        self.append_event_line(&ev.session_id, event_bytes(ev)?).await
+    }
+
+    /// AgentRunner already filtered this copy for live subscribers.
+    pub(crate) async fn append_filtered_event(&self, ev: &TimestampedEvent) -> Result<()> {
+        self.append_event_line(&ev.session_id, serde_json::to_vec(ev)?).await
+    }
+
+    async fn append_event_line(&self, sid: &str, mut line: Vec<u8>) -> Result<()> {
+        let dir = self.session_dir(sid);
         fs::create_dir_all(&dir).await?;
         let path = dir.join("events.jsonl");
-        let mut line = serde_json::to_string(ev)?;
-        line.push('\n');
+        line.push(b'\n');
 
         let mut file = OpenOptions::new()
             .create(true)
@@ -178,56 +201,9 @@ impl TrajectoryStore {
             .open(&path)
             .await
             .with_context(|| format!("failed to open {}", path.display()))?;
-        file.write_all(line.as_bytes()).await?;
+        file.write_all(&line).await?;
+        file.flush().await?;
         Ok(())
-    }
-
-    pub async fn append_step_checkpoint(
-        &self,
-        session_id: &str,
-        cp: &StepCheckpoint,
-    ) -> Result<()> {
-        let dir = self.session_dir(session_id);
-        fs::create_dir_all(&dir).await?;
-        let path = dir.join("checkpoints.jsonl");
-        let mut line = serde_json::to_string(cp)?;
-        line.push('\n');
-
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .await
-            .with_context(|| format!("failed to open {}", path.display()))?;
-        file.write_all(line.as_bytes()).await?;
-        Ok(())
-    }
-
-    pub async fn load_step_checkpoints(&self, session_id: &str) -> Result<Vec<StepCheckpoint>> {
-        let path = self.session_dir(session_id).join("checkpoints.jsonl");
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let text = fs::read_to_string(&path).await?;
-        let mut out = Vec::new();
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(cp) = serde_json::from_str::<StepCheckpoint>(trimmed) {
-                out.push(cp);
-            }
-        }
-        Ok(out)
-    }
-
-    pub async fn list_checkpoint_steps(&self, session_id: &str) -> Result<Vec<u32>> {
-        let cps = self.load_step_checkpoints(session_id).await?;
-        let mut steps: Vec<u32> = cps.into_iter().map(|c| c.step).collect();
-        steps.sort_unstable();
-        steps.dedup();
-        Ok(steps)
     }
 
     /// Fork an existing trajectory session from a recorded step checkpoint (or latest state),
@@ -237,31 +213,14 @@ impl TrajectoryStore {
         source_session_id: &str,
         at_step: Option<u32>,
     ) -> Result<SessionMeta> {
+        let _source = self.lock_session(source_session_id, false)?;
         let source_meta = self.read_meta(source_session_id).await?;
-        let checkpoints = self.load_step_checkpoints(source_session_id).await?;
-
-        let (resolved_step, turns, raw_messages) = if let Some(target_step) = at_step {
-            let chosen = checkpoints
-                .iter()
-                .rev()
-                .find(|cp| cp.step <= target_step)
-                .ok_or_else(|| {
-                    anyhow!(
-                        "no checkpoint at or before step {} found for session '{}'",
-                        target_step,
-                        source_session_id
-                    )
-                })?;
-            (chosen.step, chosen.turn, chosen.messages.clone())
-        } else if let Ok(state) = self.load_conversation_state(source_session_id).await {
-            (state.total_steps, state.turns, state.messages)
-        } else if let Some(last) = checkpoints.last() {
-            (last.step, last.turn, last.messages.clone())
+        let (resolved_step, turns, raw_messages) = if let Some(step) = at_step {
+            let cp = self.checkpoint_at(source_session_id, step).await?;
+            (cp.step, cp.turn, cp.messages)
         } else {
-            return Err(anyhow!(
-                "session '{}' has neither conversation state nor step checkpoints to fork",
-                source_session_id
-            ));
+            let messages = self.restore(&source_meta).await?;
+            (source_meta.total_steps, source_meta.turns, messages)
         };
 
         let messages = sanitize_tool_call_history(&raw_messages);
@@ -273,7 +232,7 @@ impl TrajectoryStore {
         );
         let new_meta = SessionMeta {
             session_id: new_sid.clone(),
-            task: format!("{} [fork@step {}]", source_meta.task, resolved_step),
+            task: format!("{} [fork@step {}]", redact_record_text(&source_meta.task), resolved_step),
             model: source_meta.model.clone(),
             status: SessionStatus::Completed,
             summary: format!(
@@ -294,6 +253,7 @@ impl TrajectoryStore {
             model_call_counts: BTreeMap::new(),
         };
 
+        let _branch = self.lock_session(&new_sid, true)?;
         self.init_session(&new_meta).await?;
         self.save_conversation_state(&ConversationState {
             session_id: new_sid.clone(),
@@ -306,9 +266,9 @@ impl TrajectoryStore {
         })
         .await?;
 
-        let _ = SpillStore::new(&self.root_dir)
+        SpillStore::new(&self.root_dir)
             .copy_spills_to_session(&source_meta.session_id, &new_sid)
-            .await;
+            .await?;
 
         self.append_event(&Self::make_event(
             &new_sid,
@@ -387,10 +347,7 @@ impl TrajectoryStore {
         if !dir.exists() {
             return Ok(false);
         }
-        fs::remove_dir_all(&dir)
-            .await
-            .with_context(|| format!("failed to delete session dir {}", dir.display()))?;
-        Ok(true)
+        self.remove_locked(session_id, None).await
     }
 
     /// Enforce disk & session-count retention policy (keeps newest sessions first).
@@ -409,14 +366,17 @@ impl TrajectoryStore {
             let dir_size = compute_dir_size(&dir).await;
             let over_count = max_sessions > 0 && idx >= max_sessions;
             let over_bytes = max_total_bytes > 0 && (running_bytes + dir_size > max_total_bytes) && idx > 0;
-            if over_count || over_bytes {
-                if fs::remove_dir_all(&dir).await.is_ok() {
-                    deleted += 1;
-                    freed += dir_size;
-                }
-            } else {
-                running_bytes += dir_size;
+            if (over_count || over_bytes)
+                && matches!(
+                    self.remove_locked(&meta.session_id, Some(meta.updated_at)).await,
+                    Ok(true)
+                )
+            {
+                deleted += 1;
+                freed += dir_size;
+                continue;
             }
+            running_bytes += dir_size;
         }
         Ok((deleted, freed))
     }
@@ -434,7 +394,11 @@ impl TrajectoryStore {
             let meta_path = entry.path().join("meta.json");
             if let Ok(bytes) = fs::read(&meta_path).await {
                 if let Ok(meta) = serde_json::from_slice::<SessionMeta>(&bytes) {
-                    out.push(meta);
+                    if entry.file_name() == meta.session_id.as_str() && !meta.session_id.is_empty()
+                        && sanitize_id(&meta.session_id) == meta.session_id
+                    {
+                        out.push(meta);
+                    }
                 }
             }
         }
@@ -550,11 +514,17 @@ impl TrajectoryStore {
     }
 
     pub fn make_event(session_id: &str, event: HarnessEvent) -> TimestampedEvent {
-        TimestampedEvent {
+        let mut ev = TimestampedEvent {
             ts: Utc::now(),
             session_id: session_id.to_string(),
             event,
-        }
+        };
+        event_bytes(&ev)
+            .and_then(|bytes| serde_json::from_slice(&bytes))
+            .unwrap_or_else(|_| {
+                ev.event = HarnessEvent::Redacted;
+                ev
+            })
     }
 }
 

@@ -86,7 +86,6 @@ done
 D8_JAR="$BUILD_TOOLS/lib/d8.jar"
 APKSIGNER_JAR="$BUILD_TOOLS/lib/apksigner.jar"
 LAMBDA_STUBS="$BUILD_TOOLS/core-lambda-stubs.jar"
-KEYSTORE="$ROOT_DIR/.tools/minharness-debug.keystore"
 CACHE_DIR="$ROOT_DIR/.tools/dev-sdk-cache"
 
 if [[ ! -f "$D8_JAR" || ! -f "$APKSIGNER_JAR" || ! -f "$LAMBDA_STUBS" ]]; then
@@ -659,17 +658,6 @@ if [[ ! -s "$AAPT2_BIN" ]]; then
   exit 1
 fi
 
-if [[ ! -f "$KEYSTORE" ]]; then
-  echo "Generating debug keystore at $KEYSTORE..."
-  "$JAVA_HOME/bin/keytool" -genkeypair -v \
-    -keystore "$KEYSTORE" \
-    -storetype PKCS12 \
-    -storepass android -keypass android \
-    -alias minharness \
-    -keyalg RSA -keysize 2048 -validity 10000 \
-    -dname "CN=MinHarness,OU=Dev,O=MinHarness,L=Local,ST=Local,C=CN" >/dev/null 2>&1
-fi
-
 STAGE_DIR="$ROOT_DIR/dist/mh-sdk-stage"
 DIST_DIR="$ROOT_DIR/dist"
 rm -rf "$STAGE_DIR"
@@ -680,13 +668,20 @@ convert_ecj_to_art_dex "$ECJ_JAR" "$STAGE_DIR/dex/ecj-art.jar"
 convert_jar_to_art_dex "$D8_JAR" "$STAGE_DIR/dex/d8-art.jar" "d8.jar"
 convert_jar_to_art_dex "$APKSIGNER_JAR" "$STAGE_DIR/dex/apksigner-art.jar" "apksigner.jar"
 
-echo "[4/5] Copying aapt2, android.jar, core-lambda-stubs.jar, xposed-api-82.jar, debug.keystore..."
+echo "[4/5] Copying aapt2, android.jar, core-lambda-stubs.jar, xposed-api-82.jar and creating SDK test key..."
 cp "$AAPT2_BIN" "$STAGE_DIR/bin/aapt2"
 chmod 0755 "$STAGE_DIR/bin/aapt2"
 cp "$PLATFORM_JAR" "$STAGE_DIR/lib/android.jar"
 cp "$LAMBDA_STUBS" "$STAGE_DIR/lib/core-lambda-stubs.jar"
 build_xposed_api_stub_jar "$STAGE_DIR/lib/xposed-api-82.jar"
-cp "$KEYSTORE" "$STAGE_DIR/keys/debug.keystore"
+# This test key ships publicly. Generate it only inside the SDK staging directory.
+"$JAVA_HOME/bin/keytool" -genkeypair -v \
+    -keystore "$STAGE_DIR/keys/debug.keystore" \
+    -storetype PKCS12 \
+    -storepass android -keypass android \
+    -alias sdk-test \
+    -keyalg RSA -keysize 2048 -validity 10000 \
+    -dname "CN=Public SDK Test Only,OU=Dev,O=MinHarness,L=Local,ST=Local,C=CN" >/dev/null 2>&1
 chmod 0444 "$STAGE_DIR/dex/"*.jar "$STAGE_DIR/lib/"*.jar
 
 OUT_TGZ="$DIST_DIR/minharness-dev-sdk-arm64.tar.gz"

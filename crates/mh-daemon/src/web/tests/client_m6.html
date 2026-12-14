@@ -1,0 +1,61 @@
+<!doctype html>
+<body><iframe></iframe>
+<script>
+const frame = document.querySelector('iframe');
+const check = (ok, label) => { if (!ok) throw Error(label); };
+async function load() {
+  await new Promise(resolve => {
+    frame.onload = resolve;
+    frame.src = '/?token=' + location.hash.slice(1);
+  });
+  const w = frame.contentWindow;
+  for (let i = 0; i < 50; i++) {
+    await w.fetchStatus();
+    if (w.document.getElementById('live-target').options.length === 3) return w;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw Error('no status ' + w.document.getElementById('run-pill').textContent);
+}
+(async () => {
+  let w = await load();
+  const el = id => w.document.getElementById(id);
+  check(!w.targetId() && el('btn-stop').disabled, 'ambiguous');
+  await w.stopTask();
+  w.chooseTask('b');
+  w = await load();
+  check(w.targetId() === 'b', 'reload ' + sessionStorage.getItem('mh_target'));
+  w.disconnectTasks();
+  check(!w.targetId(), 'disconnect');
+  await w.fetchStatus();
+  check(w.targetId() === 'b', 'reconnect');
+  const delta = session_id => w.onTaskEvent({type:'model_delta', session_id, content_delta:'text'});
+  delta('a');
+  delta('');
+  check(!el('stream-text').textContent, 'foreign event');
+  delta('b');
+  check(el('stream-text').textContent === 'text', 'selected event');
+  await w.replaySession('a');
+  delta('a');
+  delta('b');
+  check(!w.targetId() && !el('stream-text').textContent, 'replay');
+  await w.stopTask();
+  w.switchToLiveView();
+  el('task-input').value = 'only b';
+  await w.steerTask();
+  check(el('control-result').textContent.includes('已排队'), 'queued');
+  w.receipt('b', 'early', '未送达');
+  w.receipt('b', 'early', '已排队');
+  check(el('control-result').textContent.includes('未送达'), 'receipt race');
+  await w.stopTask();
+  w.onTaskEvent({type:'session_finished',session_id:'b',status:'completed'});
+  check(!w.targetId(), 'finish');
+  await w.stopTask();
+  sessionStorage.setItem('mh_target', 'expired');
+  w = await load();
+  check(!w.targetId(), 'expired');
+  w.restoreTasks({running_tasks:[]});
+  w.restoreTasks({running_tasks:[{session_id:'a'}]});
+  check(w.targetId() === 'a', 'single');
+  document.body.textContent = 'PASS';
+})().catch(e => document.body.textContent = 'FAIL ' + e.stack);
+</script>

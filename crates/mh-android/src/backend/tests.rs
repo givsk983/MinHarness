@@ -364,3 +364,32 @@ use tokio::time::sleep;
         assert_eq!(ShellDeviceBackend::input_prefix_for(0), "input");
         assert_eq!(ShellDeviceBackend::input_prefix_for(7), "input -d 7");
     }
+
+    #[test]
+    fn m7_secondary_launcher_does_not_mask_main_foreground() {
+        let dump = "Display #4 (activities from top to bottom):\n  topResumedActivity=ActivityRecord{a u0 com.vendor.launcher/.Secondary t2}\nDisplay #0 (activities from top to bottom):\n  topResumedActivity=ActivityRecord{b u0 com.example.main/.Activity t1}\n  ResumedActivity: ActivityRecord{a u0 com.vendor.launcher/.Secondary t2}";
+        let (pkg, _) = parse_foreground(dump, "");
+        assert_eq!(pkg, "com.example.main");
+        assert!(super::actions::check_vdisplay_foreground_collision(
+            4,
+            &pkg,
+            Some("com.example.main")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn m7_foreground_respects_exact_display_and_missing_sections() {
+        let activities = "Display #40:\n topResumedActivity= a.b/.X\nDisplay #4:\n topResumedActivity= c.d/.Y\nDisplay #0:\n ResumedActivity: a.b/.X";
+        let windows = "Display: mDisplayId=4\n mFocusedApp= e.f/.Y\nDisplay: mDisplayId=0\n mFocusedApp= g.h/.Z";
+        assert_eq!(super::shell::foreground_on(4, activities, windows).0, "c.d");
+        assert_eq!(
+            super::shell::foreground_on(3, activities, windows).0,
+            "unknown"
+        );
+        assert_eq!(parse_foreground(activities, windows).0, "g.h");
+        assert_eq!(
+            super::shell::foreground_on(4, "topResumedActivity= a.b/.X", "").0,
+            "unknown"
+        );
+    }

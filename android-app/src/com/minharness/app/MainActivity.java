@@ -135,7 +135,7 @@ public class MainActivity extends Activity {
     private boolean activeTurnHasEvents = false;
     private volatile boolean initialBootDone = false;
     private volatile boolean taskLaunchInFlight = false;
-    private volatile String pendingLaunchTask = null;
+    private final TaskControls controls = new TaskControls(io, () -> io.execute(this::syncDaemonState), this::toast);
     private boolean sseListenerRegistered = false;
     private boolean daemonAlive = false;
     private boolean taskRunning = false;
@@ -146,6 +146,10 @@ public class MainActivity extends Activity {
             if (connected) {
                 io.execute(MainActivity.this::syncDaemonState);
             } else {
+                runOnUiThread(() -> {
+                    controls.selection.disconnect();
+                    controls.draw();
+                });
                 updateEngineStatus(false, "正在重连本机引擎…");
             }
         }
@@ -182,6 +186,7 @@ public class MainActivity extends Activity {
             currentThinking = savedInstanceState.getString("currentThinking", currentThinking);
             currentMode = savedInstanceState.getString("currentMode", currentMode);
             activeSessionId = savedInstanceState.getString("activeSessionId", null);
+            if (activeSessionId != null) controls.selection.prefer(activeSessionId);
         }
         drawerWidthPx = Theme.dp(this, 296);
         buildUi();
@@ -194,7 +199,9 @@ public class MainActivity extends Activity {
         bootDaemonAndConnect();
         if (savedInstanceState != null && activeSessionId != null && !activeSessionId.isEmpty()) {
             final String restoreSid = activeSessionId;
-            chatScroll.postDelayed(() -> replaySessionInChat(restoreSid), 350);
+            chatScroll.postDelayed(() -> {
+                if (!taskRunning && restoreSid.equals(activeSessionId)) replaySessionInChat(restoreSid);
+            }, 350);
         }
         handleIncomingIntent(getIntent());
     }
@@ -326,6 +333,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        controls.close();
         FloatingControlService.removePreviewStateListener(previewStateListener);
         if (sseListenerRegistered) {
             HarnessEventHub.removeListener(sseListener);
@@ -548,6 +556,18 @@ public class MainActivity extends Activity {
         });
 
         mainCol.addView(buildTopBar());
+        mainCol.addView(controls.build(this, false, id -> {
+            if (taskLaunchInFlight) return;
+            controls.selection.prefer(id);
+            controls.draw();
+            activeSessionId = id;
+            activeTurn = null;
+            chatContainer.removeAllViews();
+            appliedEventKeys.clear();
+            setTaskRunning(true);
+            activeTurnHasEvents = false;
+            io.execute(this::syncDaemonState);
+        }));
 
         kvmActiveBanner = buildKvmActiveBanner();
         mainCol.addView(kvmActiveBanner);
@@ -586,8 +606,8 @@ public class MainActivity extends Activity {
             @Override public void onOpenModelMode() { openModelModeSheet(); }
             @Override public void onToggleVirtualDisplayPreview() { toggleVirtualDisplayPreview(); }
             @Override public void onSendText(String text) { sendTask(text); }
-            @Override public void onSteerText(String text) { steerCurrentTask(text); }
-            @Override public void onStopTask() { stopCurrentTask(); }
+            @Override public boolean onSteerText(String text) { return controls.steer(text); }
+            @Override public void onStopTask() { controls.stop(); }
         });
         mainCol.addView(composer.getView());
 
@@ -976,11 +996,12 @@ public class MainActivity extends Activity {
             toast("任务正在运行，请先点停止");
             return;
         }
+        controls.selection.prefer(null);
+        controls.draw();
         activeSessionId = null;
         activeTurn = null;
         lastPausedTurn = null;
         activeTurnHasEvents = false;
-        pendingLaunchTask = null;
         appliedEventKeys.clear();
         chatContainer.removeAllViews();
         recycleTrackedBitmaps();
@@ -1065,6 +1086,7 @@ public class MainActivity extends Activity {
     }
 
     private void syncDaemonState() {
+        long ticket = controls.selection.ticket();
         try {
             JSONObject status = HarnessApi.getStatus();
             JSONObject devResp = HarnessApi.getDevice();
@@ -1090,32 +1112,6 @@ public class MainActivity extends Activity {
             kvmActive = status.optBoolean("kvm_active", false);
             kvmProfileSummary = status.optString("kvm_profile_summary", "");
             boolean hasKey = status.optBoolean("has_api_key", false);
-            boolean runningAny = status.optBoolean("running", false);
-            JSONArray runningTasks = status.optJSONArray("running_tasks");
-            String runningSid = status.optString("active_session_id", "");
-            String lastSid = status.optString("last_session_id", "");
-            String activeChatSid = (activeSessionId != null && !activeSessionId.isEmpty() && !"null".equals(activeSessionId))
-                ? activeSessionId
-                : null;
-            boolean sessionRunning = false;
-            if (runningTasks != null && runningTasks.length() > 0) {
-                for (int i = 0; i < runningTasks.length(); i++) {
-                    JSONObject rt = runningTasks.optJSONObject(i);
-                    if (rt == null) continue;
-                    String rsid = rt.optString("session_id", "");
-                    if (activeChatSid != null && activeChatSid.equals(rsid)) {
-                        sessionRunning = true;
-                        break;
-                    }
-                }
-                if (activeChatSid == null && !runningSid.isEmpty() && !"null".equals(runningSid)) {
-                    sessionRunning = runningAny;
-                }
-            } else {
-                sessionRunning = runningAny && (activeChatSid == null || activeChatSid.equals(runningSid));
-            }
-            final boolean running = sessionRunning;
-
             String devLine = dev != null
                 ? dev.optString("model") + " · Android " + dev.optString("android_version")
                     + (dev.optBoolean("is_root_available") ? " · Root 已就绪" : " · Shell 模式")
@@ -1126,42 +1122,24 @@ public class MainActivity extends Activity {
             updateEngineStatus(hasKey, devLine);
             runOnUiThread(() -> {
                 refreshModelModePills();
-                if (!taskLaunchInFlight) {
-                    setTaskRunning(running);
-                    // Re-hydrate active running session if UI reconnected/recreated mid-task or missed events
-                    if (running && !runningSid.isEmpty() && !"null".equals(runningSid)
-                        && (activeChatSid == null || activeChatSid.equals(runningSid))) {
-                        if (activeTurn == null || !runningSid.equals(activeSessionId) || !activeTurnHasEvents) {
-                            activeSessionId = runningSid;
-                            hydrateLiveSession(runningSid, true);
-                        }
-                    } else if (!running && activeTurn != null) {
-                        // Task already finished while SSE was paused/reconnecting: reconcile from saved session events
-                        String candidateSid = (activeSessionId != null && !activeSessionId.isEmpty() && !"null".equals(activeSessionId))
-                            ? activeSessionId
-                            : lastSid;
-                        reconcileFinishedTurn(candidateSid, pendingLaunchTask);
+                if (taskLaunchInFlight || !controls.restore(ticket, status)) return;
+                String id = controls.selection.target();
+                setTaskRunning(id != null);
+                JSONObject p = controls.approval(status);
+                if (id != null) {
+                    if (activeTurn == null || !id.equals(activeSessionId) || !activeTurnHasEvents) {
+                        activeSessionId = id;
+                        hydrateLiveSession(id, p);
                     }
+                } else if (activeTurn != null && activeSessionId != null) {
+                    reconcileFinishedTurn(activeSessionId);
                 }
-                JSONArray pending = status.optJSONArray("pending_approvals");
-                if (pending != null && pending.length() > 0) {
-                    JSONObject p = pending.optJSONObject(0);
-                    if (p != null) {
-                        if (activeTurn == null) {
-                            showChatLayer();
-                            activeTurn = appendAssistantTurn();
-                            activeTurn.setRunningStatus("等待你确认敏感操作…");
-                        }
-                        activeTurn.showApproval(
-                            p.optString("request_id"),
-                            p.optInt("step"),
-                            p.optString("reason"),
-                            p.optString("risk", ""),
-                            p.optJSONObject("action"),
-                            p.optJSONArray("options"),
-                            p.optString("scope_key", "")
-                        );
+                if (p != null) {
+                    if (activeTurn == null) {
+                        showChatLayer();
+                        activeTurn = appendAssistantTurn();
                     }
+                    showPendingApproval(p);
                 }
             });
         } catch (Exception e) {
@@ -1170,16 +1148,23 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void hydrateLiveSession(String sessionId, boolean replaceStuckTurn) {
+    private void showPendingApproval(JSONObject p) {
+        activeTurn.setRunningStatus("等待你确认敏感操作…");
+        activeTurn.showApproval(
+            p.optString("request_id"), p.optInt("step"), p.optString("reason"),
+            p.optString("risk", ""), p.optJSONObject("action"),
+            p.optJSONArray("options"), p.optString("scope_key", "")
+        );
+    }
+
+    private void hydrateLiveSession(String sessionId, JSONObject pending) {
         io.execute(() -> {
             try {
                 JSONArray events = HarnessApi.loadSessionEvents(sessionId);
                 if (events.length() == 0) return;
                 runOnUiThread(() -> {
-                    if (!replaceStuckTurn && activeTurn != null) return;
-                    if (replaceStuckTurn && activeTurn != null && activeTurnHasEvents && sessionId.equals(activeSessionId)) {
-                        return;
-                    }
+                    if (!controls.selection.accepts(sessionId) || !sessionId.equals(activeSessionId)) return;
+                    if (activeTurn != null && activeTurnHasEvents) return;
                     activeSessionId = sessionId;
                     activeTurn = null;
                     lastPausedTurn = null;
@@ -1192,6 +1177,7 @@ public class MainActivity extends Activity {
                         JSONObject ev = events.optJSONObject(i);
                         if (ev != null) applyEventToChat(ev, sessionId, true);
                     }
+                    if (pending != null && activeTurn != null) showPendingApproval(pending);
                     scrollToBottom();
                 });
             } catch (Exception ignored) {
@@ -1199,52 +1185,18 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void reconcileFinishedTurn(String candidateSid, String expectedTask) {
+    private void reconcileFinishedTurn(String finalSid) {
+        AssistantTurnView old = activeTurn;
         io.execute(() -> {
             try {
-                String sid = (candidateSid != null && !candidateSid.isEmpty() && !"null".equals(candidateSid))
-                    ? candidateSid
-                    : "";
-                if (sid.isEmpty()) {
-                    JSONArray sessions = HarnessApi.listSessions();
-                    if (sessions.length() > 0) {
-                        JSONObject latest = sessions.optJSONObject(0);
-                        if (latest != null) {
-                            String latestTask = latest.optString("task", "");
-                            if (expectedTask == null || expectedTask.isEmpty() || expectedTask.equals(latestTask)) {
-                                sid = latest.optString("session_id", "");
-                            }
-                        }
-                    }
-                }
-                if (sid.isEmpty()) return;
-
-                JSONArray events = HarnessApi.loadSessionEvents(sid);
+                JSONArray events = HarnessApi.loadSessionEvents(finalSid);
                 if (events.length() == 0) return;
-
-                boolean matches = sid.equals(activeSessionId) || expectedTask == null || expectedTask.isEmpty();
-                if (!matches) {
-                    for (int i = 0; i < events.length(); i++) {
-                        JSONObject ev = events.optJSONObject(i);
-                        if (ev == null) continue;
-                        String t = ev.optString("type");
-                        if (("session_started".equals(t) || "turn_started".equals(t))
-                            && expectedTask.equals(ev.optString("task", ""))) {
-                            matches = true;
-                            break;
-                        }
-                    }
-                }
-                if (!matches) return;
-
-                final String finalSid = sid;
                 runOnUiThread(() -> {
-                    if (activeTurn == null) return;
+                    if (activeTurn != old || taskRunning || !finalSid.equals(activeSessionId)) return;
                     activeSessionId = finalSid;
                     activeTurn = null;
                     lastPausedTurn = null;
                     activeTurnHasEvents = false;
-                    pendingLaunchTask = null;
                     appliedEventKeys.clear();
                     chatContainer.removeAllViews();
                     recycleTrackedBitmaps();
@@ -1390,7 +1342,8 @@ public class MainActivity extends Activity {
         appendUserBubble(bubbleText.toString());
         activeTurn = appendAssistantTurn();
         activeTurnHasEvents = false;
-        pendingLaunchTask = task;
+        controls.selection.prefer(null);
+        controls.draw();
         taskLaunchInFlight = true;
         final boolean useVDisplay = isVirtualDisplayMode();
         activeTurn.setRunningStatus(
@@ -1435,12 +1388,11 @@ public class MainActivity extends Activity {
                     overrideObserveMode,
                     attsToSend
                 );
-                taskLaunchInFlight = false;
-                if (!r.optBoolean("ok", false)) {
+                if (!r.optBoolean("ok", false) || !TaskSelection.valid(r.optString("session_id"))) {
                     String err = r.optString("error", "启动失败");
                     runOnUiThread(() -> {
+                        taskLaunchInFlight = false;
                         setTaskRunning(false);
-                        pendingLaunchTask = null;
                         if (activeTurn != null) {
                             activeTurn.finishError(err);
                             activeTurn = null;
@@ -1450,8 +1402,12 @@ public class MainActivity extends Activity {
                     String returnedSid = r.optString("session_id", "");
                     if (!returnedSid.isEmpty() && !"null".equals(returnedSid)) {
                         runOnUiThread(() -> {
+                            taskLaunchInFlight = false;
                             if (activeTurn == launchedTurn) {
                                 activeSessionId = returnedSid;
+                                controls.selection.launched(returnedSid);
+                                controls.draw();
+                                io.execute(this::syncDaemonState);
                             }
                         });
                     }
@@ -1467,7 +1423,6 @@ public class MainActivity extends Activity {
                 taskLaunchInFlight = false;
                 runOnUiThread(() -> {
                     setTaskRunning(false);
-                    pendingLaunchTask = null;
                     if (activeTurn != null) {
                         activeTurn.finishError("无法连接本机引擎：" + e.getMessage());
                         activeTurn = null;
@@ -1493,42 +1448,6 @@ public class MainActivity extends Activity {
             ? "继续执行（不限步数），请接着当前进度完成未完成的任务"
             : "继续执行，请接着当前进度完成未完成的任务";
         sendTaskWithPractice(prompt, null, overrideMaxSteps);
-    }
-
-    private void steerCurrentTask(String text) {
-        if (text == null || text.trim().isEmpty()) return;
-        String sid = activeSessionId;
-        if (sid == null || sid.isEmpty() || "null".equals(sid)) {
-            toast("当前会话尚未分配 ID，请稍等一秒再插话");
-            return;
-        }
-        final String clean = text.trim();
-        appendUserBubble("💬 " + clean);
-        scrollToBottom();
-        io.execute(() -> {
-            try {
-                JSONObject r = HarnessApi.steerTask(sid, clean);
-                if (!r.optBoolean("ok", false)) {
-                    String err = r.optString("error", "插话发送失败");
-                    runOnUiThread(() -> toast(err));
-                }
-            } catch (Exception e) {
-                runOnUiThread(() -> toast("插话失败: " + e.getMessage()));
-            }
-        });
-    }
-
-    private void stopCurrentTask() {
-        final String targetSid = (activeSessionId != null && !activeSessionId.isEmpty() && !"null".equals(activeSessionId))
-            ? activeSessionId
-            : null;
-        io.execute(() -> {
-            try {
-                HarnessApi.stopTask(targetSid);
-                runOnUiThread(() -> toast("已发送急停"));
-            } catch (Exception ignored) {
-            }
-        });
     }
 
     private void runLiveObserveInChat() {
@@ -2473,7 +2392,7 @@ public class MainActivity extends Activity {
                 long verCode = Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
                 info.appVersion = pi.versionName + " (" + verCode + ")";
             } catch (Exception e) {
-                info.appVersion = "0.5.2";
+                info.appVersion = "0.5.3";
             }
 
             String manufacturer = Build.MANUFACTURER != null ? Build.MANUFACTURER : "";
@@ -3182,20 +3101,23 @@ public class MainActivity extends Activity {
             toast("请等待当前任务结束");
             return;
         }
+        controls.selection.prefer(sessionId);
+        controls.draw();
         activeSessionId = sessionId;
+        setTaskRunning(controls.selection.accepts(sessionId));
         chatContainer.removeAllViews();
         recycleTrackedBitmaps();
         appliedEventKeys.clear();
         activeTurn = null;
         lastPausedTurn = null;
         activeTurnHasEvents = false;
-        pendingLaunchTask = null;
         showChatLayer();
 
         io.execute(() -> {
             try {
                 JSONArray events = HarnessApi.loadSessionEvents(sessionId);
                 runOnUiThread(() -> {
+                    if (!sessionId.equals(activeSessionId) || taskLaunchInFlight || activeTurn != null) return;
                     for (int i = 0; i < events.length(); i++) {
                         JSONObject ev = events.optJSONObject(i);
                         if (ev != null) applyEventToChat(ev, sessionId, true);
@@ -3212,27 +3134,17 @@ public class MainActivity extends Activity {
 
     private void handleLiveEvent(JSONObject ev) {
         String sid = ev.optString("session_id", "");
-        if ("null".equals(sid)) sid = "";
-        if (activeSessionId != null && !activeSessionId.isEmpty() && !"null".equals(activeSessionId)) {
-            if (!sid.isEmpty() && !sid.equals(activeSessionId)) {
-                return;
-            }
-        } else if (!sid.isEmpty()) {
-            if (taskLaunchInFlight || activeTurn != null) {
-                activeSessionId = sid;
-            } else {
-                return;
-            }
-        }
+        if (!controls.accepts(ev) || !sid.equals(activeSessionId)) return;
         applyEventToChat(ev, sid, false);
     }
 
     private void applyEventToChat(JSONObject ev, String sessionId, boolean isReplay) {
         String type = ev.optString("type");
+        if (isReplay && ev.has("session_id") && !sessionId.equals(ev.optString("session_id"))) return;
         boolean isTransient = "model_delta".equals(type) || "action_starting".equals(type);
         String ts = ev.optString("ts", "");
         if (!isTransient && !ts.isEmpty()) {
-            String key = (sessionId != null ? sessionId : "") + "|" + ts + "|" + type;
+            String key = (sessionId != null ? sessionId : "") + "|" + ts + "|" + type + "|" + ev.optString("steer_id");
             if (!appliedEventKeys.add(key)) {
                 return;
             }
@@ -3464,12 +3376,12 @@ public class MainActivity extends Activity {
                     ev.optString("summary", "")
                 );
             }
-        } else if ("user_steered".equals(type)) {
+        } else if ("user_steered".equals(type) || "steer_undelivered".equals(type)) {
             if (activeTurn != null) {
                 activeTurnHasEvents = true;
                 activeTurn.addStepRow(
-                    "💬 运行中插话 #" + ev.optInt("step"),
-                    "已注入",
+                    controls.terminal(ev, isReplay),
+                    "",
                     ev.optString("text", "")
                 );
             }
@@ -3550,7 +3462,6 @@ public class MainActivity extends Activity {
             }
             activeTurn = null;
             activeTurnHasEvents = false;
-            pendingLaunchTask = null;
         }
         if (!isReplay) scrollToBottom();
     }

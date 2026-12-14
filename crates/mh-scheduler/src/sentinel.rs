@@ -1,6 +1,6 @@
 use crate::cron::resolve_tz_offset_secs;
-use crate::store::{ScheduledJob, TriggerType};
-use chrono::{DateTime, Timelike, Utc};
+use crate::store::{RunBlock, ScheduledJob, TriggerType};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -71,11 +71,12 @@ impl SentinelEvent {
                 if let Some(k) = key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     format!("notif:{}:{}", package.to_ascii_lowercase(), k)
                 } else {
+                    let text = text.trim();
                     format!(
                         "notif:{}:{}:{}",
                         package.to_ascii_lowercase(),
                         title.trim(),
-                        &text.trim()[..text.trim().len().min(48)]
+                        &text[..text.floor_char_boundary(48)]
                     )
                 }
             }
@@ -440,39 +441,14 @@ impl SentinelEvaluator {
             }
 
             let tz_offset = default_tz_override.or_else(|| resolve_tz_offset_secs(job.timezone.as_deref()));
-            let local_now = crate::cron::utc_to_fixed(now_utc, tz_offset);
-            let local_date = local_now.date_naive().format("%Y-%m-%d").to_string();
-
-            if crate::cron::in_quiet_hours(
-                job.quiet_hours.as_deref(),
-                local_now.hour(),
-                local_now.minute(),
-            ) {
-                report
-                    .skipped_guards
-                    .push(format!("{}:quiet_hours", job.id));
+            if let Err(block) = job.next_run_count(now_utc, tz_offset) {
+                let reason = match block {
+                    RunBlock::QuietHours => "quiet_hours",
+                    RunBlock::DailyCap => "daily_cap_reached",
+                    RunBlock::Cooldown => "cooldown",
+                };
+                report.skipped_guards.push(format!("{}:{}", job.id, reason));
                 continue;
-            }
-
-            let effective_runs_today = if job.runs_today_date.as_deref() == Some(local_date.as_str())
-            {
-                job.runs_today
-            } else {
-                0
-            };
-            if effective_runs_today >= job.max_runs_per_day {
-                report
-                    .skipped_guards
-                    .push(format!("{}:daily_cap_reached", job.id));
-                continue;
-            }
-
-            if let Some(last_at) = job.last_run_at {
-                let elapsed = (now_utc - last_at).num_seconds();
-                if elapsed >= 0 && (elapsed as u64) < job.cooldown_secs {
-                    report.skipped_guards.push(format!("{}:cooldown", job.id));
-                    continue;
-                }
             }
 
             // Per-job + event key deduplication window
@@ -510,6 +486,34 @@ mod tests {
     use super::*;
     use crate::cron::MissedPolicy;
     use chrono::TimeZone;
+
+    #[test]
+    fn m1_notification_dedup_keeps_complete_utf8_prefix() {
+        let key_for = |text: &str, key: Option<&str>| {
+            let mut value = serde_json::json!({
+                "kind": "notification", "package": "Com.Test", "title": " 标题 ", "text": text
+            });
+            if let Some(key) = key {
+                value["key"] = key.into();
+            }
+            serde_json::from_value::<SentinelEvent>(value).unwrap().dedup_key()
+        };
+        for (prefix, suffix) in [
+            (String::new(), ""),
+            ("短🚀".to_string(), ""),
+            ("中".repeat(16), "extra"),
+            ("a".repeat(48), "b"),
+            ("a".repeat(47), "中英"),
+            ("中".repeat(15), "🚀消息"),
+        ] {
+            let text = format!("  {prefix}{suffix}  ");
+            let expected = format!("notif:com.test:标题:{prefix}");
+            for key in [None, Some(""), Some("  ")] {
+                assert_eq!(key_for(&text, key), expected);
+            }
+            assert_eq!(key_for(&text, Some(" id ")), "notif:com.test:id");
+        }
+    }
 
     fn sample_job(id: &str, trigger_type: TriggerType, rule: EventRule) -> ScheduledJob {
         ScheduledJob {

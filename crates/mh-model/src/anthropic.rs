@@ -10,7 +10,6 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -287,14 +286,6 @@ impl AnthropicProvider {
         cancel: &CancellationToken,
     ) -> std::result::Result<ModelResponse, AttemptError> {
         let req_body = self.build_request_json(messages, tools, stream);
-
-        debug!(
-            endpoint = %self.endpoint,
-            model = %self.cfg.model,
-            stream,
-            msg_count = messages.len(),
-            "sending Anthropic Messages request"
-        );
 
         let mut builder = self
             .http

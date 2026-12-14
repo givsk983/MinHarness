@@ -86,7 +86,6 @@ impl ShellDeviceBackend {
             transport = ?self.cfg.transport,
             as_root,
             timeout_secs,
-            cmd = shell_cmd,
             "exec device cmd"
         );
 
@@ -94,9 +93,8 @@ impl ShellDeviceBackend {
             .await
             .map_err(|_| {
                 anyhow!(
-                    "device command timed out after {}s: {}",
-                    timeout_secs,
-                    clip_utf8_output(shell_cmd, 120)
+                    "device command timed out after {}s",
+                    timeout_secs
                 )
             })?
             .with_context(|| format!("failed to spawn command for {:?}", self.cfg.transport))?;
@@ -476,16 +474,8 @@ impl ShellDeviceBackend {
         target: DisplayTarget,
     ) -> Result<Option<String>> {
         let disp_id = target.display_id();
-        let cmd = if disp_id > 0 {
-            format!(
-                "dumpsys activity activities 2>/dev/null | grep -A 8 -E 'Display #{}' | grep -m 2 -E 'topResumedActivity|mResumedActivity|ResumedActivity'",
-                disp_id
-            )
-        } else {
-            "dumpsys activity activities 2>/dev/null | grep -m 3 -E 'topResumedActivity|mResumedActivity|ResumedActivity'".to_string()
-        };
-        let out = self.exec_text(&cmd, false).await?;
-        let (pkg, _) = parse_foreground(&out, "");
+        let out = self.exec_text(ACTIVITY_FOCUS, false).await?;
+        let (pkg, _) = foreground_on(disp_id, &out, "");
         if pkg.is_empty() || pkg == "unknown" {
             Ok(None)
         } else {
@@ -623,13 +613,39 @@ pub(super) fn parse_wxh(s: &str) -> Option<ScreenSize> {
     })
 }
 
+// Keep section headers: Android can list a secondary launcher before display 0.
+pub(super) const ACTIVITY_FOCUS: &str = "dumpsys activity activities 2>/dev/null | grep -E 'Display #[0-9]+|topResumedActivity|mResumedActivity|ResumedActivity'";
+
 pub(super) fn parse_foreground(activities_out: &str, window_out: &str) -> (String, String) {
-    for source in [activities_out, window_out] {
-        for token in source.split_whitespace() {
-            let cleaned = token.trim_matches(|c: char| matches!(c, '{' | '}' | ',' | ']'));
-            if let Some((pkg, act)) = cleaned.split_once('/') {
-                if pkg.contains('.') && !pkg.contains(':') && !act.is_empty() {
-                    return (pkg.to_string(), act.to_string());
+    foreground_on(0, activities_out, window_out)
+}
+
+pub(super) fn foreground_on(id: u32, activities: &str, windows: &str) -> (String, String) {
+    for (source, header) in [(activities, "Display #"), (windows, "Display: mDisplayId=")] {
+        let scoped = source
+            .lines()
+            .any(|line| line.trim_start().starts_with(header));
+        // Legacy single-display output is usable only for the main display.
+        let mut selected = !scoped && id == 0;
+        for line in source.lines().map(str::trim_start) {
+            if let Some(rest) = line.strip_prefix(header) {
+                selected = rest
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .and_then(|n| n.parse::<u32>().ok())
+                    == Some(id);
+                continue;
+            }
+            // The final global summary can refer to a different display.
+            if !selected || (scoped && line.starts_with("ResumedActivity:")) {
+                continue;
+            }
+            for token in line.split_whitespace() {
+                let cleaned = token.trim_matches(|c: char| matches!(c, '{' | '}' | ',' | ']'));
+                if let Some((pkg, act)) = cleaned.split_once('/') {
+                    if pkg.contains('.') && !pkg.contains(':') && !act.is_empty() {
+                        return (pkg.to_string(), act.to_string());
+                    }
                 }
             }
         }

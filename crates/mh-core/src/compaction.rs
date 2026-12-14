@@ -185,7 +185,9 @@ pub fn compact_messages_deterministic(
     }
 
     let cut_idx = find_balanced_cut_index(messages, protect_tail)?;
-    let summary = build_deterministic_summary(&messages[1..cut_idx]);
+    let mut history = messages[1..cut_idx].to_vec();
+    crate::privacy::filter_messages(&mut history, true);
+    let summary = build_deterministic_summary(&history);
     apply_checkpoint(
         messages,
         cut_idx,
@@ -212,7 +214,11 @@ pub async fn compact_messages_with_model(
     }
 
     let cut_idx = find_balanced_cut_index(messages, protect_tail)?;
-    let transcript = render_compact_transcript(&messages[1..cut_idx], 24_000);
+    // A checkpoint is a durable record. Filter before truncation, including
+    // the deterministic fallback and legacy sessions compacted manually.
+    let mut history = messages[1..cut_idx].to_vec();
+    crate::privacy::filter_messages(&mut history, true);
+    let transcript = render_compact_transcript(&history, 24_000);
 
     let llm_req = vec![
         ChatMessage::system(
@@ -229,16 +235,16 @@ pub async fn compact_messages_with_model(
         Ok(resp) if resp.tool_calls.is_empty() => {
             let text = resp.content.unwrap_or_default().trim().to_string();
             if text.chars().count() >= 40 {
-                (text, "llm_checkpoint")
+                (mh_policy::redact_record_text(&text), "llm_checkpoint")
             } else {
                 (
-                    build_deterministic_summary(&messages[1..cut_idx]),
+                    build_deterministic_summary(&history),
                     "deterministic_checkpoint",
                 )
             }
         }
         _ => (
-            build_deterministic_summary(&messages[1..cut_idx]),
+            build_deterministic_summary(&history),
             "deterministic_checkpoint",
         ),
     };
@@ -291,7 +297,15 @@ pub async fn compact_session_state(
     model: Option<&dyn ModelProvider>,
     session_id: &str,
 ) -> Result<Option<CompactionOutcome>> {
+    let _lock = store.lock_session(session_id, false)?;
+    let mut meta = store.read_meta(session_id).await?;
     let mut state = store.load_conversation_state(session_id).await?;
+    anyhow::ensure!(
+        state.session_id == session_id
+            && state.total_steps == meta.total_steps
+            && state.turns == meta.turns,
+        "session state mismatch"
+    );
     let outcome = match model {
         Some(m) => compact_messages_with_model(&mut state.messages, m, 0, 8, true).await,
         None => compact_messages_deterministic(&mut state.messages, 0, 8, true),
@@ -301,11 +315,19 @@ pub async fn compact_session_state(
     };
 
     store.save_conversation_state(&state).await?;
-    if let Ok(mut meta) = store.read_meta(session_id).await {
-        meta.updated_at = Utc::now();
-        let _ = store.write_meta(&meta).await;
+    meta.updated_at = Utc::now();
+    if state.total_steps > 0 {
+        store
+            .append_step_checkpoint(session_id, &crate::trajectory::StepCheckpoint {
+                step: state.total_steps,
+                turn: state.turns,
+                saved_at: meta.updated_at,
+                messages: state.messages.clone(),
+            })
+            .await?;
     }
-    let _ = store
+    store.write_meta(&meta).await?;
+    store
         .append_event(&TrajectoryStore::make_event(
             session_id,
             HarnessEvent::ContextCompacted {
@@ -316,7 +338,7 @@ pub async fn compact_session_state(
                 strategy: Some(outcome.strategy.clone()),
             },
         ))
-        .await;
+        .await?;
 
     Ok(Some(outcome))
 }

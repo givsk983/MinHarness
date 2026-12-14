@@ -4,13 +4,13 @@ use mh_android::{DeviceBackend, KillSwitchHub};
 use mh_core::{
     events::TimestampedEvent, ApprovalBroker, DeviceResourceLocks, JobManager, McpClientStore,
     McpHttpTransport, MemoryStore, ModelFactory, SkillStore, SshHostStore, SshTransport,
-    TrajectoryStore,
+    SteerMessage, TrajectoryStore,
 };
 use mh_model::build_provider;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,11 +34,36 @@ pub(super) struct ActiveTask {
     pub(super) session_id: String,
     pub(super) task: String,
     pub(super) cancel: CancellationToken,
-    pub(super) steer_tx: mpsc::UnboundedSender<String>,
+    pub(super) steer_tx: mpsc::UnboundedSender<SteerMessage>,
     pub(super) started_at: DateTime<Utc>,
     pub(super) virtual_display: bool,
     pub(super) exclusive_gui: bool,
     pub(super) gui_lane: GuiLane,
+}
+
+#[derive(Debug)]
+pub(crate) enum SteerError {
+    NotRunning,
+    Closed,
+}
+
+pub(crate) struct QueuedSteer {
+    pub id: String,
+    result: oneshot::Receiver<bool>,
+}
+
+impl QueuedSteer {
+    pub async fn report(self, state: &WebState, session_id: &str) -> bool {
+        if let Ok(applied) = self.result.await {
+            return applied;
+        }
+        let event = TrajectoryStore::make_event(
+            session_id,
+            mh_core::HarnessEvent::SteerUndelivered { steer_id: self.id },
+        );
+        let _ = state.events_tx.send(event);
+        false
+    }
 }
 
 pub struct WebState {
@@ -240,14 +265,20 @@ impl WebState {
         &self,
         session_id: &str,
         text: String,
-    ) -> Result<(), String> {
+    ) -> Result<QueuedSteer, SteerError> {
         let guard = self.running_tasks.read().await;
         let Some(task) = guard.get(session_id) else {
-            return Err("session is not running".to_string());
+            return Err(SteerError::NotRunning);
         };
+        if task.cancel.is_cancelled() {
+            return Err(SteerError::Closed);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let (input, result) = SteerMessage::tracked(text, id.clone());
         task.steer_tx
-            .send(text)
-            .map_err(|_| "task steer channel closed".to_string())
+            .send(input)
+            .map_err(|_| SteerError::Closed)?;
+        Ok(QueuedSteer { id, result })
     }
 
     pub(crate) async fn stop_running_task(&self, session_id: Option<&str>) -> Vec<String> {
@@ -273,7 +304,7 @@ impl WebState {
         session_id: &str,
         task: &str,
         cancel: CancellationToken,
-        steer_tx: mpsc::UnboundedSender<String>,
+        steer_tx: mpsc::UnboundedSender<SteerMessage>,
     ) {
         self.running_tasks.write().await.insert(
             session_id.to_string(),

@@ -1130,7 +1130,7 @@ public final class UiSheets {
         appName.setTypeface(Typeface.DEFAULT_BOLD);
         nameRow.addView(appName);
 
-        TextView verChip = Theme.pillChip(ctx, "v" + safeStr(info.appVersion, "0.5.2"), Theme.GREEN_BG, Theme.BRAND, Theme.BRAND);
+        TextView verChip = Theme.pillChip(ctx, "v" + safeStr(info.appVersion, "0.5.3"), Theme.GREEN_BG, Theme.BRAND, Theme.BRAND);
         LinearLayout.LayoutParams vcLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
@@ -1171,7 +1171,7 @@ public final class UiSheets {
             {"高速桥接", safeStr(info.bridgeStatus, "按需启动")},
             {"应用包名", safeStr(info.packageName, ctx.getPackageName())}
         };
-        StringBuilder copyBuf = new StringBuilder("MinHarness v").append(safeStr(info.appVersion, "0.5.2")).append('\n');
+        StringBuilder copyBuf = new StringBuilder("MinHarness v").append(safeStr(info.appVersion, "0.5.3")).append('\n');
         for (int i = 0; i < rows.length; i++) {
             addInfoRow(ctx, infoCard, rows[i][0], rows[i][1], i > 0);
             copyBuf.append(rows[i][0]).append(": ").append(rows[i][1]).append('\n');

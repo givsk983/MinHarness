@@ -1,6 +1,9 @@
 /// Redact common secrets and PII (API key prefixes, Bearer tokens, card/ID numbers, and SMS OTP codes)
 /// before sending captured text to an external LLM.
 pub fn redact_pii_text(input: &str) -> String {
+    if input.contains("-----BEGIN ") && input.contains("PRIVATE KEY-----") {
+        return "[REDACTED_PRIVATE_KEY]".into();
+    }
     let mut s = input.to_string();
 
     // 1. Bearer <token>
@@ -38,7 +41,43 @@ pub fn redact_pii_text(input: &str) -> String {
         s = redact_otp_near_cue(&s, cue);
     }
 
+    // Free-form assignments, including quoted values. Structured tool parameters
+    // are also checked by field name before serialization.
+    if has_credential_assignment(&s) {
+        return s.split('\n').map(|line| {
+            if has_credential_assignment(line) { "[REDACTED_CREDENTIAL]" } else { line }
+        }).collect::<Vec<_>>().join("\n");
+    }
     s
+}
+
+fn has_credential_assignment(input: &str) -> bool {
+    let lower = input.to_ascii_lowercase();
+    for key in ["password", "passwd", "密码", "api_key", "apikey", "api-key", "access_token", "refresh_token"] {
+        if lower.match_indices(key).any(|(i, _)| {
+            lower[i + key.len()..]
+                .trim_start_matches(['"', '\'', ' ', '\t'])
+                .starts_with(['=', ':', '：'])
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Trajectory records are independent of the optional outbound PII setting.
+pub fn redact_record_text(input: &str) -> String {
+    let clean = redact_pii_text(input);
+    if crate::shell_audit::audit_skill_content(&clean).is_some() {
+        return clean.split('\n').map(|line| {
+            if crate::shell_audit::audit_skill_content(line).is_some() {
+                "[REDACTED_UNSAFE]"
+            } else {
+                line
+            }
+        }).collect::<Vec<_>>().join("\n");
+    }
+    clean
 }
 
 /// Detect plaintext API keys, Bearer tokens, or PEM private key headers before persisting
@@ -112,7 +151,7 @@ fn redact_prefixed_secret(input: &str, prefix: &str) -> String {
         while body_end < bytes.len() && (bytes[body_end].is_ascii_alphanumeric() || bytes[body_end] == b'_' || bytes[body_end] == b'-') {
             body_end += 1;
         }
-        if prev_ok && body_end - body_start >= 8 {
+        if prev_ok && body_end - body_start >= 7 {
             out.push_str(&input[pos..body_start]);
             out.push_str("[REDACTED]");
             pos = body_end;

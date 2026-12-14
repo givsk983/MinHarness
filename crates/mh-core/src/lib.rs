@@ -4,6 +4,7 @@ pub mod events;
 pub mod jobs;
 pub mod mcp_client;
 pub mod memory;
+mod privacy;
 pub mod profile;
 pub mod skills;
 pub mod spill;
@@ -16,7 +17,7 @@ pub mod web_tools;
 pub use agent::{
     model_likely_supports_vision, AgentConfig, AgentRunResult, AgentRunner, ApprovalBroker,
     ApprovalOutcome, DeviceResourceLocks, ModelRole, ObserveMode, PendingApproval, RunOptions,
-    TaskAttachment,
+    SteerMessage, TaskAttachment,
 };
 pub use compaction::{
     compact_messages_deterministic, compact_messages_with_model, compact_session_state,

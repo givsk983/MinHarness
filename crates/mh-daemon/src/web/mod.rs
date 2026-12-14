@@ -285,6 +285,7 @@ pub fn router(state: Arc<WebState>) -> Router {
 
     Router::new()
         .route("/", get(index_handler))
+        .route("/task-control.js", get(task_control_script))
         .route("/api/health", get(health_handler))
         .route(
             "/api/channels/webhook/inbound",
@@ -412,6 +413,13 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+async fn task_control_script() -> impl IntoResponse {
+    (
+        [("content-type", "text/javascript; charset=utf-8")],
+        include_str!("../../web/task-control.js"),
+    )
 }
 
 async fn index_handler() -> Html<&'static str> {

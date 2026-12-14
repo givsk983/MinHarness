@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 const CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CODEX_OAUTH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
@@ -245,8 +245,7 @@ impl OpenAiResponsesProvider {
             .context("Codex OAuth token refresh HTTP request failed")?;
 
         if !resp.status().is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            warn!(body = %truncate_error(&text), "Codex OAuth token refresh rejected");
+            warn!(status = %resp.status(), "Codex OAuth token refresh rejected");
             return Ok(false);
         }
 
@@ -320,15 +319,6 @@ impl OpenAiResponsesProvider {
             let guard = self.creds.read().await;
             (guard.access_token.clone(), guard.account_id.clone())
         };
-
-        debug!(
-            endpoint = %self.endpoint,
-            model = %self.cfg.model,
-            codex_oauth = self.is_codex_oauth,
-            stream = effective_stream,
-            msg_count = messages.len(),
-            "sending OpenAI Responses / Codex request"
-        );
 
         let mut builder = self.http.post(&self.endpoint).json(&req_body);
         if !token.trim().is_empty() {

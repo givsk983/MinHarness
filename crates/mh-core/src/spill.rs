@@ -57,7 +57,7 @@ impl SpillStore {
         let spill_id = format!("spill_s{:03}_{:02}", step, seq);
         let path = dir.join(format!("{}.txt", spill_id));
         let tmp_path = dir.join(format!("{}.txt.tmp", spill_id));
-        fs::write(&tmp_path, raw_text.as_bytes())
+        fs::write(&tmp_path, mh_policy::redact_record_text(raw_text))
             .await
             .with_context(|| format!("failed to write spill temp {}", tmp_path.display()))?;
         fs::rename(&tmp_path, &path)
@@ -206,8 +206,8 @@ Call `read_spilled_output(spill_id=\"{spill_id}\", query=\"...\", start_line=1, 
             if copied == 0 {
                 fs::create_dir_all(&dst_dir).await?;
             }
-            let bytes = fs::read(entry.path()).await?;
-            fs::write(dst_dir.join(&name), bytes).await?;
+            let text = fs::read_to_string(entry.path()).await?;
+            fs::write(dst_dir.join(&name), mh_policy::redact_record_text(&text)).await?;
             copied += 1;
         }
         Ok(copied)

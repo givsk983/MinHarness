@@ -21,6 +21,7 @@ mh-model.workspace = true
 mh-policy.workspace = true
 mh-scheduler.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true

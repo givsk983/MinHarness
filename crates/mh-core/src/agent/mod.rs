@@ -3,10 +3,12 @@ mod loop_core;
 mod observe;
 mod prompt;
 mod router;
+mod steering;
 #[cfg(test)]
 mod tests;
 
 pub use router::ModelRole;
+pub use steering::SteerMessage;
 
 use crate::events::{HarnessEvent, SessionStatus, TimestampedEvent};
 use crate::jobs::JobManager;
@@ -25,7 +27,7 @@ use mh_policy::{PolicyEngine, RiskLevel};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
+use tokio::sync::{broadcast, oneshot, Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -458,9 +460,12 @@ impl AgentRunner {
     }
 
     async fn emit(&self, session_id: &str, event: HarnessEvent) {
-        let wrapped = TrajectoryStore::make_event(session_id, event);
+        self.publish(TrajectoryStore::make_event(session_id, event)).await;
+    }
+
+    async fn publish(&self, wrapped: TimestampedEvent) {
         if wrapped.event.should_persist() {
-            if let Err(err) = self.store.append_event(&wrapped).await {
+            if let Err(err) = self.store.append_filtered_event(&wrapped).await {
                 warn!(error = %err, "failed to persist trajectory event");
             }
         }
@@ -502,29 +507,23 @@ impl AgentRunner {
             .await
     }
 
-    /// Full entry point also supporting mid-run user steering messages via an unbounded channel.
-    pub async fn run_with_options_and_steer(
+    async fn acquire_virtual_display(
         &self,
-        task: &str,
-        opts: RunOptions,
-        steer_rx: Option<mpsc::UnboundedReceiver<String>>,
-        cancel: CancellationToken,
-    ) -> Result<AgentRunResult> {
-        let use_vdisp = opts.virtual_display;
-        let (_vdisp_gui_guard, initial_display, holds_virtual_lock) = if use_vdisp {
-            let guard = tokio::select! {
-                _ = cancel.cancelled() => anyhow::bail!("cancelled before acquiring virtual display"),
-                g = self.resource_locks.virtual_display_lock.clone().lock_owned() => g,
-            };
-            let target = match self.device.ensure_virtual_display(None, None, None).await {
-                Ok(info) if info.display_id > 0 => DisplayTarget::Virtual(info.display_id),
-                _ => DisplayTarget::Main,
-            };
-            (Some(guard), target, true)
-        } else {
-            (None, DisplayTarget::Main, false)
-        };
-        self.run_with_options_inner(task, opts, steer_rx, initial_display, holds_virtual_lock, cancel)
-            .await
+        cancel: &CancellationToken,
+    ) -> Result<(MutexGuard<'_, ()>, DisplayTarget), (SessionStatus, &'static str)> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err((SessionStatus::Cancelled, "虚拟屏启动已取消")),
+            result = async {
+                let guard = self.resource_locks.virtual_display_lock.lock().await;
+                match self.device.ensure_virtual_display(None, None, None).await {
+                    Ok(info) if info.active && info.display_id > 0 => {
+                        Ok((guard, DisplayTarget::Virtual(info.display_id)))
+                    }
+                    Ok(_) => Err((SessionStatus::Failed, "虚拟屏未激活或屏幕 ID 无效，任务已停止")),
+                    Err(_) => Err((SessionStatus::Failed, "虚拟屏创建失败，任务已停止")),
+                }
+            } => result,
+        }
     }
 }

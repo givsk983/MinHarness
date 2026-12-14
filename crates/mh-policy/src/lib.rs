@@ -11,7 +11,7 @@ pub use config::{
 };
 pub use evaluate::PolicyEngine;
 pub use network::{is_forbidden_ssrf_ip, validate_outbound_url};
-pub use privacy::redact_pii_text;
+pub use privacy::{redact_pii_text, redact_record_text};
 pub use shell_audit::{
     audit_persisted_text, is_readonly_shell_command, summarize_shell_fallback,
 };

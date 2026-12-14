@@ -14,6 +14,71 @@ use tower::ServiceExt;
 
 struct DummyDevice;
 
+mod scheduler_m4;
+mod client_m6;
+
+#[tokio::test]
+async fn s03_api_logs_and_running_status() {
+    let tmp = std::env::temp_dir().join(format!("mh_log_{}", uuid::Uuid::new_v4()));
+    let state = WebState::new(
+        AppConfig::default(),
+        tmp.join("minharness.toml"),
+        "test_token".into(),
+        Arc::new(DummyDevice),
+        TrajectoryStore::new(&tmp),
+        SkillStore::new(tmp.join("skills")),
+    );
+    std::fs::create_dir_all(&tmp).unwrap();
+    let log = tmp.join("api.log");
+    // Other tests also start tasks. With just one registered dispatcher,
+    // tracing can cache "never" if another thread hits the callsite first.
+    // Keep both interests registered without installing a global logger.
+    let _other = tracing::Dispatch::new(tracing_subscriber::registry());
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(std::fs::File::create(&log).unwrap()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let lock = state.resource_locks.virtual_display_lock.lock().await;
+    let mut events = state.events_tx.subscribe();
+    let app = router(state.clone());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/tasks")
+                .header(header::AUTHORIZATION, "Bearer test_token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"task":"goal sk-S03logkey","virtual_display":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+        .await.unwrap().unwrap();
+    let status = app
+        .oneshot(
+            Request::get("/api/status")
+                .header(header::AUTHORIZATION, "Bearer test_token")
+                .body(Body::empty()).unwrap(),
+        ).await.unwrap();
+    assert_eq!(status.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(status.into_body(), 1 << 20).await.unwrap();
+    drop(lock);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while state.running_tasks_count().await > 0 {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    drop(_guard);
+    let logs = std::fs::read_to_string(log).unwrap();
+    let status = std::str::from_utf8(&body).unwrap();
+    let _ = std::fs::remove_dir_all(tmp);
+    assert!(logs.contains("starting agent task via api"));
+    assert!(status.contains("goal"));
+    assert!(!logs.contains("S03") && !status.contains("S03"));
+}
+
 #[async_trait]
 impl DeviceBackend for DummyDevice {
     async fn device_info(&self) -> anyhow::Result<DeviceInfo> {
@@ -45,6 +110,94 @@ impl DeviceBackend for DummyDevice {
     async fn run_shell(&self, _cmd: &str, _as_root: bool) -> anyhow::Result<String> {
         Ok(String::new())
     }
+}
+
+#[tokio::test]
+async fn m1_virtual_start_api_finishes_without_disturbing_main() {
+    use futures_util::StreamExt;
+    use tokio::time::{timeout, Duration};
+
+    let tmp = std::env::temp_dir().join(format!("mh_web_vd_{}", uuid::Uuid::new_v4()));
+    let state = WebState::new(
+        AppConfig::default(),
+        tmp.join("minharness.toml"),
+        "test_token".into(),
+        Arc::new(DummyDevice),
+        TrajectoryStore::new(&tmp),
+        SkillStore::new(tmp.join("skills")),
+    );
+    let main = CancellationToken::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    state.running_tasks.write().await.insert(
+        "main".into(),
+        state::ActiveTask {
+            session_id: "main".into(),
+            task: "主屏任务".into(),
+            cancel: main.clone(),
+            steer_tx: tx,
+            started_at: chrono::Utc::now(),
+            virtual_display: false,
+            exclusive_gui: true,
+            gui_lane: state::GuiLane::MainDisplay,
+        },
+    );
+    let _main_guard = state.resource_locks.main_display_lock.lock().await;
+    let app = router(state.clone());
+    let request = |uri| {
+        Request::builder()
+            .uri(uri)
+            .header(header::AUTHORIZATION, "Bearer test_token")
+    };
+    let events = app
+        .clone()
+        .oneshot(request("/api/events").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let mut stream = events.into_body().into_data_stream();
+    let response = app
+        .oneshot(
+            request("/api/tasks")
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"task":"后台任务","virtual_display":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let ack: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let sid = ack["session_id"].as_str().unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let chunk = stream.next().await.unwrap().unwrap();
+            let line = std::str::from_utf8(&chunk).unwrap();
+            if let Some(data) = line.strip_prefix("data: ") {
+                let event: serde_json::Value = serde_json::from_str(data).unwrap();
+                if event["type"] == "session_finished" {
+                    assert_eq!(event["session_id"], sid);
+                    assert_eq!(event["status"], "failed");
+                    assert!(event["summary"].as_str().unwrap().contains("虚拟屏"));
+                    break;
+                }
+            }
+        }
+        while state.is_session_running(sid).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(state.running_tasks_count().await, 1);
+    assert!(!main.is_cancelled());
+    state
+        .steer_running_task("main", "继续".into())
+        .await
+        .unwrap();
+    assert_eq!(rx.try_recv().unwrap().text, "继续");
+    let _ = std::fs::remove_dir_all(tmp);
 }
 
 #[tokio::test]
@@ -1048,7 +1201,7 @@ async fn m1_web_concurrency_lanes_steer_scoped_stop_and_config() {
     let gui_cancel = CancellationToken::new();
     let chat_cancel = CancellationToken::new();
     let (gui_steer_tx, mut gui_steer_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (chat_steer_tx, _chat_steer_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (chat_steer_tx, mut chat_steer_rx) = tokio::sync::mpsc::unbounded_channel();
     {
         let mut map = state.running_tasks.write().await;
         map.insert(
@@ -1164,6 +1317,7 @@ async fn m1_web_concurrency_lanes_steer_scoped_stop_and_config() {
     }
 
     // 4. Steer running session -> 202 Accepted and delivered to channel
+    let mut steer_events = state.events_tx.subscribe();
     let r_steer = app
         .clone()
         .oneshot(
@@ -1178,7 +1332,20 @@ async fn m1_web_concurrency_lanes_steer_scoped_stop_and_config() {
         .await
         .unwrap();
     assert_eq!(r_steer.status(), StatusCode::ACCEPTED);
-    assert_eq!(gui_steer_rx.recv().await.as_deref(), Some("先等一下再确认"));
+    let body = axum::body::to_bytes(r_steer.into_body(), 1024).await.unwrap();
+    let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(response["status"], "queued");
+    let steer_id = response["steer_id"].as_str().unwrap();
+    assert_eq!(gui_steer_rx.recv().await.as_ref().map(|input| input.text.as_str()), Some("先等一下再确认"));
+    let undelivered = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let event = steer_events.recv().await.unwrap();
+            if let mh_core::HarnessEvent::SteerUndelivered { steer_id } = event.event {
+                break (event.session_id, steer_id);
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(undelivered, ("sess_gui_1".into(), steer_id.into()));
 
     // 5. Status reports running_count=2 and both sessions
     let r_status = app
@@ -1224,6 +1391,37 @@ async fn m1_web_concurrency_lanes_steer_scoped_stop_and_config() {
     let cs_json: serde_json::Value = serde_json::from_slice(&cs_bytes).unwrap();
     assert!(cs_json["session_id"].as_str().is_some_and(|s| !s.is_empty()));
 
+    assert!(chat_steer_rx.try_recv().is_err());
+    let stop_request = |body: &'static str| {
+        app.clone().oneshot(
+            Request::post("/api/tasks/stop")
+                .header(header::AUTHORIZATION, "Bearer tok_m1_web_123")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+    };
+    for invalid in [
+        "{",
+        "",
+        "{}",
+        "null",
+        "[]",
+        "[true]",
+        r#"{"all":false}"#,
+        r#"{"session_id":" "}"#,
+        r#"{"session_id":null,"all":true}"#,
+        r#"{"session_id":"sess_gui_1","all":true}"#,
+        r#"{"all":true,"extra":1}"#,
+        r#"{"all":true,"all":true}"#,
+    ] {
+        let response = stop_request(invalid).await.unwrap();
+        assert!(!gui_cancel.is_cancelled() && !chat_cancel.is_cancelled(), "{invalid:?}");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let stale = stop_request(r#"{"session_id":"expired"}"#).await.unwrap();
+    assert_eq!(stale.status(), StatusCode::NOT_FOUND);
+    assert!(!gui_cancel.is_cancelled() && !chat_cancel.is_cancelled());
+
     // 7. Scoped stop cancels ONLY sess_gui_1, keeping sess_chat_1 alive
     let r_stop_one = app
         .clone()
@@ -1241,8 +1439,26 @@ async fn m1_web_concurrency_lanes_steer_scoped_stop_and_config() {
     assert_eq!(r_stop_one.status(), StatusCode::OK);
     assert!(gui_cancel.is_cancelled());
     assert!(!chat_cancel.is_cancelled());
+    let r_late_steer = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/tasks/sess_gui_1/steer")
+                .header(header::AUTHORIZATION, "Bearer tok_m1_web_123")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"text":"after stopping"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_late_steer.status(), StatusCode::GONE);
+    let body = axum::body::to_bytes(r_late_steer.into_body(), 1024).await.unwrap();
+    let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(response["status"], "undelivered");
+    assert!(gui_steer_rx.try_recv().is_err());
 
-    // 8. Empty-body stop cancels remaining running tasks
+    // 8. Explicit global stop cancels remaining running tasks
     let r_stop_all = app
         .clone()
         .oneshot(
@@ -1250,7 +1466,7 @@ async fn m1_web_concurrency_lanes_steer_scoped_stop_and_config() {
                 .method("POST")
                 .uri("/api/tasks/stop")
                 .header(header::AUTHORIZATION, "Bearer tok_m1_web_123")
-                .body(Body::empty())
+                .body(Body::from(r#"{"all":true}"#))
                 .unwrap(),
         )
         .await
@@ -1454,7 +1670,7 @@ async fn m3_tasks_endpoint_accepts_multimodal_attachments() {
                 .method("POST")
                 .uri("/api/tasks/stop")
                 .header(header::AUTHORIZATION, "Bearer tok_m3_att_123")
-                .body(Body::empty())
+                .body(Body::from(r#"{"all":true}"#))
                 .unwrap(),
         )
         .await;

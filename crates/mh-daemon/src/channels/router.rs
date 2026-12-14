@@ -2,9 +2,10 @@ use super::{ChannelConfig, short_id};
 use crate::web::{spawn_agent_task, StartTaskParams, WebState};
 use mh_core::{ApprovalOutcome, HarnessProfile};
 use mh_policy::PolicyMode;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InboundMessage {
     pub channel_id: String,
     pub chat_id: String,
@@ -13,7 +14,7 @@ pub struct InboundMessage {
     pub message_id: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InboundCallback {
     pub channel_id: String,
     pub chat_id: String,
@@ -48,6 +49,8 @@ pub struct InboundDispatchResult {
     pub ok: bool,
     pub authorized: bool,
     pub steered: bool,
+    pub steer_id: Option<String>,
+    pub steer_status: Option<&'static str>,
     pub session_id: Option<String>,
     pub reply_text: Option<String>,
 }
@@ -206,6 +209,8 @@ pub async fn route_inbound_message(
             ok: false,
             authorized: false,
             steered: false,
+            steer_id: None,
+            steer_status: None,
             session_id: None,
             reply_text: None,
         };
@@ -215,6 +220,8 @@ pub async fn route_inbound_message(
             ok: false,
             authorized: false,
             steered: false,
+            steer_id: None,
+            steer_status: None,
             session_id: None,
             reply_text: None,
         };
@@ -231,6 +238,8 @@ pub async fn route_inbound_message(
             ok: false,
             authorized: false,
             steered: false,
+            steer_id: None,
+            steer_status: None,
             session_id: None,
             reply_text: None,
         };
@@ -247,6 +256,8 @@ pub async fn route_inbound_message(
             ok: true,
             authorized: true,
             steered: false,
+            steer_id: None,
+            steer_status: None,
             session_id: bound_sid,
             reply_text: Some(format_help_text()),
         },
@@ -256,6 +267,8 @@ pub async fn route_inbound_message(
                 ok: true,
                 authorized: true,
                 steered: false,
+                steer_id: None,
+                steer_status: None,
                 session_id: bound_sid,
                 reply_text: Some(reply),
             }
@@ -272,6 +285,8 @@ pub async fn route_inbound_message(
                     ok: true,
                     authorized: true,
                     steered: false,
+                    steer_id: None,
+                    steer_status: None,
                     session_id: None,
                     reply_text: Some(
                         "🆕 已清空当前聊天绑定，下一条指令将开启全新会话。".to_string(),
@@ -291,6 +306,8 @@ pub async fn route_inbound_message(
                     ok: true,
                     authorized: true,
                     steered: false,
+                    steer_id: None,
+                    steer_status: None,
                     session_id: bound_sid,
                     reply_text: Some(reply),
                 }
@@ -308,6 +325,8 @@ pub async fn route_inbound_message(
                     ok: true,
                     authorized: true,
                     steered: false,
+                    steer_id: None,
+                    steer_status: None,
                     session_id: bound_sid,
                     reply_text: Some(reply),
                 }
@@ -316,6 +335,8 @@ pub async fn route_inbound_message(
                     ok: true,
                     authorized: true,
                     steered: false,
+                    steer_id: None,
+                    steer_status: None,
                     session_id: None,
                     reply_text: Some(
                         "ℹ️ 当前聊天尚未绑定活跃会话（发送 `/stop all` 可中止全部任务）。"
@@ -358,22 +379,41 @@ pub async fn route_inbound_message(
                         .register_session_route(sid, &msg.channel_id, &msg.chat_id)
                         .await;
                     return match state.steer_running_task(sid, text).await {
-                        Ok(()) => InboundDispatchResult {
-                            ok: true,
-                            authorized: true,
-                            steered: true,
-                            session_id: Some(sid.clone()),
-                            reply_text: Some(format!(
-                                "💬 已插入运行中会话 `{}`。",
-                                short_id(sid)
-                            )),
-                        },
-                        Err(err) => InboundDispatchResult {
+                        Ok(queued) => {
+                            let steer_id = queued.id.clone();
+                            let task_id = sid.clone();
+                            let state = state.clone();
+                            let channel_id = msg.channel_id;
+                            let chat_id = msg.chat_id;
+                            let user_id = msg.user_id;
+                            let receipt_id = steer_id.clone();
+                            tokio::spawn(async move {
+                                let applied = queued.report(&state, &task_id).await;
+                                state.channels.send_steer_outcome(
+                                    &channel_id, &chat_id, &user_id, &task_id, &receipt_id, applied,
+                                ).await;
+                            });
+                            InboundDispatchResult {
+                                ok: true,
+                                authorized: true,
+                                steered: true,
+                                steer_id: Some(steer_id.clone()),
+                                steer_status: Some("queued"),
+                                session_id: Some(sid.clone()),
+                                reply_text: Some(format!(
+                                    "💬 插话已排队。会话 `{}`，插话 `{}`。",
+                                    short_id(sid), short_id(&steer_id),
+                                )),
+                            }
+                        }
+                        Err(_) => InboundDispatchResult {
                             ok: false,
                             authorized: true,
                             steered: false,
+                            steer_id: None,
+                            steer_status: Some("undelivered"),
                             session_id: Some(sid.clone()),
-                            reply_text: Some(format!("⚠️ 插话失败：{}", err)),
+                            reply_text: Some("⚠️ 插话未送达，当前任务已停止接收插话。".into()),
                         },
                     };
                 }
@@ -393,6 +433,8 @@ pub async fn route_inbound_callback(
             ok: false,
             authorized: false,
             steered: false,
+            steer_id: None,
+            steer_status: None,
             session_id: None,
             reply_text: None,
         };
@@ -402,6 +444,8 @@ pub async fn route_inbound_callback(
             ok: false,
             authorized: false,
             steered: false,
+            steer_id: None,
+            steer_status: None,
             session_id: None,
             reply_text: None,
         };
@@ -456,7 +500,8 @@ async fn start_or_continue_task(
         state,
         StartTaskParams {
             task,
-            session_id: Some(target_sid.clone()),
+            session_id: continue_sid,
+            new_session_id: (!is_continue).then(|| target_sid.clone()),
             provider_id: None,
             model: None,
             reasoning_effort: None,
@@ -499,6 +544,8 @@ async fn start_or_continue_task(
                 ok: true,
                 authorized: true,
                 steered: false,
+                steer_id: None,
+                steer_status: None,
                 session_id: Some(actual_sid.clone()),
                 reply_text: Some(format!(
                     "🚀 已{} `{}`{}，完成后将回传结果。",
@@ -514,6 +561,8 @@ async fn start_or_continue_task(
                 ok: false,
                 authorized: true,
                 steered: false,
+                steer_id: None,
+                steer_status: None,
                 session_id: None,
                 reply_text: Some(format!("⚠️ 无法启动任务：{}", msg)),
             }
@@ -548,6 +597,8 @@ async fn resolve_approval_from_remote(
                     ok: false,
                     authorized: true,
                     steered: false,
+                    steer_id: None,
+                    steer_status: None,
                     session_id: bound_sid.map(str::to_string),
                     reply_text: Some("ℹ️ 当前没有待处理的审批请求。".to_string()),
                 };
@@ -561,6 +612,8 @@ async fn resolve_approval_from_remote(
                     ok: false,
                     authorized: true,
                     steered: false,
+                    steer_id: None,
+                    steer_status: None,
                     session_id: bound_sid.map(str::to_string),
                     reply_text: Some(format!(
                         "⚠️ 当前有 {} 个待审批请求，请附带 ID：\n{}",
@@ -601,6 +654,8 @@ async fn resolve_approval_from_remote(
         ok: resolved,
         authorized: true,
         steered: false,
+        steer_id: None,
+        steer_status: None,
         session_id: bound_sid.map(str::to_string),
         reply_text: Some(reply),
     }

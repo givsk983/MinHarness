@@ -681,7 +681,11 @@ pub(super) async fn compact_session_handler(
 }
 
 pub(super) async fn list_jobs_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
-    let jobs = st.jobs.list().await;
+    let mut jobs = st.jobs.list().await;
+    for job in &mut jobs {
+        job.label = mh_policy::redact_record_text(&job.label);
+        job.output = mh_policy::redact_record_text(&job.output);
+    }
     (
         StatusCode::OK,
         Json(serde_json::json!({ "ok": true, "jobs": jobs })),

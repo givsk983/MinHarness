@@ -12,7 +12,7 @@ use super::router::{
 };
 use super::telegram::{parse_tg_callback_data, TelegramAdapter};
 use super::ws_client::{split_text_chunks, ChannelTransport, HttpReq, HttpResp, WsStream};
-use super::{ApprovalPrompt, ChannelAdapter, ChannelConfig, ChannelKind, OutboundPhoto};
+use super::{short_id, ApprovalPrompt, ChannelAdapter, ChannelConfig, ChannelKind, OutboundPhoto};
 use crate::config::AppConfig;
 use crate::web::{router, WebState};
 use async_trait::async_trait;
@@ -271,10 +271,187 @@ fn allowlist_default_deny_and_command_parsing() {
 }
 
 #[tokio::test]
+async fn m1_virtual_start_scheduled_failure_is_recorded() {
+    let (state, tmp) = make_test_state();
+    for provider in &mut state.cfg.write().await.providers {
+        provider.base_url = "mock://unused".into();
+    }
+    let mut events = state.events_tx.subscribe();
+    let input = serde_json::from_value(json!({
+        "name": "virtual test", "prompt": "后台检查", "display_target": "virtual",
+        "trigger_type": "notification", "event_rule_json": r#"{"packages":["com.test"]}"#
+    }))
+    .unwrap();
+    let job = state.scheduler.upsert_job(input).await.unwrap();
+    let event = serde_json::from_value(json!({
+        "kind": "notification", "package": "com.test", "text": "test"
+    }))
+    .unwrap();
+    let report = crate::scheduler_runner::handle_sentinel_event(&state, event)
+        .await
+        .unwrap();
+    assert_eq!(report.matched_job_ids, vec![job.id.clone()]);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let HarnessEvent::JobUpdated { job_id, status, .. } =
+                events.recv().await.unwrap().event
+            {
+                assert_eq!(job_id, job.id);
+                assert_eq!(status, "failed");
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let runs = state.scheduler.list_runs(Some(&job.id), 5).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "failed");
+    assert!(runs[0].finished_at.is_some());
+    assert_eq!(runs[0].tokens_used, 0);
+    let meta = state
+        .store
+        .read_meta(runs[0].session_id.as_deref().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(meta.status, SessionStatus::Failed);
+    assert!(meta.summary.contains("虚拟屏"));
+    assert_eq!(runs[0].error.as_ref(), Some(&meta.summary));
+    assert_eq!(state.running_tasks_count().await, 0);
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[tokio::test]
+async fn m1_virtual_start_webhook_receives_failure() {
+    let (state, tmp) = make_test_state();
+    for provider in &mut state.cfg.write().await.providers {
+        provider.base_url = "mock://unused".into();
+    }
+    let (tx, mut replies) = mpsc::unbounded_channel();
+    let hook = Router::new().route(
+        "/hook",
+        post(move |Json(body): Json<Value>| async move {
+            tx.send(body).unwrap();
+            StatusCode::OK
+        }),
+    );
+    state
+        .channels
+        .set_transport(MockChannelTransport::http_only(hook))
+        .await;
+    let cancel = CancellationToken::new();
+    state
+        .channels
+        .start_all(state.clone(), cancel.clone())
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while state.events_tx.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut cfg = base_channel("test_hook", ChannelKind::Webhook);
+    cfg.virtual_display = true;
+    cfg.webhook_inbound_bearer_token = "mock_inbound".into();
+    cfg.webhook_outbound_url = "http://mock.test/hook".into();
+    cfg.webhook_allow_private_outbound = true;
+    state
+        .channels
+        .upsert_channel(state.clone(), cfg)
+        .await
+        .unwrap();
+    let result = route_inbound_message(
+        &state,
+        InboundMessage {
+            channel_id: "test_hook".into(),
+            chat_id: "chat_1".into(),
+            user_id: "user_1".into(),
+            text: "后台检查".into(),
+            message_id: None,
+        },
+    )
+    .await;
+    assert!(result.ok, "{:?}", result.reply_text);
+    let sid = result.session_id.unwrap();
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), replies.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply["chat_id"], "chat_1");
+    let text = reply["text"].as_str().unwrap();
+    assert!(
+        text.contains("任务结束 [Failed]") && text.contains("虚拟屏"),
+        "{text}"
+    );
+    assert!(!state
+        .channels
+        .session_routes
+        .read()
+        .await
+        .contains_key(&sid));
+    cancel.cancel();
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[tokio::test]
+async fn storage_m3_remote_binding_resume_and_corruption() {
+    let (state, tmp) = make_test_state();
+    for provider in &mut state.cfg.write().await.providers {
+        provider.base_url = "mock://unused".into();
+    }
+    let mut cfg = base_channel("storage", ChannelKind::Webhook);
+    cfg.virtual_display = true;
+    cfg.webhook_inbound_bearer_token = "mock_inbound".into();
+    state.channels.upsert_channel(state.clone(), cfg).await.unwrap();
+    let send = || route_inbound_message(&state, InboundMessage {
+        channel_id: "storage".into(),
+        chat_id: "chat_1".into(),
+        user_id: "user_1".into(),
+        text: "hello".into(),
+        message_id: None,
+    });
+    let mut sid = None;
+    for turn in 1..=2 {
+        let result = send().await;
+        assert!(result.ok, "{:?}", result.reply_text);
+        let id = result.session_id.unwrap();
+        assert_eq!(&id, sid.get_or_insert(id.clone()));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while state.is_session_running(&id).await {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert_eq!(state.store.read_meta(&id).await.unwrap().turns, turn);
+    }
+    let path = state.store.session_dir(&sid.unwrap()).join("meta.json");
+    std::fs::write(&path, b"{").unwrap();
+    let result = send().await;
+    assert!(!result.ok);
+    assert_eq!(std::fs::read(path).unwrap(), b"{");
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[tokio::test]
 async fn router_steers_running_task_and_resolves_approvals() {
     let (state, tmp) = make_test_state();
+    let (notify, mut notices) = mpsc::unbounded_channel();
+    let mock = Router::new()
+        .route("/bot12345:abc/getUpdates", post(|| async {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Json(json!({"ok": true, "result": []}))
+        }))
+        .route("/bot12345:abc/sendMessage", post(move |Json(body): Json<Value>| {
+            let notify = notify.clone();
+            async move {
+                let _ = notify.send(body);
+                Json(json!({"ok": true, "result": {}}))
+            }
+        }));
+    state.channels.set_transport(MockChannelTransport::http_only(mock)).await;
     let mut cfg = base_channel("tg_main", ChannelKind::Telegram);
     cfg.telegram_bot_token = "12345:abc".to_string();
+    cfg.telegram_api_base = "http://mock.test".to_string();
     state.channels.upsert_channel(state.clone(), cfg).await.unwrap();
 
     let sid = "sess_active_1".to_string();
@@ -314,7 +491,15 @@ async fn router_steers_running_task_and_resolves_approvals() {
     )
     .await;
     assert!(steered.ok && steered.authorized && steered.steered);
-    assert_eq!(steer_rx.recv().await.as_deref(), Some("顺便打开蓝牙"));
+    assert_eq!(steered.steer_status, Some("queued"));
+    let receipt = steered.steer_id.as_deref().unwrap();
+    assert!(steered.reply_text.as_deref().unwrap().contains("已排队"));
+    assert_eq!(steer_rx.recv().await.as_ref().map(|input| input.text.as_str()), Some("顺便打开蓝牙"));
+    let notice = tokio::time::timeout(std::time::Duration::from_secs(2), notices.recv())
+        .await.unwrap().unwrap();
+    let notice_text = notice["text"].as_str().unwrap();
+    assert!(notice_text.contains(short_id(receipt)));
+    assert!(notice_text.contains("未送达"));
 
     let st_res = route_inbound_message(
         &state,
@@ -573,7 +758,7 @@ async fn telegram_adapter_chunking_mock_api_and_callback() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     state.channels.stop_channel("tg_mock").await.unwrap();
-    assert_eq!(state.channels.get_cursor("tg_mock").await.as_deref(), Some("502"));
+    assert_eq!(state.channels.poll_cursor("tg_mock", ChannelKind::Telegram).await.unwrap().as_deref(), Some("502"));
     assert!(captured
         .lock()
         .await
@@ -934,7 +1119,7 @@ async fn matrix_adapter_sync_bootstrap_and_outbound() {
     calls.lock().await.clear();
     state.channels.upsert_channel(state.clone(), cfg).await.unwrap();
     for _ in 0..40 {
-        if calls.lock().await.iter().any(|s| s.contains("receipt:!r:org:$new")) {
+        if sync_calls.lock().await.iter().filter(|s| s.as_deref() == Some("b2")).count() >= 2 {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
@@ -944,7 +1129,10 @@ async fn matrix_adapter_sync_bootstrap_and_outbound() {
     let sc = sync_calls.lock().await;
     assert!(sc.iter().any(|s| s.is_none()));
     assert!(sc.iter().any(|s| s.as_deref() == Some("b1")));
-    assert!(calls.lock().await.iter().any(|s| s.contains("receipt:!r:org:$new")));
+    assert!(sc.iter().filter(|s| s.as_deref() == Some("b2")).count() >= 2);
+    let calls = calls.lock().await;
+    assert_eq!(calls.iter().filter(|s| s.contains("receipt:!r:org:$new")).count(), 1);
+    assert!(calls.iter().all(|s| !s.contains("$old")));
 
     let _ = tokio::fs::remove_dir_all(&tmp).await;
 }
@@ -1124,7 +1312,12 @@ async fn webhook_http_routes_event_bridge_and_proactive_reports() {
         .await
         .unwrap();
     assert_eq!(r_ok.status(), StatusCode::OK);
-    assert_eq!(steer_rx.recv().await.as_deref(), Some("only check errors"));
+    let body = axum::body::to_bytes(r_ok.into_body(), 4096).await.unwrap();
+    let response: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(response["steered"], true);
+    assert_eq!(response["steer_status"], "queued");
+    assert!(response["steer_id"].is_string());
+    assert_eq!(steer_rx.recv().await.as_ref().map(|input| input.text.as_str()), Some("only check errors"));
 
     // Valid auth + HMAC but unauthorized user_id -> 403 Forbidden
     let bad_user_payload = br#"{"chat_id":"c_main","user_id":"intruder","text":"hi"}"#;

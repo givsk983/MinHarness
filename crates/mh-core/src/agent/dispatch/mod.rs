@@ -214,6 +214,40 @@ impl AgentRunner {
         })
     }
 
+    // The broker and live consumers must see the same protected approval.
+    // The original action and session scope remain with the dispatcher.
+    async fn request_approval(
+        &self,
+        ctx: &TurnDispatchCtx<'_>,
+        event: HarnessEvent,
+    ) -> Option<super::ApprovalOutcome> {
+        let wrapped = crate::trajectory::TrajectoryStore::make_event(ctx.session_id, event);
+        self.publish(wrapped.clone()).await;
+        let HarnessEvent::ApprovalRequested {
+            request_id, step, kind, action, reason, risk, options, scope_key,
+        } = wrapped.event else {
+            return None;
+        };
+        self.approvals
+            .request_with_timeout(
+                PendingApproval {
+                    session_id: ctx.session_id.to_string(),
+                    request_id,
+                    step,
+                    kind,
+                    action,
+                    reason,
+                    risk,
+                    options,
+                    scope_key,
+                },
+                ctx.cancel,
+                (ctx.approval_timeout_secs > 0)
+                    .then(|| Duration::from_secs(ctx.approval_timeout_secs)),
+            )
+            .await
+    }
+
     async fn try_dispatch_terminal_or_web_action(
         &self,
         tool_calls: &[ToolCall],
@@ -293,8 +327,8 @@ impl AgentRunner {
             }
             GuiAction::AskUser { reason, options } => {
                 let req_id = Uuid::new_v4().to_string();
-                self.emit(
-                    session_id,
+                let outcome = self.request_approval(
+                    ctx,
                     HarnessEvent::ApprovalRequested {
                         request_id: req_id.clone(),
                         step,
@@ -307,28 +341,6 @@ impl AgentRunner {
                     },
                 )
                 .await;
-
-                let approval_timeout = (ctx.approval_timeout_secs > 0)
-                    .then(|| Duration::from_secs(ctx.approval_timeout_secs));
-                let outcome = self
-                    .approvals
-                    .request_with_timeout(
-                        PendingApproval {
-                            request_id: req_id.clone(),
-                            session_id: session_id.to_string(),
-                            step,
-                            kind: "ask_user".to_string(),
-                            action: action.clone(),
-                            reason: reason.clone(),
-                            risk: None,
-                            options: options.clone(),
-                            scope_key: None,
-                        },
-                        ctx.cancel,
-                        approval_timeout,
-                    )
-                    .await;
-
                 let Some(outcome) = outcome else {
                     fill_missing_tool_results(
                         ctx.messages,
@@ -584,7 +596,7 @@ impl AgentRunner {
             PolicyDecision::Allow => ActionDispatchStep::Unhandled,
             PolicyDecision::Deny { reason } => {
                 scratch.had_action_error = true;
-                warn!(step, reason = %reason, "action denied by policy");
+                warn!(step, "action denied by policy");
                 self.emit(
                     session_id,
                     HarnessEvent::ActionExecuted {
@@ -613,12 +625,12 @@ impl AgentRunner {
                     .as_ref()
                     .is_some_and(|k| ctx.session_allowed_scopes.contains(k))
                 {
-                    info!(step, scope = ?scope_key, "auto-allowed by session-scoped approval");
+                    info!(step, "auto-allowed by session-scoped approval");
                     return ActionDispatchStep::Unhandled;
                 }
                 let req_id = Uuid::new_v4().to_string();
-                self.emit(
-                    session_id,
+                let outcome = self.request_approval(
+                    ctx,
                     HarnessEvent::ApprovalRequested {
                         request_id: req_id.clone(),
                         step,
@@ -631,28 +643,6 @@ impl AgentRunner {
                     },
                 )
                 .await;
-
-                let approval_timeout = (ctx.approval_timeout_secs > 0)
-                    .then(|| Duration::from_secs(ctx.approval_timeout_secs));
-                let outcome = self
-                    .approvals
-                    .request_with_timeout(
-                        PendingApproval {
-                            request_id: req_id.clone(),
-                            session_id: session_id.to_string(),
-                            step,
-                            kind: "policy".to_string(),
-                            action: action.clone(),
-                            reason: reason.clone(),
-                            risk: Some(risk),
-                            options: Vec::new(),
-                            scope_key: scope_key.clone(),
-                        },
-                        ctx.cancel,
-                        approval_timeout,
-                    )
-                    .await;
-
                 let Some(outcome) = outcome else {
                     fill_missing_tool_results(
                         ctx.messages,
@@ -709,6 +699,8 @@ impl AgentRunner {
         raw_output: String,
         ok: bool,
     ) -> String {
+        // Scrub before a spill can cut a credential in half in its preview.
+        let raw_output = self.sanitize_text_for_llm(raw_output);
         if ok && self.cfg.max_inline_tool_chars > 0 {
             if let Ok(Some(spilled)) = spill_store
                 .maybe_spill(

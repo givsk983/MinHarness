@@ -1,5 +1,6 @@
 pub mod crypto;
 pub mod feishu;
+mod inbox;
 pub mod matrix;
 pub mod router;
 pub mod telegram;
@@ -154,6 +155,7 @@ pub struct ChannelConfigView {
 pub struct ChannelRuntimeState {
     pub status: String,
     pub last_error: Option<String>,
+    pub last_uncertain_inbound_id: Option<String>,
     pub last_inbound_at: Option<String>,
     pub last_outbound_at: Option<String>,
     pub inbound_count: u64,
@@ -336,11 +338,13 @@ fn binding_key(channel_id: &str, chat_id: &str) -> String {
 struct ChannelStore {
     dir: PathBuf,
     lock: Mutex<()>,
+    inbox: inbox::Inbox,
 }
 
 impl ChannelStore {
     fn new(dir: PathBuf) -> Self {
         Self {
+            inbox: inbox::Inbox::new(dir.clone()),
             dir,
             lock: Mutex::new(()),
         }
@@ -363,14 +367,11 @@ impl ChannelStore {
 
     async fn read_cursors_map(&self) -> Result<HashMap<String, String>> {
         let path = self.dir.join("cursors.json");
-        if !path.exists() {
-            return Ok(HashMap::new());
+        match tokio::fs::read(&path).await {
+            Ok(bytes) => serde_json::from_slice(&bytes).context("invalid legacy channel cursors"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+            Err(err) => Err(err.into()),
         }
-        let bytes = tokio::fs::read(&path).await?;
-        if bytes.is_empty() {
-            return Ok(HashMap::new());
-        }
-        Ok(serde_json::from_slice(&bytes).unwrap_or_default())
     }
 
     async fn write_atomic_json<T: Serialize + ?Sized>(&self, name: &str, val: &T) -> Result<()> {
@@ -523,13 +524,6 @@ impl ChannelStore {
         let map = self.read_cursors_map().await?;
         Ok(map.get(channel_id).cloned())
     }
-
-    async fn set_cursor(&self, channel_id: &str, cursor: &str) -> Result<()> {
-        let _g = self.lock.lock().await;
-        let mut map = self.read_cursors_map().await?;
-        map.insert(channel_id.to_string(), cursor.to_string());
-        self.write_atomic_json("cursors.json", &map).await
-    }
 }
 
 fn validate_http_base(raw: &str, default_val: &str, label: &str) -> Result<String> {
@@ -610,6 +604,7 @@ struct SessionRoute {
 }
 
 struct WorkerHandle {
+    kind: ChannelKind,
     cancel: CancellationToken,
     join: JoinHandle<()>,
 }
@@ -621,6 +616,7 @@ pub struct ChannelManager {
     bindings_cache: RwLock<HashMap<String, String>>,
     runtime: RwLock<HashMap<String, ChannelRuntimeState>>,
     workers: Mutex<HashMap<String, WorkerHandle>>,
+    worker_lifecycle: Mutex<()>,
     session_routes: RwLock<HashMap<String, SessionRoute>>,
     latest_screenshots: RwLock<HashMap<String, (u32, String)>>,
     root_cancel: RwLock<CancellationToken>,
@@ -638,6 +634,7 @@ impl ChannelManager {
             bindings_cache: RwLock::new(HashMap::new()),
             runtime: RwLock::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),
+            worker_lifecycle: Mutex::new(()),
             session_routes: RwLock::new(HashMap::new()),
             latest_screenshots: RwLock::new(HashMap::new()),
             root_cancel: RwLock::new(CancellationToken::new()),
@@ -684,6 +681,7 @@ impl ChannelManager {
         state: Arc<WebState>,
         cancel: CancellationToken,
     ) {
+        let _lifecycle = self.worker_lifecycle.lock().await;
         *self.root_cancel.write().await = cancel.clone();
         self.ensure_caches_loaded().await;
         if !self.bridge_started.swap(true, Ordering::SeqCst) {
@@ -725,7 +723,8 @@ impl ChannelManager {
             entry.last_error = None;
         }
         let adapter = build_adapter(cfg.clone(), self.current_transport().await);
-        let kind_label = adapter.kind().as_str();
+        let kind = adapter.kind();
+        let kind_label = kind.as_str();
         let child_cancel = parent_cancel.child_token();
         let c_run = child_cancel.clone();
         let ch_id = cfg.id.clone();
@@ -736,6 +735,7 @@ impl ChannelManager {
         self.workers.lock().await.insert(
             ch_id,
             WorkerHandle {
+                kind,
                 cancel: child_cancel,
                 join,
             },
@@ -745,9 +745,14 @@ impl ChannelManager {
 
     async fn stop_worker(&self, id: &str) {
         let existing = self.workers.lock().await.remove(id);
-        if let Some(h) = existing {
+        if let Some(mut h) = existing {
             h.cancel.cancel();
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h.join).await;
+            let stopped = tokio::time::timeout(std::time::Duration::from_secs(2), &mut h.join).await;
+            if stopped.is_err() && matches!(h.kind, ChannelKind::Telegram | ChannelKind::Matrix) {
+                // A replacement poller must see the old dispatch finish or recover its receipt.
+                h.join.abort();
+                let _ = h.join.await;
+            }
         }
         let mut rt = self.runtime.write().await;
         if let Some(entry) = rt.get_mut(id) {
@@ -760,6 +765,7 @@ impl ChannelManager {
         state: Arc<WebState>,
         cfg: ChannelConfig,
     ) -> Result<ChannelConfigView> {
+        let _lifecycle = self.worker_lifecycle.lock().await;
         self.ensure_caches_loaded().await;
         let saved = self.store.upsert_channel(cfg).await?;
         self.channels_cache
@@ -778,6 +784,7 @@ impl ChannelManager {
     }
 
     pub async fn delete_channel(&self, id: &str) -> Result<bool> {
+        let _lifecycle = self.worker_lifecycle.lock().await;
         self.ensure_caches_loaded().await;
         self.stop_worker(id).await;
         let deleted = self.store.delete_channel(id).await?;
@@ -788,10 +795,12 @@ impl ChannelManager {
             .write()
             .await
             .retain(|k, _| !k.starts_with(&prefix));
+        self.store.inbox.delete_channel(id.trim()).await?;
         Ok(deleted)
     }
 
     pub async fn start_channel(self: &Arc<Self>, state: Arc<WebState>, id: &str) -> Result<()> {
+        let _lifecycle = self.worker_lifecycle.lock().await;
         self.ensure_caches_loaded().await;
         let mut cfg = self
             .get_channel_raw(id)
@@ -810,6 +819,7 @@ impl ChannelManager {
     }
 
     pub async fn stop_channel(&self, id: &str) -> Result<()> {
+        let _lifecycle = self.worker_lifecycle.lock().await;
         self.ensure_caches_loaded().await;
         let mut cfg = self
             .get_channel_raw(id)
@@ -936,14 +946,6 @@ impl ChannelManager {
             .await
             .remove(&binding_key(channel_id, chat_id));
         self.store.clear_binding(channel_id, chat_id).await
-    }
-
-    pub async fn get_cursor(&self, channel_id: &str) -> Option<String> {
-        self.store.get_cursor(channel_id).await.ok().flatten()
-    }
-
-    pub async fn set_cursor(&self, channel_id: &str, cursor: &str) -> Result<()> {
-        self.store.set_cursor(channel_id, cursor).await
     }
 
     pub async fn set_runtime_running(&self, channel_id: &str) {
@@ -1169,6 +1171,30 @@ impl ChannelManager {
                 });
             }
             _ => {}
+        }
+    }
+
+    async fn send_steer_outcome(
+        &self,
+        channel_id: &str,
+        chat_id: &str,
+        user_id: &str,
+        session_id: &str,
+        steer_id: &str,
+        applied: bool,
+    ) {
+        let Some(cfg) = self.get_channel_raw(channel_id).await else { return };
+        if !cfg.enabled || router::authorize_inbound(&cfg, chat_id, user_id).is_err() {
+            return;
+        }
+        let adapter = build_adapter(cfg, self.current_transport().await);
+        let outcome = if applied { "已应用" } else { "未送达，模型未确认收到" };
+        let reply = format!(
+            "💬 插话 `{}`{}。会话 `{}`。",
+            short_id(steer_id), outcome, short_id(session_id),
+        );
+        if adapter.send_text(chat_id, &reply).await.is_ok() {
+            self.mark_outbound(channel_id).await;
         }
     }
 

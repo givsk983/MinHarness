@@ -742,17 +742,15 @@ public final class HarnessApi {
         return postJson("/api/tasks/" + enc + "/steer", body, 4000);
     }
 
-    public static JSONObject stopTask() throws Exception {
-        return stopTask(null);
+    public static JSONObject stopAllTasks() throws Exception {
+        return postJson("/api/tasks/stop", new JSONObject().put("all", true), 4000);
     }
 
     public static JSONObject stopTask(String sessionId) throws Exception {
-        JSONObject body = new JSONObject();
-        if (sessionId != null && !sessionId.trim().isEmpty() && !"null".equals(sessionId.trim())) {
-            body.put("session_id", sessionId.trim());
-        }
-        return postJson("/api/tasks/stop", body, 4000);
+        if (!TaskSelection.valid(sessionId)) throw new IllegalArgumentException("missing session_id");
+        return postJson("/api/tasks/stop", new JSONObject().put("session_id", sessionId), 4000);
     }
+
 
     public static JSONObject resolveApproval(String requestId, boolean approved, String note) throws Exception {
         return resolveApproval(requestId, approved, note, false);

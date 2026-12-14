@@ -29,7 +29,7 @@ final class ComposerController {
         void onOpenModelMode();
         void onToggleVirtualDisplayPreview();
         void onSendText(String text);
-        void onSteerText(String text);
+        boolean onSteerText(String text);
         void onStopTask();
     }
 
@@ -157,8 +157,7 @@ final class ComposerController {
             String txt = composerInput.getText().toString().trim();
             if (taskRunning) {
                 if (!txt.isEmpty()) {
-                    composerInput.setText("");
-                    callbacks.onSteerText(txt);
+                    if (callbacks.onSteerText(txt)) composerInput.setText("");
                 } else {
                     callbacks.onStopTask();
                 }

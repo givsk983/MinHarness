@@ -1,12 +1,13 @@
 use super::dispatch::{TurnDispatchCtx, TurnDispatchOutcome};
 use super::observe::{strip_images_for_checkpoint, wrap_screen_observation};
 use super::prompt::build_system_prompt;
+use super::steering;
 use super::router::{
     has_pending_user_image, prepare_messages_for_model, ModelRole, ModelRouter, StepRoutingInput,
 };
 use super::{
     model_likely_supports_vision, AgentRunResult, AgentRunner, ObserveMode, RunOptions,
-    TaskAttachment,
+    SteerMessage, TaskAttachment,
 };
 use crate::compaction::compact_messages_with_model;
 use crate::events::{HarnessEvent, SessionStatus};
@@ -16,8 +17,10 @@ use crate::skills::render_skill_for_agent;
 use crate::spill::SpillStore;
 use crate::subagent::MAX_SUBAGENT_DEPTH;
 use crate::tools::{build_tools_with_flags, ToolBuildFlags};
-use crate::trajectory::{ConversationState, SessionMeta, StepCheckpoint, TrajectoryStore};
-use anyhow::Result;
+use crate::trajectory::{
+    CheckpointWriter, ConversationState, PreparedSession, SessionMeta, StepCheckpoint, TrajectoryStore,
+};
+use anyhow::{Context, Result};
 use chrono::Utc;
 use mh_android::{ActionCard, DisplayTarget, UiSnapshot};
 use mh_model::{sanitize_tool_call_history, ChatMessage, ContentPart, DeltaSink, ImageUrlPart, MessageContent, RetrySink};
@@ -29,38 +32,68 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 impl AgentRunner {
-    pub(super) async fn run_with_options_inner(
+    /// Full entry point also supporting mid-run user steering messages via an unbounded channel.
+    pub async fn run_with_options_and_steer(
         &self,
         task: &str,
         opts: RunOptions,
-        mut steer_rx: Option<mpsc::UnboundedReceiver<String>>,
-        initial_display: DisplayTarget,
-        holds_virtual_lock: bool,
+        steer_rx: Option<mpsc::UnboundedReceiver<String>>,
         cancel: CancellationToken,
     ) -> Result<AgentRunResult> {
-        let mut display_target = initial_display;
+        let resume = opts.continue_session_id.as_ref().filter(|s| !s.trim().is_empty());
+        let sid = resume
+            .or(opts.session_id_override.as_ref())
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| {
+                format!("{}_{}", Utc::now().format("%Y%m%d_%H%M%S"), &Uuid::new_v4().to_string()[..8])
+            });
+        let session = self.store.prepare_session(sid, resume.is_some()).await?;
+        self.run_prepared(session, task, opts, steer_rx, cancel).await
+    }
+
+    pub async fn run_prepared(
+        &self,
+        session: PreparedSession,
+        task: &str,
+        opts: RunOptions,
+        steer_rx: Option<mpsc::UnboundedReceiver<String>>,
+        cancel: CancellationToken,
+    ) -> Result<AgentRunResult> {
+        self.run_prepared_inner(session, task, opts, steer_rx.map(steering::Receiver::Plain), cancel).await
+    }
+
+    /// Daemon callers reserve and validate the session before acknowledging it.
+    pub async fn run_prepared_with_steer_receipts(
+        &self,
+        session: PreparedSession,
+        task: &str,
+        opts: RunOptions,
+        steer_rx: mpsc::UnboundedReceiver<SteerMessage>,
+        cancel: CancellationToken,
+    ) -> Result<AgentRunResult> {
+        self.run_prepared_inner(session, task, opts, Some(steering::Receiver::Tracked(steer_rx)), cancel).await
+    }
+
+    async fn run_prepared_inner(
+        &self,
+        session: PreparedSession,
+        task: &str,
+        opts: RunOptions,
+        mut steer_rx: Option<steering::Receiver>,
+        cancel: CancellationToken,
+    ) -> Result<AgentRunResult> {
+        let PreparedSession {
+            id: sid,
+            history,
+            lock: _lease,
+        } = session;
         let now = Utc::now();
         let skills_active = self.cfg.enable_skills && self.skills.is_some();
         let catalog = if let Some(ref sk) = self.skills.as_ref().filter(|_| skills_active) {
             sk.list_skills().await.unwrap_or_default()
         } else {
             Vec::new()
-        };
-
-        // Try loading existing conversation state when continuing a session
-        let existing = match opts
-            .continue_session_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            Some(sid) => match (
-                self.store.read_meta(sid).await,
-                self.store.load_conversation_state(sid).await,
-            ) {
-                (Ok(meta), Ok(state)) => Some((meta, state)),
-                _ => None,
-            },
-            None => None,
         };
 
         let spill_enabled = self.cfg.max_inline_tool_chars > 0;
@@ -78,20 +111,19 @@ impl AgentRunner {
 
         let vision_enabled = self.cfg.enable_vision || !self.cfg.vision_model.trim().is_empty();
         let (session_id, mut meta, mut messages, step_offset, effective_profile) =
-            if let Some((mut prev_meta, mut prev_state)) = existing {
+            if let Some((mut prev_meta, mut previous)) = history {
                 // Strip old reasoning_content from previous turns (DeepSeek multi-turn protocol)
                 // and repair any legacy corrupted tool-call history before appending the new turn.
-                for m in &mut prev_state.messages {
+                for m in &mut previous {
                     m.reasoning_content = None;
                 }
-                prev_state.messages = sanitize_tool_call_history(&prev_state.messages);
+                let step_offset = prev_meta.total_steps;
                 let eff_profile = opts.profile.unwrap_or(prev_meta.profile);
                 prev_meta.profile = eff_profile;
                 prev_meta.status = SessionStatus::Running;
                 prev_meta.updated_at = now;
-                prev_meta.turns += 1;
+                prev_meta.turns = prev_meta.turns.checked_add(1).context("session turn overflow")?;
                 prev_meta.model = self.model.model_name().to_string();
-                let sid = prev_meta.session_id.clone();
                 self.store.write_meta(&prev_meta).await?;
                 self.emit(
                     &sid,
@@ -104,25 +136,12 @@ impl AgentRunner {
                 (
                     sid,
                     prev_meta,
-                    prev_state.messages,
-                    prev_state.total_steps,
+                    sanitize_tool_call_history(&previous),
+                    step_offset,
                     eff_profile,
                 )
             } else {
                 let eff_profile = opts.profile.unwrap_or(self.cfg.profile);
-                let sid = opts
-                    .session_id_override
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .unwrap_or_else(|| {
-                        format!(
-                            "{}_{}",
-                            now.format("%Y%m%d_%H%M%S"),
-                            &Uuid::new_v4().to_string()[..8]
-                        )
-                    });
                 let m = SessionMeta {
                     session_id: sid.clone(),
                     task: task.to_string(),
@@ -173,6 +192,32 @@ impl AgentRunner {
                 )
             };
 
+        // Initialize the session first so even a cancelled wait has a durable terminal event.
+        let mut activated_skill_ids = HashSet::new();
+        let (virtual_guard, mut display_target) = if opts.virtual_display {
+            match self.acquire_virtual_display(&cancel).await {
+                Ok((guard, target)) => (Some(guard), target),
+                Err((status, summary)) => {
+                    steering::close(self, &session_id, steer_rx).await;
+                    return self
+                        .finalize_session(
+                            &session_id,
+                            &mut meta,
+                            &messages,
+                            &activated_skill_ids,
+                            status,
+                            summary.into(),
+                            step_offset,
+                            Vec::new(),
+                        )
+                        .await;
+                }
+            }
+        } else {
+            (None, DisplayTarget::Main)
+        };
+        let holds_virtual_lock = virtual_guard.is_some();
+
         let tools = build_tools_with_flags(ToolBuildFlags {
             profile: effective_profile,
             include_shell: self.cfg.include_shell_tool,
@@ -185,7 +230,6 @@ impl AgentRunner {
             enable_mcp_clients: mcp_clients_enabled,
             enable_ssh_hosts: ssh_hosts_enabled,
         });
-        let mut activated_skill_ids: HashSet<String> = HashSet::new();
         let spill_store = SpillStore::new(self.store.root_dir());
 
         let memory_preamble = if let Some(ref mem_store) = self.memory.as_ref().filter(|_| memory_active) {
@@ -274,6 +318,7 @@ impl AgentRunner {
                     (snap, txt)
                 }
                 Ok(None) => {
+                    steering::close(self, &session_id, steer_rx).await;
                     return self
                         .finalize_session(
                             &session_id,
@@ -289,7 +334,7 @@ impl AgentRunner {
                 }
                 Err(err) => {
                     if self.cfg.include_shell_tool {
-                        warn!(error = %err, "initial screen observe failed; degrading gracefully for root/system tools");
+                        warn!("initial screen observe failed; degrading gracefully for root/system tools");
                         let empty = UiSnapshot::empty_unavailable(&err.to_string());
                         let note = format!(
                             "<screen_observation>\n[Screen currently unavailable: {}. You may still call `probe_system` / Root tools, `wake_screen`, or `ask_user` to unlock.]\n</screen_observation>",
@@ -297,6 +342,7 @@ impl AgentRunner {
                         );
                         (empty, note)
                     } else {
+                        steering::close(self, &session_id, steer_rx).await;
                         return self
                             .finalize_session(
                                 &session_id,
@@ -356,7 +402,14 @@ impl AgentRunner {
         let mut session_allowed_scopes: HashSet<String> = HashSet::new();
         let mut total_steps: u32 = step_offset;
         let mut local_step: u32 = 0;
-        let mut last_checkpointed_step: u32 = step_offset;
+        let mut checkpoints = CheckpointWriter::default();
+        let checkpoint = |step, turn, messages: &[ChatMessage]| StepCheckpoint {
+            step,
+            turn,
+            saved_at: Utc::now(),
+            messages: strip_images_for_checkpoint(&sanitize_tool_call_history(messages)),
+        };
+        let mut last_checkpointed_step = step_offset;
         let mut router = ModelRouter::new(
             &self.cfg.planner_model,
             &self.cfg.executor_model,
@@ -369,8 +422,10 @@ impl AgentRunner {
         let mut last_step_was_complex_tool: bool = false;
         let mut pending_visual_fallback: bool = false;
         let mut steps_since_planner: u32 = 0;
-        let mut user_steered_since_last_step: bool = false;
 
+        // The persisted totals include earlier turns. Check this turn's reported
+        // usage before the next call, since a single response can exceed the limit.
+        let mut turn_prompt_tokens = 0u64;
         'agent_loop: loop {
             if self.cfg.max_steps > 0 && local_step >= self.cfg.max_steps {
                 final_status = SessionStatus::MaxStepsReached;
@@ -392,9 +447,7 @@ impl AgentRunner {
                 final_summary = "任务已被用户或硬件急停中断".to_string();
                 break;
             }
-            if effective_max_prompt_tokens > 0
-                && meta.total_prompt_tokens >= effective_max_prompt_tokens
-            {
+            if effective_max_prompt_tokens > 0 && turn_prompt_tokens >= effective_max_prompt_tokens {
                 final_status = SessionStatus::Failed;
                 final_summary = format!(
                     "已停止：超出单次任务 Prompt Token 预算（{}）",
@@ -430,22 +483,30 @@ impl AgentRunner {
                 }
             }
 
-            // Drain any pending mid-run steering messages before invoking the LLM
-            if drain_steer_messages(self, &session_id, step, &mut steer_rx, &mut messages).await {
-                user_steered_since_last_step = true;
-            }
+            let before_steer = messages.len();
+            let pending_steer = steering::prepare(&mut steer_rx, &mut messages);
 
             let t_model = Instant::now();
+            // A provider may split even a single credential across many tokens.
+            // Keep unfinished lines separate for reasoning and visible content.
+            let pending = std::sync::Arc::new(std::sync::Mutex::new((String::new(), String::new())));
             let delta_sink: Option<DeltaSink> = if self.cfg.enable_streaming {
                 let tx_clone = self.events_tx.clone();
                 let sid_clone = session_id.clone();
+                let pending = pending.clone();
                 Some(Box::new(move |d| {
+                    let Ok(mut lines) = pending.lock() else { return };
+                    let reasoning_delta = complete_lines(&mut lines.0, d.reasoning_delta);
+                    let content_delta = complete_lines(&mut lines.1, d.content_delta);
+                    if reasoning_delta.is_none() && content_delta.is_none() {
+                        return;
+                    }
                     let ev = TrajectoryStore::make_event(
                         &sid_clone,
                         HarnessEvent::ModelDelta {
                             step,
-                            reasoning_delta: d.reasoning_delta,
-                            content_delta: d.content_delta,
+                            reasoning_delta,
+                            content_delta,
                         },
                     );
                     let _ = tx_clone.send(ev);
@@ -479,7 +540,7 @@ impl AgentRunner {
                 effective_stuck: last_effective_stuck,
                 stuck_threshold: self.cfg.stuck_threshold,
                 consecutive_action_errors,
-                user_steered_since_last_step,
+                user_steered_since_last_step: !pending_steer.is_empty(),
                 last_step_was_complex_tool,
                 steps_since_planner,
             });
@@ -488,12 +549,14 @@ impl AgentRunner {
 
             let target_supports_vision = actual_role == ModelRole::Vision
                 || model_likely_supports_vision(active_model.model_name());
-            let prepared_messages = prepare_messages_for_model(
-                &messages,
-                &assistant_origins,
-                active_model.model_name(),
-                target_supports_vision,
-            );
+            let prepare = |name: &str, vision| {
+                let mut copy = prepare_messages_for_model(&messages, &assistant_origins, name, vision);
+                if self.policy.redact_pii_enabled() {
+                    crate::privacy::filter_messages(&mut copy, false);
+                }
+                copy
+            };
+            let prepared_messages = prepare(active_model.model_name(), target_supports_vision);
 
             let mut model_result = active_model
                 .chat_stream(
@@ -519,12 +582,7 @@ impl AgentRunner {
                         vision_model = %fallback_prov.model_name(),
                         "active model failed on multimodal turn; retrying with configured vision_model"
                     );
-                    let fallback_messages = prepare_messages_for_model(
-                        &messages,
-                        &assistant_origins,
-                        fallback_prov.model_name(),
-                        true,
-                    );
+                    let fallback_messages = prepare(fallback_prov.model_name(), true);
                     active_model = fallback_prov;
                     actual_role = ModelRole::Vision;
                     actual_reason = "vision_runtime_fallback";
@@ -543,6 +601,10 @@ impl AgentRunner {
             let resp = match model_result {
                 Ok(resp) => resp,
                 Err(err) => {
+                    messages.truncate(before_steer);
+                    for input in pending_steer {
+                        steering::undelivered(self, &session_id, input).await;
+                    }
                     // Roll back the unanswered user prompt if the very first model call of this
                     // turn failed so retries don't stack duplicate user messages in `state.json`.
                     if local_step == 1
@@ -561,10 +623,24 @@ impl AgentRunner {
                     break 'agent_loop;
                 }
             };
+            steering::applied(self, &session_id, step, pending_steer).await;
             let latency_ms = t_model.elapsed().as_millis() as u64;
+            if let Ok(mut lines) = pending.lock() {
+                if !lines.0.is_empty() || !lines.1.is_empty() {
+                    let _ = self.events_tx.send(TrajectoryStore::make_event(
+                        &session_id,
+                        HarnessEvent::ModelDelta {
+                            step,
+                            reasoning_delta: (!lines.0.is_empty()).then(|| std::mem::take(&mut lines.0)),
+                            content_delta: (!lines.1.is_empty()).then(|| std::mem::take(&mut lines.1)),
+                        },
+                    ));
+                }
+            }
             let actual_model_name = active_model.model_name().to_string();
 
-            meta.total_prompt_tokens += resp.usage.prompt_tokens;
+            turn_prompt_tokens = turn_prompt_tokens.saturating_add(resp.usage.prompt_tokens);
+            meta.total_prompt_tokens = meta.total_prompt_tokens.saturating_add(resp.usage.prompt_tokens);
             meta.total_cache_hit_tokens += resp.usage.prompt_cache_hit_tokens;
             meta.total_completion_tokens += resp.usage.completion_tokens;
             meta.total_steps = total_steps;
@@ -577,7 +653,7 @@ impl AgentRunner {
                 .model_call_counts
                 .entry(actual_model_name.clone())
                 .or_insert(0) += 1;
-            let _ = self.store.write_meta(&meta).await;
+            self.store.write_meta(&meta).await.context("会话元数据写入失败")?;
 
             self.emit(
                 &session_id,
@@ -610,7 +686,6 @@ impl AgentRunner {
             } else {
                 steps_since_planner = steps_since_planner.saturating_add(1);
             }
-            user_steered_since_last_step = false;
             pending_visual_fallback = false;
 
             if resp.tool_calls.is_empty() {
@@ -628,6 +703,11 @@ impl AgentRunner {
                 messages.push(ChatMessage::user(
                     "Please invoke a concrete tool call (or call `done(summary)` if the goal is complete).",
                 ));
+                checkpoints
+                    .append(&self.store, &session_id, checkpoint(step, meta.turns, &messages))
+                    .await
+                    .context("会话检查点写入失败")?;
+                last_checkpointed_step = step;
                 continue;
             }
 
@@ -676,46 +756,20 @@ impl AgentRunner {
                 }
             }
 
-            // Inject any mid-run user steering delivered while tools executed
-            if drain_steer_messages(self, &session_id, step, &mut steer_rx, &mut messages).await {
-                user_steered_since_last_step = true;
-            }
-
-            // Append per-step checkpoint for deterministic session/fork branching.
-            let cp_messages = strip_images_for_checkpoint(&sanitize_tool_call_history(&messages));
-            if let Err(err) = self
-                .store
-                .append_step_checkpoint(
-                    &session_id,
-                    &StepCheckpoint {
-                        step,
-                        turn: meta.turns,
-                        saved_at: Utc::now(),
-                        messages: cp_messages,
-                    },
-                )
+            checkpoints
+                .append(&self.store, &session_id, checkpoint(step, meta.turns, &messages))
                 .await
-            {
-                warn!(step, error = %err, "failed to record step checkpoint");
-            } else {
-                last_checkpointed_step = step;
-            }
+                .context("会话检查点写入失败")?;
+            last_checkpointed_step = step;
         }
 
+        // Close admission before finalization and release every queued receipt.
+        steering::close(self, &session_id, steer_rx).await;
         if total_steps > last_checkpointed_step {
-            let cp_messages = strip_images_for_checkpoint(&sanitize_tool_call_history(&messages));
-            let _ = self
-                .store
-                .append_step_checkpoint(
-                    &session_id,
-                    &StepCheckpoint {
-                        step: total_steps,
-                        turn: meta.turns,
-                        saved_at: Utc::now(),
-                        messages: cp_messages,
-                    },
-                )
-                .await;
+            checkpoints
+                .append(&self.store, &session_id, checkpoint(total_steps, meta.turns, &messages))
+                .await
+                .context("会话检查点写入失败")?;
         }
 
         self.finalize_session(
@@ -746,7 +800,6 @@ impl AgentRunner {
         meta.summary = final_summary.clone();
         meta.updated_at = Utc::now();
         meta.total_steps = total_steps;
-        let _ = self.store.write_meta(meta).await;
 
         // Reward XP & track real-world success rate for any cultivated skill used during this run
         if let Some(ref sk_store) = self.skills {
@@ -759,8 +812,7 @@ impl AgentRunner {
         // Save multi-turn conversation checkpoint (sanitize tool-call pairing & strip base64 image blobs)
         let sanitized_messages = sanitize_tool_call_history(messages);
         let slim_messages = strip_images_for_checkpoint(&sanitized_messages);
-        let _ = self
-            .store
+        self.store
             .save_conversation_state(&ConversationState {
                 session_id: session_id.to_string(),
                 turns: meta.turns,
@@ -770,9 +822,10 @@ impl AgentRunner {
                 total_completion_tokens: meta.total_completion_tokens,
                 messages: slim_messages,
             })
-            .await;
+            .await
+            .context("会话状态写入失败")?;
 
-        self.emit(
+        let finished = TrajectoryStore::make_event(
             session_id,
             HarnessEvent::SessionFinished {
                 status: final_status,
@@ -783,8 +836,13 @@ impl AgentRunner {
                 total_completion_tokens: meta.total_completion_tokens,
                 action_cards,
             },
-        )
-        .await;
+        );
+        self.store
+            .append_filtered_event(&finished)
+            .await
+            .context("会话结束事件写入失败")?;
+        self.store.write_meta(meta).await.context("会话元数据写入失败")?;
+        let _ = self.events_tx.send(finished);
 
         // Enforce automatic retention policy (max_sessions & 512MB ceiling)
         if self.cfg.max_sessions > 0 {
@@ -815,38 +873,16 @@ impl AgentRunner {
     }
 }
 
-async fn drain_steer_messages(
-    runner: &AgentRunner,
-    session_id: &str,
-    step: u32,
-    steer_rx: &mut Option<mpsc::UnboundedReceiver<String>>,
-    messages: &mut Vec<ChatMessage>,
-) -> bool {
-    let Some(rx) = steer_rx.as_mut() else {
-        return false;
-    };
-    let mut received = false;
-    while let Ok(raw) = rx.try_recv() {
-        let text = raw.trim().to_string();
-        if text.is_empty() {
-            continue;
-        }
-        received = true;
-        runner
-            .emit(
-                session_id,
-                HarnessEvent::UserSteered {
-                    step,
-                    text: text.clone(),
-                },
-            )
-            .await;
-        messages.push(ChatMessage::user(format!(
-            "[User Steering Mid-Run]: {}",
-            text
-        )));
+fn complete_lines(pending: &mut String, delta: Option<String>) -> Option<String> {
+    let delta = delta?;
+    let has_line = delta.contains('\n');
+    pending.push_str(&delta);
+    // Keep multiline keys together for the final scrub.
+    if !has_line || pending.contains("-----BEGIN ") {
+        return None;
     }
-    received
+    let end = pending.rfind('\n')? + 1;
+    Some(pending.drain(..end).collect())
 }
 
 async fn prepare_turn_attachments(
@@ -878,7 +914,7 @@ async fn prepare_turn_attachments(
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("attachment");
-        let safe_name: String = base_name
+        let safe_name: String = mh_policy::redact_record_text(base_name)
             .chars()
             .map(|c| {
                 if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
@@ -931,7 +967,7 @@ async fn prepare_turn_attachments(
         }
         if let Some(raw_txt) = text_opt {
             let safe_txt = runner.sanitize_text_for_llm(raw_txt);
-            let _ = tokio::fs::write(&disk_path, safe_txt.as_bytes()).await;
+            let _ = tokio::fs::write(&disk_path, mh_policy::redact_record_text(&safe_txt)).await;
             let body = if inline_limit > 0 && safe_txt.chars().count() > inline_limit {
                 if let Ok(Some(spilled)) = spill_store
                     .maybe_spill(

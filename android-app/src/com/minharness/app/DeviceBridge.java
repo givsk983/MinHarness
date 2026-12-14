@@ -814,9 +814,13 @@ public final class DeviceBridge {
 
         if (dumpedRoots == 0) {
             AccessibilityNodeInfo root = uiAutomation.getRootInActiveWindow();
-            if (root == null) {
+            // The globally active window may belong to a secondary display.
+            AccessibilityWindowInfo window = root != null ? root.getWindow() : null;
+            if (root == null || (Build.VERSION.SDK_INT >= 30
+                    && (window == null || window.getDisplayId() != Display.DEFAULT_DISPLAY))) {
+                if (root != null) root.recycle();
                 out.put("ok", false);
-                out.put("error", "no active accessibility window");
+                out.put("error", "no active main-display accessibility window");
                 return out;
             }
             CharSequence pkg = root.getPackageName();

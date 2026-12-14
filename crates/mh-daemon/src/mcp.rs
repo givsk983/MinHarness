@@ -1073,6 +1073,7 @@ async fn call_mcp_tool(
             let (sid_slot, join_handle) = crate::web::spawn_agent_task(
                 st,
                 StartTaskParams {
+                    new_session_id: None,
                     task,
                     session_id: None,
                     provider_id: None,

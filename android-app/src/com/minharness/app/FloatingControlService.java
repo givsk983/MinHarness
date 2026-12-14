@@ -192,6 +192,8 @@ public class FloatingControlService extends Service {
         }
     };
     private final ExecutorService io = Executors.newFixedThreadPool(3);
+    private final TaskControls controls = new TaskControls(io, this::refreshInitialStatus,
+        message -> Toast.makeText(this, message, Toast.LENGTH_SHORT).show());
     private final HarnessApi.EventCallback sseListener = new HarnessApi.EventCallback() {
         @Override
         public void onConnectionState(boolean connected) {
@@ -200,6 +202,8 @@ public class FloatingControlService extends Service {
                 refreshInitialStatus();
             } else {
                 mainHandler.post(() -> {
+                    controls.selection.disconnect();
+                    controls.draw();
                     engineOnline = false;
                     if (!taskRunning && currentApprovalId == null) {
                         islandCompletedFlash = false;
@@ -338,7 +342,7 @@ public class FloatingControlService extends Service {
 
             @Override
             public void onStopTaskRequested() {
-                stopCurrentTask();
+                controls.stopPreview();
             }
         });
         createOverlay();
@@ -351,7 +355,7 @@ public class FloatingControlService extends Service {
         if (intent != null) {
             String action = intent.getAction();
             if (ACTION_STOP_TASK.equals(action)) {
-                stopCurrentTask();
+                controls.stop(intent.getData() == null ? null : intent.getData().getSchemeSpecificPart());
                 return START_STICKY;
             }
             if (ACTION_SHOW_VDISPLAY_PREVIEW.equals(action)) {
@@ -427,6 +431,7 @@ public class FloatingControlService extends Service {
 
     @Override
     public void onDestroy() {
+        controls.close();
         isRunning = false;
         vdisplayPreviewVisible = false;
         notifyPreviewStateListeners();
@@ -456,6 +461,7 @@ public class FloatingControlService extends Service {
         Notification notif = LiveUpdateNotifier.buildNotification(
             this,
             liveUpdatesEnabled,
+            controls.selection.target(),
             taskRunning,
             currentApprovalId != null,
             notifCur,
@@ -475,6 +481,7 @@ public class FloatingControlService extends Service {
     private String computeNotifSignature() {
         boolean awaiting = currentApprovalId != null;
         return liveUpdatesEnabled
+            + "|" + controls.selection.target()
             + "|" + taskRunning
             + "|" + awaiting
             + "|" + currentStep
@@ -498,6 +505,7 @@ public class FloatingControlService extends Service {
         Notification notif = LiveUpdateNotifier.buildNotification(
             this,
             liveUpdatesEnabled,
+            controls.selection.target(),
             taskRunning,
             currentApprovalId != null,
             notifCur,
@@ -748,7 +756,7 @@ public class FloatingControlService extends Service {
         LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(Theme.dp(this, 24), Theme.dp(this, 24));
         sLp.leftMargin = Theme.dp(this, 9);
         capsuleStopBtn.setVisibility(View.GONE);
-        capsuleStopBtn.setOnClickListener(v -> stopCurrentTask());
+        capsuleStopBtn.setOnClickListener(v -> controls.stop());
         capsule.addView(capsuleStopBtn, sLp);
 
         capsule.setOnTouchListener(new View.OnTouchListener() {
@@ -872,7 +880,7 @@ public class FloatingControlService extends Service {
         LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(Theme.dp(this, 22), Theme.dp(this, 22));
         sLp.leftMargin = Theme.dp(this, 6);
         islandStopBtn.setVisibility(View.GONE);
-        islandStopBtn.setOnClickListener(v -> stopCurrentTask());
+        islandStopBtn.setOnClickListener(v -> controls.stop());
         islandRightWing.addView(islandStopBtn, sLp);
 
         islandBar.addView(islandRightWing);
@@ -1177,6 +1185,12 @@ public class FloatingControlService extends Service {
         cLp.leftMargin = Theme.dp(this, 6);
         top.addView(collapse, cLp);
         miniSheet.addView(top);
+        miniSheet.addView(controls.build(this, true, sid -> {
+            controls.selection.prefer(sid);
+            controls.draw();
+            switchSession(sid);
+            refreshInitialStatus();
+        }));
 
         // Inline HITL approval card (with clear risk badge + collapsible bounded action preview)
         approvalBox = new LinearLayout(this);
@@ -1457,9 +1471,9 @@ public class FloatingControlService extends Service {
             if (taskRunning) {
                 String txt = taskInput.getText().toString().trim();
                 if (!txt.isEmpty()) {
-                    steerCurrentTask(txt);
+                    if (controls.steer(txt)) taskInput.setText("");
                 } else {
-                    stopCurrentTask();
+                    controls.stop();
                 }
             } else {
                 launchQuickTask();
@@ -1562,7 +1576,7 @@ public class FloatingControlService extends Service {
                 } else {
                     String sid = res.optString("session_id", "");
                     if (!sid.isEmpty() && !"null".equals(sid)) {
-                        lastSessionId = sid;
+                        mainHandler.post(() -> bindLaunch(sid));
                     }
                 }
             } catch (Exception e) {
@@ -1605,7 +1619,7 @@ public class FloatingControlService extends Service {
                 } else {
                     String sid = res.optString("session_id", "");
                     if (!sid.isEmpty() && !"null".equals(sid)) {
-                        lastSessionId = sid;
+                        mainHandler.post(() -> bindLaunch(sid));
                     }
                 }
             } catch (Exception e) {
@@ -1732,41 +1746,25 @@ public class FloatingControlService extends Service {
         }
     }
 
-    private void steerCurrentTask(String text) {
-        if (taskInput == null || text == null || text.trim().isEmpty()) return;
-        String sid = lastSessionId;
-        if (sid == null || sid.isEmpty() || "null".equals(sid)) {
-            Toast.makeText(this, "当前会话 ID 尚未就绪，稍等再试", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        final String clean = text.trim();
-        taskInput.setText("");
-        updateSheetActionButton();
-        appendStep("插话：" + clean);
-        io.execute(() -> {
-            try {
-                JSONObject res = HarnessApi.steerTask(sid, clean);
-                if (!res.optBoolean("ok", false)) {
-                    String err = res.optString("error", "插话失败");
-                    mainHandler.post(() -> Toast.makeText(this, err, Toast.LENGTH_SHORT).show());
-                }
-            } catch (Exception e) {
-                mainHandler.post(() -> Toast.makeText(this, "插话失败: " + e.getMessage(), Toast.LENGTH_SHORT).show());
-            }
-        });
+    private void bindLaunch(String sid) {
+        controls.selection.launched(sid);
+        controls.draw();
+        switchSession(sid);
+        refreshInitialStatus();
     }
 
-    private void stopCurrentTask() {
-        final String targetSid = (lastSessionId != null && !lastSessionId.isEmpty() && !"null".equals(lastSessionId))
-            ? lastSessionId
-            : null;
-        io.execute(() -> {
-            try {
-                HarnessApi.stopTask(targetSid);
-                mainHandler.post(() -> appendStep("已触发急停"));
-            } catch (Exception ignored) {
-            }
-        });
+    private void switchSession(String sid) {
+        lastSessionId = sid;
+        currentApprovalId = currentApprovalScopeKey = null;
+        if (approvalBox != null) approvalBox.setVisibility(View.GONE);
+        recentSteps.clear();
+        if (statusFeed != null) statusFeed.setText("");
+        currentStep = todoCompleted = todoTotal = 0;
+        todoActiveTitle = "";
+        if (sid != null) {
+            setStatusLabels(true, "执行中…", "执行中", "", "运行中",
+                "MinHarness · 执行中", controls.selection.tasks.get(sid), true);
+        }
     }
 
     private void sendApproval(boolean approved) {
@@ -1828,6 +1826,8 @@ public class FloatingControlService extends Service {
                 if (!res.optBoolean("ok", false)) {
                     String err = res.optString("error", "继续执行失败");
                     mainHandler.post(() -> Toast.makeText(this, err, Toast.LENGTH_LONG).show());
+                } else {
+                    mainHandler.post(() -> bindLaunch(res.optString("session_id")));
                 }
             } catch (Exception e) {
                 mainHandler.post(() -> Toast.makeText(this, "引擎未连接", Toast.LENGTH_SHORT).show());
@@ -1836,6 +1836,7 @@ public class FloatingControlService extends Service {
     }
 
     private void refreshInitialStatus() {
+        long ticket = controls.selection.ticket();
         io.execute(() -> {
             try {
                 JSONObject cfgResp = HarnessApi.getConfig();
@@ -1848,17 +1849,17 @@ public class FloatingControlService extends Service {
             }
             try {
                 JSONObject s = HarnessApi.getStatus();
-                boolean running = s.optBoolean("running", false);
-                String activeSid = s.optString("active_session_id", "");
-                String lastSid = s.optString("last_session_id", "");
-                if (!activeSid.isEmpty() && !"null".equals(activeSid)) {
-                    lastSessionId = activeSid;
-                } else if (!lastSid.isEmpty() && !"null".equals(lastSid)) {
-                    lastSessionId = lastSid;
-                }
-                JSONArray pending = s.optJSONArray("pending_approvals");
                 mainHandler.post(() -> {
+                    if (!controls.restore(ticket, s)) return;
                     engineOnline = true;
+                    String id = controls.selection.target();
+                    if (!java.util.Objects.equals(lastSessionId, id)) switchSession(id);
+                    boolean running = id != null;
+                    if (!running && !controls.selection.tasks.isEmpty()) {
+                        setStatusLabels(true, "选择任务", "选择任务", "", "待选择",
+                            "MinHarness · 选择任务", "请展开悬浮窗或在主界面选择任务", false);
+                        return;
+                    }
                     if (running) {
                         pausedSessionId = null;
                         if (maxStepsBox != null) {
@@ -1894,19 +1895,17 @@ public class FloatingControlService extends Service {
                             updateDotColors();
                         }
                     }
-                    if (pending != null && pending.length() > 0) {
-                        JSONObject p = pending.optJSONObject(0);
-                        if (p != null) {
-                            showApprovalOverlay(
-                                p.optString("request_id"),
-                                p.optInt("step"),
-                                p.optString("reason"),
-                                p.optString("risk", ""),
-                                p.optJSONObject("action"),
-                                p.optJSONArray("options"),
-                                p.optString("scope_key", "")
-                            );
-                        }
+                    JSONObject p = controls.approval(s);
+                    if (p != null) {
+                        showApprovalOverlay(
+                            p.optString("request_id"),
+                            p.optInt("step"),
+                            p.optString("reason"),
+                            p.optString("risk", ""),
+                            p.optJSONObject("action"),
+                            p.optJSONArray("options"),
+                            p.optString("scope_key", "")
+                        );
                     }
                 });
             } catch (Exception ignored) {
@@ -1917,9 +1916,7 @@ public class FloatingControlService extends Service {
     private void handleEvent(JSONObject ev) {
         String type = ev.optString("type");
         String evSid = ev.optString("session_id", "");
-        if (!evSid.isEmpty() && !"null".equals(evSid)) {
-            lastSessionId = evSid;
-        }
+        if (!controls.accepts(ev)) return;
         if ("session_started".equals(type)) {
             recentSteps.clear();
             currentStep = 0;
@@ -2099,8 +2096,8 @@ public class FloatingControlService extends Service {
                     vdisplayPreview.nudgeRefresh();
                 }
             }
-        } else if ("user_steered".equals(type)) {
-            appendStep("插话：" + ev.optString("text", ""));
+        } else if ("user_steered".equals(type) || "steer_undelivered".equals(type)) {
+            appendStep(controls.terminal(ev, false));
         } else if ("session_forked".equals(type)) {
             appendStep("检查点分叉 #" + ev.optInt("forked_from_step"));
         } else if ("approval_requested".equals(type)) {

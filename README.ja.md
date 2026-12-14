@@ -2,6 +2,8 @@
 
 # MinHarness
 
+[ソース版 v0.5.3 · Android versionCode 8](docs/v0.5.3.md)
+
 Root 化された Android（Android 11–17 / KernelSU）向けの軽量 Rust 製 AI GUI & Root/KernelSU 自動化ハーネスです。DeepSeek Harness（`dsh`）に着想を得て設計されています。
 
 [![Release](https://img.shields.io/github/v/release/givsk983/MinHarness?style=flat-square&label=Release)](https://github.com/givsk983/MinHarness/releases/latest)

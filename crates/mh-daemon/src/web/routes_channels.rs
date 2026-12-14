@@ -267,6 +267,8 @@ async fn handle_webhook_inbound_for(
             "ok": res.ok,
             "authorized": true,
             "steered": res.steered,
+            "steer_id": res.steer_id,
+            "steer_status": res.steer_status,
             "session_id": res.session_id,
             "reply": res.reply_text,
         })),

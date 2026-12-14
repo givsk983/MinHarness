@@ -150,7 +150,7 @@ impl JobManager {
                 raw_output
             };
 
-            let preview = take_head_chars(bounded_output.trim(), 220).to_string();
+            let preview = take_head_chars(&mh_policy::redact_record_text(bounded_output.trim()), 220).to_string();
             {
                 let mut guard = inner_map.write().await;
                 if let Some(entry) = guard.get_mut(&jid) {

@@ -1,0 +1,13 @@
+const fs = require('node:fs'), vm = require('node:vm');
+const html = fs.readFileSync('crates/mh-daemon/web/index.html','utf8');
+const re = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
+const scripts = [...html.matchAll(re)].map(m => m[0].includes('src="/task-control.js"') ? fs.readFileSync('crates/mh-daemon/web/task-control.js', 'utf8') : m[1]);
+scripts.forEach(js => new vm.Script(js));
+const ids = [...html.replace(re,'').matchAll(/\sid=["']([^"']+)["']/g)].map(m=>m[1]);
+const refs = [...scripts.join('\n').matchAll(/getElementById\(\s*['"]([^'"]+)['"]\s*\)/g)].map(m=>m[1]);
+const templates = [...scripts.join('\n').matchAll(/\sid=["']([^"'$]+)["']/g)].map(m=>m[1]);
+const dynamic = [...new Set(refs.filter(id=>!ids.includes(id)))];
+const missing = dynamic.filter(id=>!templates.includes(id));
+const dup = ids.filter((id,i)=>ids.indexOf(id)!==i);
+console.log({scripts:scripts.length,ids:ids.length,refs:refs.length,unique:new Set(refs).size,dynamic,missing,dup});
+if (!html.includes('src="/task-control.js"') || scripts.length < 2 || !refs.length || missing.length || dup.length) process.exitCode=1;

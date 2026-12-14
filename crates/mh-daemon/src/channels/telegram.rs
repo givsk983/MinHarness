@@ -1,3 +1,4 @@
+use super::inbox::Incoming;
 use super::router::{
     route_inbound_callback, route_inbound_message, InboundCallback, InboundMessage,
 };
@@ -10,8 +11,15 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use std::time::Duration;
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
+
+#[derive(Serialize, Deserialize)]
+enum TelegramInbound {
+    Message(InboundMessage),
+    Callback(InboundCallback),
+    CallbackNotice { id: String, authorized: bool },
+}
 
 pub struct TelegramAdapter {
     cfg: ChannelConfig,
@@ -251,95 +259,90 @@ impl ChannelAdapter for TelegramAdapter {
     }
 
     async fn run_inbound_loop(&self, state: Arc<WebState>, cancel: CancellationToken) {
-        let mut offset: Option<i64> = state
-            .channels
-            .get_cursor(&self.cfg.id)
-            .await
-            .and_then(|s| s.parse::<i64>().ok());
-        let mut backoff_secs = 1u64;
-
-        loop {
-            if cancel.is_cancelled() {
-                break;
-            }
-            let updates_res = tokio::select! {
-                _ = cancel.cancelled() => break,
-                res = self.poll_updates(offset) => res,
-            };
-
-            match updates_res {
-                Ok(updates) => {
-                    backoff_secs = 1;
-                    state.channels.set_runtime_running(&self.cfg.id).await;
-                    for upd in updates {
-                        if let Some(uid) = upd.get("update_id").and_then(Value::as_i64) {
-                            let next = uid + 1;
-                            offset = Some(next);
-                            let _ = state
-                                .channels
-                                .set_cursor(&self.cfg.id, &next.to_string())
-                                .await;
-                        }
-                        if let Some(msg) = upd.get("message") {
-                            self.handle_message_update(&state, msg).await;
-                        } else if let Some(cb) = upd.get("callback_query") {
-                            self.handle_callback_update(&state, cb).await;
-                        }
+        state.channels.run_polling(
+            &self.cfg.id, ChannelKind::Telegram, &cancel,
+            |cursor| self.fetch_inbound(cursor),
+            |delivery| async {
+                match delivery {
+                    TelegramInbound::Message(msg) => self.handle_message_update(&state, msg).await,
+                    TelegramInbound::Callback(cb) => self.handle_callback_update(&state, cb).await,
+                    TelegramInbound::CallbackNotice { id, authorized } => {
+                        let text = if authorized { "未知回调指令" } else { "未授权操作" };
+                        self.answer_callback_query(&id, text).await;
                     }
                 }
-                Err(err) => {
-                    tracing::warn!(channel_id = %self.cfg.id, error = %err, "Telegram getUpdates error");
-                    state
-                        .channels
-                        .set_runtime_error(&self.cfg.id, err.to_string())
-                        .await;
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
-                    }
-                    backoff_secs = (backoff_secs * 2).min(30);
-                }
-            }
-        }
+            },
+        ).await;
     }
 }
 
 impl TelegramAdapter {
-    async fn handle_message_update(&self, state: &Arc<WebState>, msg: &Value) {
-        if msg
-            .pointer("/from/is_bot")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            return;
+    async fn fetch_inbound(&self, cursor: Option<String>) -> Result<(Option<String>, Vec<Incoming<TelegramInbound>>)> {
+        let offset = cursor.as_deref().map(str::parse::<i64>).transpose()
+            .context("invalid Telegram update cursor")?;
+        let mut updates = self.poll_updates(offset).await?.into_iter()
+            .map(|update| {
+                let id = update.get("update_id").and_then(Value::as_i64).context("Telegram update lacks update_id")?;
+                Ok((id, update))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        updates.sort_by_key(|(id, _)| *id);
+        let mut incoming = Vec::new();
+        let mut next = None;
+        for (id, update) in updates {
+            if offset.is_some_and(|offset| id < offset) {
+                continue;
+            }
+            next = Some(id.checked_add(1).context("Telegram update_id overflow")?.to_string());
+            if let Some((payload, persist)) = self.normalize_inbound(&update) {
+                incoming.push(Incoming { id: id.to_string(), payload, persist });
+            }
         }
-        let Some(chat_id) = json_id_to_string(msg.pointer("/chat/id")) else {
-            return;
-        };
-        let user_id = json_id_to_string(msg.pointer("/from/id")).unwrap_or_default();
-        let text = msg
-            .get("text")
-            .or_else(|| msg.get("caption"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if text.is_empty() {
-            return;
-        }
-        let message_id = json_id_to_string(msg.get("message_id"));
+        Ok((next, incoming))
+    }
 
-        let res = route_inbound_message(
-            state,
-            InboundMessage {
+    fn normalize_inbound(&self, update: &Value) -> Option<(TelegramInbound, bool)> {
+        if let Some(msg) = update.get("message") {
+            if msg.pointer("/from/is_bot").and_then(Value::as_bool).unwrap_or(false) {
+                return None;
+            }
+            let chat_id = json_id_to_string(msg.pointer("/chat/id"))?;
+            let user_id = json_id_to_string(msg.pointer("/from/id")).unwrap_or_default();
+            super::router::authorize_inbound(&self.cfg, &chat_id, &user_id).ok()?;
+            let text = msg.get("text").or_else(|| msg.get("caption"))?.as_str()?.trim();
+            if text.is_empty() {
+                return None;
+            }
+            let persist = mh_policy::redact_record_text(text) == text;
+            return Some((TelegramInbound::Message(InboundMessage {
                 channel_id: self.cfg.id.clone(),
-                chat_id: chat_id.clone(),
+                chat_id,
                 user_id,
-                text,
-                message_id,
-            },
-        )
-        .await;
+                text: text.to_string(),
+                message_id: json_id_to_string(msg.get("message_id")),
+            }), persist));
+        }
+        let cb = update.get("callback_query")?;
+        let chat_id = json_id_to_string(cb.pointer("/message/chat/id")).unwrap_or_default();
+        let user_id = json_id_to_string(cb.pointer("/from/id")).unwrap_or_default();
+        let callback_id = json_id_to_string(cb.get("id"));
+        let data = cb.get("data").and_then(Value::as_str).unwrap_or_default();
+        let Some((approved, allow_session_scope, request_id)) = parse_tg_callback_data(data) else {
+            return callback_id.map(|id| (TelegramInbound::CallbackNotice { id, authorized: true }, true));
+        };
+        if super::router::authorize_inbound(&self.cfg, &chat_id, &user_id).is_err() {
+            return callback_id.map(|id| (TelegramInbound::CallbackNotice { id, authorized: false }, true));
+        }
+        let persist = mh_policy::redact_record_text(&request_id) == request_id;
+        Some((TelegramInbound::Callback(InboundCallback {
+            channel_id: self.cfg.id.clone(), chat_id, user_id, callback_id,
+            request_id, approved, allow_session_scope, note: None,
+        }), persist))
+    }
+
+    async fn handle_message_update(&self, state: &Arc<WebState>, msg: InboundMessage) {
+        let chat_id = msg.chat_id.clone();
+        let res = route_inbound_message(state, msg).await;
         if res.authorized {
             if let Some(reply) = res.reply_text {
                 let _ = self.send_text(&chat_id, &reply).await;
@@ -348,33 +351,10 @@ impl TelegramAdapter {
         }
     }
 
-    async fn handle_callback_update(&self, state: &Arc<WebState>, cb: &Value) {
-        let cb_id = cb.get("id").and_then(Value::as_str).unwrap_or("");
-        let user_id = json_id_to_string(cb.pointer("/from/id")).unwrap_or_default();
-        let chat_id = json_id_to_string(cb.pointer("/message/chat/id")).unwrap_or_default();
-        let data = cb.get("data").and_then(Value::as_str).unwrap_or("");
-
-        let Some((approved, allow_session_scope, request_id)) = parse_tg_callback_data(data) else {
-            if !cb_id.is_empty() {
-                self.answer_callback_query(cb_id, "未知回调指令").await;
-            }
-            return;
-        };
-
-        let res = route_inbound_callback(
-            state,
-            InboundCallback {
-                channel_id: self.cfg.id.clone(),
-                chat_id: chat_id.clone(),
-                user_id,
-                callback_id: (!cb_id.is_empty()).then(|| cb_id.to_string()),
-                request_id,
-                approved,
-                allow_session_scope,
-                note: None,
-            },
-        )
-        .await;
+    async fn handle_callback_update(&self, state: &Arc<WebState>, cb: InboundCallback) {
+        let cb_id = cb.callback_id.clone().unwrap_or_default();
+        let chat_id = cb.chat_id.clone();
+        let res = route_inbound_callback(state, cb).await;
 
         if !cb_id.is_empty() {
             let toast = if !res.authorized {
@@ -382,7 +362,7 @@ impl TelegramAdapter {
             } else {
                 res.reply_text.as_deref().unwrap_or("已处理")
             };
-            self.answer_callback_query(cb_id, toast).await;
+            self.answer_callback_query(&cb_id, toast).await;
         }
         if res.authorized {
             if let Some(reply) = res.reply_text {

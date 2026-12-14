@@ -6,8 +6,7 @@ use mh_core::{
 };
 use mh_policy::PolicyMode;
 use mh_scheduler::{
-    cron::utc_to_fixed, resolve_tz_offset_secs, sleep_until_alarm, spawn_system_sentinel_watcher,
-    ScheduledJob, SentinelEvent,
+    sleep_until_alarm, spawn_system_sentinel_watcher, ScheduledJob, SentinelEvalReport, SentinelEvent,
 };
 use serde::Serialize;
 use std::sync::Arc;
@@ -98,7 +97,15 @@ pub async fn handle_sentinel_event(
         .clone();
     let now = Utc::now();
     let report = state.sentinel_eval.evaluate(&jobs, &ev, &privacy, now);
+    dispatch_sentinel_matches(state, ev, now, report).await
+}
 
+pub(crate) async fn dispatch_sentinel_matches(
+    state: &Arc<WebState>,
+    ev: SentinelEvent,
+    now: chrono::DateTime<Utc>,
+    mut report: SentinelEvalReport,
+) -> anyhow::Result<SentinelDispatchSummary> {
     if report.matched.is_empty() {
         return Ok(SentinelDispatchSummary {
             matched_count: 0,
@@ -113,25 +120,22 @@ pub async fn handle_sentinel_event(
     let mut ids = Vec::with_capacity(report.matched.len());
 
     for m in report.matched {
-        let tz_off = resolve_tz_offset_secs(m.job.timezone.as_deref());
-        let local_date = utc_to_fixed(now, tz_off)
-            .date_naive()
-            .format("%Y-%m-%d")
-            .to_string();
-        if let Err(err) = state
-            .scheduler
-            .mark_event_job_triggered(&m.job.id, now, &local_date)
-            .await
-        {
-            warn!(job_id = %m.job.id, error = %err, "failed updating event job stats");
-            continue;
-        }
-        ids.push(m.job.id.clone());
+        let job = match state.scheduler.claim_event_job(&m.job, now).await {
+            Ok(Some(job)) => job,
+            Ok(None) => {
+                report.skipped_guards.push(format!("{}:claim_rejected", m.job.id));
+                continue;
+            }
+            Err(err) => {
+                warn!(job_id = %m.job.id, error = %err, "failed claiming event job");
+                continue;
+            }
+        };
+        ids.push(job.id.clone());
         let st = state.clone();
         let src = source.clone();
         let payload = payload_str.clone();
         let ctx = m.context_summary;
-        let job = m.job;
         tokio::spawn(async move {
             execute_scheduled_job(st, job, &src, &payload, ctx).await;
         });
@@ -196,6 +200,7 @@ async fn execute_scheduled_job(
         match spawn_agent_task(
             &state,
             StartTaskParams {
+                new_session_id: None,
                 task: task_prompt.clone(),
                 session_id: None,
                 provider_id: None,

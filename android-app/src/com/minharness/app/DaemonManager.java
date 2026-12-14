@@ -1,5 +1,7 @@
 package com.minharness.app;
 
+import static com.minharness.app.DaemonProcess.q;
+
 import android.content.Context;
 import android.content.SharedPreferences;
 import org.json.JSONObject;
@@ -311,7 +313,15 @@ public final class DaemonManager {
         }
     }
 
+    private static final Object lifecycleLock = new Object();
+
     public static String startDaemon(Context ctx) throws Exception {
+        synchronized (lifecycleLock) {
+            return startLocked(ctx);
+        }
+    }
+
+    private static String startLocked(Context ctx) throws Exception {
         ensureDefaultConfig(ctx);
         String token = getOrCreateAuthToken(ctx);
         HarnessApi.setAuthToken(token);
@@ -330,6 +340,15 @@ public final class DaemonManager {
         File pid = getPidFile(ctx);
         File traj = getTrajectoriesDir(ctx);
 
+        stopOwned(ctx);
+        String bindAddr = getBindAddr(ctx);
+        try (java.net.ServerSocket probe = new java.net.ServerSocket()) {
+            probe.setReuseAddress(true);
+            probe.bind(new java.net.InetSocketAddress(getBindHost(ctx), getPort(ctx)));
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("无法绑定 " + bindAddr + "，请检查端口是否已被占用", e);
+        }
+
         // Rotate oversized daemon log so it never consumes unlimited storage
         if (log.exists() && log.length() > MAX_LOG_BYTES) {
             File oldLog = new File(ctx.getFilesDir(), "daemon.log.old");
@@ -337,13 +356,8 @@ public final class DaemonManager {
             log.renameTo(oldLog);
         }
 
-        // Stop any previous instance cleanly (including KSU module `minharness` binary if conflicting on port)
-        String bindAddr = getBindAddr(ctx);
         String cmd =
-            "if [ -f " + q(pid.getAbsolutePath()) + " ]; then kill $(cat " + q(pid.getAbsolutePath()) + ") 2>/dev/null || true; fi; " +
-            "killall libminharness.so 2>/dev/null || true; " +
-            "killall minharness 2>/dev/null || true; " +
-            "sleep 0.25; " +
+            "[ ! -L " + q(pid.getAbsolutePath()) + " ] || exit 1; " +
             "chmod 755 " + q(bin.getAbsolutePath()) + " 2>/dev/null || true; " +
             "mkdir -p " + q(traj.getAbsolutePath()) + "; " +
             "echo '=== MinHarness daemon launch ===' >> " + q(log.getAbsolutePath()) + "; " +
@@ -359,7 +373,8 @@ public final class DaemonManager {
         String startedPid = execSu(cmd).trim();
 
         for (int i = 0; i < 25; i++) {
-            if (HarnessApi.isAlive()) {
+            if (HarnessApi.isAlive() && startedPid.equals(
+                    String.valueOf(HarnessApi.getStatus().optInt("daemon_pid", -1)))) {
                 return "引擎已就绪 (PID " + startedPid + ")";
             }
             Thread.sleep(150);
@@ -367,15 +382,19 @@ public final class DaemonManager {
         throw new IllegalStateException("引擎启动超时，日志如下:\n" + readLogTail(ctx, 1200));
     }
 
+    private static void stopOwned(Context ctx) throws Exception {
+        execSu(DaemonProcess.stopCommand(ctx.getPackageName(), getBinaryFile(ctx).getAbsolutePath(),
+                getConfigFile(ctx).getAbsolutePath(), getAuthTokenFile(ctx).getAbsolutePath(),
+                getPidFile(ctx).getAbsolutePath()));
+    }
+
     public static void stopDaemon(Context ctx) {
-        try {
-            File pid = getPidFile(ctx);
-            execSu(
-                "if [ -f " + q(pid.getAbsolutePath()) + " ]; then kill $(cat " + q(pid.getAbsolutePath()) + ") 2>/dev/null || true; rm -f " + q(pid.getAbsolutePath()) + "; fi; " +
-                "killall libminharness.so 2>/dev/null || true; " +
-                "killall minharness 2>/dev/null || true"
-            );
-        } catch (Exception ignored) {
+        synchronized (lifecycleLock) {
+            try {
+                stopOwned(ctx);
+            } catch (Exception e) {
+                android.util.Log.w("MinHarness", "无法确认本实例引擎已停止", e);
+            }
         }
     }
 
@@ -445,7 +464,4 @@ public final class DaemonManager {
         return sb.toString();
     }
 
-    private static String q(String s) {
-        return "'" + s.replace("'", "'\\''") + "'";
-    }
 }

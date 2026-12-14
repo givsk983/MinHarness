@@ -169,7 +169,7 @@ On-Device Native Android App & LSPosed Module Development (Method A, Zero-Gradle
     if !skill_catalog.is_empty() {
         let mut sorted = skill_catalog.to_vec();
         sorted.sort_by(|a, b| a.id.cmp(&b.id));
-        prompt.push_str(&render_catalog_for_prompt(&sorted));
+        prompt.push_str(&mh_policy::redact_pii_text(&render_catalog_for_prompt(&sorted)));
     }
 
     prompt

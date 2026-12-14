@@ -1,4 +1,5 @@
-use super::router::{route_inbound_message, InboundMessage};
+use super::inbox::Incoming;
+use super::router::{authorize_inbound, route_inbound_message, InboundMessage};
 use super::ws_client::{
     html_escape, percent_encode_path_segment, split_text_chunks, ChannelTransport, HttpReq,
 };
@@ -8,7 +9,7 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use std::time::Duration;
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 pub struct MatrixAdapter {
@@ -256,105 +257,58 @@ impl ChannelAdapter for MatrixAdapter {
     }
 
     async fn run_inbound_loop(&self, state: Arc<WebState>, cancel: CancellationToken) {
-        let mut bot_uid = self.cfg.matrix_user_id.trim().to_string();
-        let mut since = state.channels.get_cursor(&self.cfg.id).await;
-        let mut backoff_secs = 1u64;
+        let bot_user_id = OnceCell::new();
+        state.channels.run_polling(
+            &self.cfg.id, ChannelKind::Matrix, &cancel,
+            |cursor| self.fetch_inbound(&bot_user_id, cursor),
+            |message| self.handle_inbound(&state, message),
+        ).await;
+    }
+}
 
-        loop {
-            if cancel.is_cancelled() {
-                break;
+impl MatrixAdapter {
+    async fn fetch_inbound(
+        &self, bot_user_id: &OnceCell<String>, cursor: Option<String>,
+    ) -> Result<(Option<String>, Vec<Incoming<InboundMessage>>)> {
+        let bot_user_id = bot_user_id.get_or_try_init(|| async {
+            if self.cfg.matrix_user_id.trim().is_empty() {
+                self.whoami().await
+            } else {
+                Ok(self.cfg.matrix_user_id.trim().to_owned())
             }
-            if bot_uid.is_empty() {
-                let who_res = tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    res = self.whoami() => res,
-                };
-                match who_res {
-                    Ok(uid) => bot_uid = uid,
-                    Err(err) => {
-                        state
-                            .channels
-                            .set_runtime_error(&self.cfg.id, err.to_string())
-                            .await;
-                        tokio::select! {
-                            _ = cancel.cancelled() => break,
-                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
-                        }
-                        backoff_secs = (backoff_secs * 2).min(30);
-                        continue;
-                    }
+        }).await?;
+        let timeout = if cursor.is_some() { 25_000 } else { 0 };
+        let sync = self.sync(cursor.as_deref(), timeout).await?;
+        let next = sync.get("next_batch").and_then(Value::as_str)
+            .filter(|s| !s.is_empty()).context("Matrix sync lacks next_batch")?;
+        let mut incoming = Vec::new();
+        // The first sync establishes the starting cursor and skips historical events.
+        if cursor.is_some() {
+            for msg in extract_matrix_sync_messages(&self.cfg.id, bot_user_id, &sync) {
+                if authorize_inbound(&self.cfg, &msg.chat_id, &msg.user_id).is_err() {
+                    continue;
                 }
+                let id = msg.message_id.as_ref().filter(|id| !id.is_empty())
+                    .context("Matrix message lacks event_id")?.clone();
+                let persist = mh_policy::redact_record_text(&msg.text) == msg.text;
+                incoming.push(Incoming { id, payload: msg, persist });
             }
+        }
+        let next = (cursor.as_deref() != Some(next) || !incoming.is_empty()).then(|| next.to_owned());
+        Ok((next, incoming))
+    }
 
-            // Bootstrap initial cursor with timeout=0 so historical backlog is skipped.
-            if since.is_none() {
-                let boot_res = tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    res = self.sync(None, 0) => res,
-                };
-                match boot_res {
-                    Ok(val) => {
-                        if let Some(nb) = val.get("next_batch").and_then(Value::as_str) {
-                            since = Some(nb.to_string());
-                            let _ = state.channels.set_cursor(&self.cfg.id, nb).await;
-                        }
-                        backoff_secs = 1;
-                        state.channels.set_runtime_running(&self.cfg.id).await;
-                    }
-                    Err(err) => {
-                        state
-                            .channels
-                            .set_runtime_error(&self.cfg.id, err.to_string())
-                            .await;
-                        tokio::select! {
-                            _ = cancel.cancelled() => break,
-                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
-                        }
-                        backoff_secs = (backoff_secs * 2).min(30);
-                    }
-                }
-                continue;
+    async fn handle_inbound(&self, state: &Arc<WebState>, message: InboundMessage) {
+        let room_id = message.chat_id.clone();
+        let event_id = message.message_id.clone();
+        let res = route_inbound_message(state, message).await;
+        if res.authorized {
+            if let Some(id) = event_id {
+                self.send_read_receipt(&room_id, &id).await;
             }
-
-            let sync_res = tokio::select! {
-                _ = cancel.cancelled() => break,
-                res = self.sync(since.as_deref(), 25_000) => res,
-            };
-            match sync_res {
-                Ok(val) => {
-                    backoff_secs = 1;
-                    state.channels.set_runtime_running(&self.cfg.id).await;
-                    if let Some(nb) = val.get("next_batch").and_then(Value::as_str) {
-                        since = Some(nb.to_string());
-                        let _ = state.channels.set_cursor(&self.cfg.id, nb).await;
-                    }
-                    let msgs = extract_matrix_sync_messages(&self.cfg.id, &bot_uid, &val);
-                    for m in msgs {
-                        let room_id = m.chat_id.clone();
-                        let ev_id = m.message_id.clone();
-                        let res = route_inbound_message(&state, m).await;
-                        if let Some(ref eid) = ev_id {
-                            self.send_read_receipt(&room_id, eid).await;
-                        }
-                        if res.authorized {
-                            if let Some(reply) = res.reply_text {
-                                let _ = self.send_text(&room_id, &reply).await;
-                                state.channels.mark_outbound(&self.cfg.id).await;
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(channel_id = %self.cfg.id, error = %err, "Matrix /sync error");
-                    state
-                        .channels
-                        .set_runtime_error(&self.cfg.id, err.to_string())
-                        .await;
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
-                    }
-                    backoff_secs = (backoff_secs * 2).min(30);
+            if let Some(reply) = res.reply_text {
+                if self.send_text(&room_id, &reply).await.is_ok() {
+                    state.channels.mark_outbound(&self.cfg.id).await;
                 }
             }
         }

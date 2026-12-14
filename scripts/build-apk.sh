@@ -48,6 +48,12 @@ if [[ "${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-}" != *"max-page-size=163
   export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:+$CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS }-C force-unwind-tables=no -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384 -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe"
 fi
 
+# Android packed relocations are supported from API 23 (APK minSdk 29).
+# Keep the executable uncompressed and directly mappable at 16 KiB.
+if [[ "$CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS" != *"pack-dyn-relocs="* ]]; then
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="$CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS -C link-arg=-Wl,--pack-dyn-relocs=android"
+fi
+
 # Compact bundled SQLite3 flags for ARM64 Android binary size discipline
 export CFLAGS_aarch64_linux_android="${CFLAGS_aarch64_linux_android:+$CFLAGS_aarch64_linux_android }-Oz -fno-unwind-tables -fno-asynchronous-unwind-tables -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_UTF16 -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_OMIT_JSON -DSQLITE_OMIT_COMPLETE -DSQLITE_OMIT_TCL_VARIABLE -DSQLITE_OMIT_EXPLAIN -DSQLITE_OMIT_PROGRESS_CALLBACK"
 
@@ -58,16 +64,16 @@ RUST_BIN="$ROOT_DIR/target/aarch64-linux-android/release/minharness"
 
 if [[ "${1:-}" == "--rebuild-rust" ]]; then
   echo "[0/6] Rebuilding Rust ARM64 release binary..."
-  (cd "$ROOT_DIR" && cargo build --offline --release --target aarch64-linux-android)
+  (cd "$ROOT_DIR" && cargo build --locked --offline --release --target aarch64-linux-android)
 fi
 
-if [[ ! -f "$RUST_BIN" ]]; then
+if [[ "${1:-}" != "--dex-only" && ! -f "$RUST_BIN" ]]; then
   echo "Missing Rust ARM64 binary at $RUST_BIN; building now..."
-  (cd "$ROOT_DIR" && cargo build --offline --release --target aarch64-linux-android)
+  (cd "$ROOT_DIR" && cargo build --locked --offline --release --target aarch64-linux-android)
 fi
 
 rm -rf "$BUILD_DIR"
-mkdir -p "$BUILD_DIR/res_flat" "$BUILD_DIR/gen" "$BUILD_DIR/classes" "$BUILD_DIR/dex" "$BUILD_DIR/apk_stage/lib/arm64-v8a" "$DIST_DIR"
+mkdir -p "$ROOT_DIR/.tools" "$BUILD_DIR/res_flat" "$BUILD_DIR/gen" "$BUILD_DIR/classes" "$BUILD_DIR/dex" "$BUILD_DIR/apk_stage/lib/arm64-v8a" "$DIST_DIR"
 
 echo "[1/6] Compiling Android resources with aapt2..."
 "$BUILD_TOOLS/aapt2" compile --dir "$APP_DIR/res" -o "$BUILD_DIR/res_flat.zip"
@@ -249,6 +255,11 @@ echo "[3/6] Converting bytecode to DEX with d8..."
     --output "$BUILD_DIR/dex"
 )
 
+test -s "$BUILD_DIR/dex/classes.dex"
+if [[ "${1:-}" == "--dex-only" ]]; then
+  exit 0
+fi
+
 echo "[4/6] Bundling classes.dex + Rust ARM64 libminharness.so into APK..."
 cp "$BUILD_DIR/base.apk" "$BUILD_DIR/unaligned.apk"
 cp "$BUILD_DIR/dex/classes.dex" "$BUILD_DIR/apk_stage/classes.dex"
@@ -286,5 +297,11 @@ OUT_APK="$DIST_DIR/MinHarness.apk"
 
 "$BUILD_TOOLS/zipalign" -c -P 16 4 "$OUT_APK"
 
+"$BUILD_TOOLS/apksigner" verify --verbose "$OUT_APK"
+size=$(wc -c < "$OUT_APK")
+if (( size > 7864320 )); then
+  echo "APK exceeds 7.5 MiB ($size bytes)" >&2
+  exit 1
+fi
 ls -lh "$OUT_APK"
 echo "APK built successfully: $OUT_APK"

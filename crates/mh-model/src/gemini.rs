@@ -10,7 +10,6 @@ use reqwest::Client;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
 
 /// Native Google Gemini API (`generateContent` / `streamGenerateContent?alt=sse`) provider.
 pub struct GeminiProvider {
@@ -307,14 +306,6 @@ impl GeminiProvider {
     ) -> std::result::Result<ModelResponse, AttemptError> {
         let endpoint = self.endpoint(stream);
         let req_body = self.build_request_json(messages, tools);
-
-        debug!(
-            endpoint = %endpoint,
-            model = %self.cfg.model,
-            stream,
-            msg_count = messages.len(),
-            "sending Gemini request"
-        );
 
         let mut builder = self
             .http

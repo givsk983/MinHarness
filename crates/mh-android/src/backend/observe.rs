@@ -1,4 +1,4 @@
-use super::shell::{parse_foreground, parse_wm_size};
+use super::shell::{foreground_on, parse_foreground, parse_wm_size, ACTIVITY_FOCUS};
 use super::ShellDeviceBackend;
 use crate::bridge::BridgeDisplayInfo;
 use crate::som::{select_som_marks, SomMark};
@@ -189,10 +189,6 @@ impl ShellDeviceBackend {
         let disp_id = target.display_id();
 
         if disp_id > 0 {
-            let act_cmd = format!(
-                "dumpsys activity activities 2>/dev/null | grep -A 8 -E 'Display #{}' | grep -m 2 -E 'topResumedActivity|mResumedActivity|ResumedActivity'",
-                disp_id
-            );
             let (ui_res, ss_res, act_res) = tokio::join!(
                 self.bridge.dump_ui_on_display(disp_id),
                 async {
@@ -202,7 +198,7 @@ impl ShellDeviceBackend {
                         None
                     }
                 },
-                self.exec_text(&act_cmd, false)
+                self.exec_text(ACTIVITY_FOCUS, false)
             );
             let (xml, bridge_pkg, bridge_disp) = ui_res?;
             let raw_screen = bridge_disp
@@ -210,7 +206,7 @@ impl ShellDeviceBackend {
                 .map(|d| d.screen)
                 .unwrap_or_default();
             let act_text = act_res.unwrap_or_default();
-            let (mut fg_pkg, fg_act) = parse_foreground(&act_text, "");
+            let (mut fg_pkg, fg_act) = foreground_on(disp_id, &act_text, "");
             if fg_pkg == "unknown" {
                 if let Some(bp) = bridge_pkg {
                     fg_pkg = bp;
@@ -258,18 +254,18 @@ impl ShellDeviceBackend {
             });
         }
 
-        let meta_cmd = concat!(
+        let meta_cmd = format!(concat!(
             "wm size; echo '---MH---'; ",
-            "dumpsys activity activities | grep -m 3 -E 'topResumedActivity|mResumedActivity|ResumedActivity'; echo '---MH---'; ",
-            "dumpsys window | grep -m 4 -E 'mCurrentFocus|mFocusedApp|mShowingLockscreen|isStatusBarKeyguard|mDreamingLockscreen'; echo '---MH---'; ",
+            "{}; echo '---MH---'; ",
+            "dumpsys window | grep -E 'Display: mDisplayId=|mCurrentFocus|mFocusedApp|mShowingLockscreen|isStatusBarKeyguard|mDreamingLockscreen'; echo '---MH---'; ",
             "dumpsys input_method | grep -m 3 -E 'mInputShown|mIsInputViewShown'; echo '---MH---'; ",
             "dumpsys power | grep -m 2 -E 'mWakefulness=|Display Power: state='"
-        );
+        ), ACTIVITY_FOCUS);
 
         // Fast path: try persistent DEX bridge first (typically ~100-250ms total!)
         let bridge_ui = self.bridge.dump_ui().await;
         if let Ok((xml, bridge_pkg, bridge_disp)) = bridge_ui {
-            let (meta_res, ss_res) = tokio::join!(self.exec_text(meta_cmd, false), async {
+            let (meta_res, ss_res) = tokio::join!(self.exec_text(&meta_cmd, false), async {
                 if capture_screenshot && !som_overlay {
                     match self.bridge.screenshot(78).await {
                         Ok(pair) => Some(pair),
@@ -334,7 +330,7 @@ impl ShellDeviceBackend {
 
         // Fallback shell path: run meta + XML dump + screenshot CONCURRENTLY (saves ~0.8-1.2s per step!)
         let (meta_res, xml_res, ss_res) = tokio::join!(
-            self.exec_text(meta_cmd, false),
+            self.exec_text(&meta_cmd, false),
             self.capture_ui_xml_shell(),
             async {
                 if capture_screenshot || som_overlay {

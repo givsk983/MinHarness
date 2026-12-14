@@ -605,7 +605,7 @@ async fn run_llm_memory_consolidation(
                 ChatMessage::system(
                     "Consolidate factual memories into minimal deduplicated entries. Output valid JSON only.",
                 ),
-                ChatMessage::user(prompt),
+                ChatMessage::user(mh_policy::redact_pii_text(&prompt)),
             ],
             &[],
         )

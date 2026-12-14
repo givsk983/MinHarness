@@ -100,6 +100,7 @@ public final class LiveUpdateNotifier {
     public static Notification buildNotification(
         Context ctx,
         boolean liveMode,
+        String sessionId,
         boolean running,
         boolean awaitingApproval,
         int currentStep,
@@ -140,8 +141,9 @@ public final class LiveUpdateNotifier {
             .setOnlyAlertOnce(true)
             .setColorized(false);
 
-        if (running || awaitingApproval) {
+        if ((running || awaitingApproval) && TaskSelection.valid(sessionId)) {
             Intent stopIntent = new Intent(ctx, FloatingControlService.class);
+            stopIntent.setData(android.net.Uri.fromParts("minharness", sessionId, null));
             stopIntent.setAction(FloatingControlService.ACTION_STOP_TASK);
             PendingIntent stopPi = PendingIntent.getService(
                 ctx,

@@ -80,6 +80,67 @@ pub struct ScheduledJob {
     pub updated_at: DateTime<Utc>,
 }
 
+pub(crate) enum RunBlock {
+    QuietHours,
+    DailyCap,
+    Cooldown,
+}
+
+impl ScheduledJob {
+    /// The quota follows the job's local date. Cooldown spans midnight and
+    /// also blocks stale events arriving before the latest committed run.
+    pub(crate) fn next_run_count(
+        &self,
+        now: DateTime<Utc>,
+        tz_offset: Option<i32>,
+    ) -> Result<(String, u32), RunBlock> {
+        let local = utc_to_fixed(now, tz_offset);
+        if in_quiet_hours(self.quiet_hours.as_deref(), local.hour(), local.minute()) {
+            return Err(RunBlock::QuietHours);
+        }
+        let date = local.date_naive().to_string();
+        let runs = if self.runs_today_date.as_deref() == Some(date.as_str()) {
+            self.runs_today
+        } else {
+            0
+        };
+        if runs >= self.max_runs_per_day {
+            return Err(RunBlock::DailyCap);
+        }
+        if let Some(last) = self.last_run_at {
+            let elapsed = (now - last).num_seconds();
+            if self.cooldown_secs > 0 && (now < last || (elapsed as u64) < self.cooldown_secs) {
+                return Err(RunBlock::Cooldown);
+            }
+        }
+        Ok((date, runs + 1))
+    }
+
+    fn record_claim(
+        &mut self,
+        tx: &rusqlite::Transaction<'_>,
+        now: DateTime<Utc>,
+        date: String,
+        runs: u32,
+    ) -> Result<()> {
+        let next_ms = self.next_run_at.map(|dt| dt.timestamp_millis());
+        let changed = tx.execute(
+            "UPDATE scheduled_jobs
+             SET next_run_at = ?2, last_run_at = ?3, last_status = 'triggered',
+                 runs_today = ?4, runs_today_date = ?5, updated_at = ?3
+             WHERE id = ?1",
+            params![self.id, next_ms, now.timestamp_millis(), runs, date],
+        )?;
+        anyhow::ensure!(changed == 1, "scheduler claim did not update one job");
+        self.last_run_at = Some(now);
+        self.updated_at = now;
+        self.last_status = Some("triggered".into());
+        self.runs_today = runs;
+        self.runs_today_date = Some(date);
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpsertJobInput {
     #[serde(default)]
@@ -225,27 +286,35 @@ impl SchedulerStore {
             .await
     }
 
-    pub async fn mark_event_job_triggered(
+    /// A sentinel match is only a candidate. Serialize revalidation and charging
+    /// across connections, then return the committed job to the sole launcher.
+    pub async fn claim_event_job(
         &self,
-        job_id: &str,
+        candidate: &ScheduledJob,
         now_utc: DateTime<Utc>,
-        local_date: &str,
-    ) -> Result<()> {
-        let job_id = job_id.to_string();
-        let local_date = local_date.to_string();
+    ) -> Result<Option<ScheduledJob>> {
+        let id = candidate.id.clone();
+        let trigger = candidate.trigger_type;
+        let rule = candidate.event_rule_json.clone();
         self.with_conn(move |conn| {
-            let now_ms = now_utc.timestamp_millis();
-            conn.execute(
-                "UPDATE scheduled_jobs
-                 SET last_run_at = ?2,
-                     last_status = 'triggered',
-                     runs_today = CASE WHEN runs_today_date = ?3 THEN runs_today + 1 ELSE 1 END,
-                     runs_today_date = ?3,
-                     updated_at = ?2
-                 WHERE id = ?1",
-                params![job_id, now_ms, local_date],
-            )?;
-            Ok(())
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let Some(mut job) = get_job_sync(&tx, &id)? else {
+                return Ok(None);
+            };
+            if !job.enabled
+                || trigger == TriggerType::Cron
+                || job.trigger_type != trigger
+                || job.event_rule_json != rule
+            {
+                return Ok(None);
+            }
+            let tz = resolve_tz_offset_secs(job.timezone.as_deref());
+            let Ok((date, runs)) = job.next_run_count(now_utc, tz) else {
+                return Ok(None);
+            };
+            job.record_claim(&tx, now_utc, date, runs)?;
+            tx.commit()?;
+            Ok(Some(job))
         })
         .await
     }
@@ -655,7 +724,7 @@ fn upsert_job_sync(conn: &mut Connection, input: UpsertJobInput) -> Result<Sched
             profile,
             display_target,
             policy_mode,
-            cooldown_secs as i64,
+            cooldown_secs.min(i64::MAX as u64) as i64,
             quiet_hours,
             max_runs_per_day as i64,
             max_prompt_tokens as i64,
@@ -732,58 +801,33 @@ fn claim_due_cron_jobs_sync(
         let tz_offset = default_tz_override.or_else(|| resolve_tz_offset_secs(job.timezone.as_deref()));
         let (should_fire, new_next) =
             evaluate_due_schedule(scheduled_next, now_utc, job.missed_policy, &sched, tz_offset);
-        let new_next_ms = new_next.map(|dt| dt.timestamp_millis());
-
-        let local_now = utc_to_fixed(now_utc, tz_offset);
-        let local_date = local_now.date_naive().format("%Y-%m-%d").to_string();
-        let runs_today_prev = if job.runs_today_date.as_deref() == Some(local_date.as_str()) {
-            job.runs_today
-        } else {
-            0
+        let skip_status = match should_fire.then(|| job.next_run_count(now_utc, tz_offset)) {
+            Some(Ok((date, runs))) => {
+                job.next_run_at = new_next;
+                job.record_claim(&tx, now_utc, date, runs)?;
+                claimed.push(job);
+                continue;
+            }
+            None => "missed_skipped",
+            Some(Err(RunBlock::QuietHours)) => "skipped_quiet_hours",
+            Some(Err(RunBlock::DailyCap)) => "skipped_daily_cap",
+            Some(Err(RunBlock::Cooldown)) => "skipped_cooldown",
         };
-
-        let blocked_quiet = in_quiet_hours(
-            job.quiet_hours.as_deref(),
-            local_now.hour(),
-            local_now.minute(),
-        );
-        let blocked_cap = runs_today_prev >= job.max_runs_per_day;
-
-        if should_fire && !blocked_quiet && !blocked_cap {
-            let new_runs = runs_today_prev + 1;
-            tx.execute(
-                "UPDATE scheduled_jobs
-                 SET next_run_at = ?2, last_run_at = ?3, last_status = 'triggered',
-                     runs_today = ?4, runs_today_date = ?5, updated_at = ?3
-                 WHERE id = ?1",
-                params![job.id, new_next_ms, now_ms, new_runs as i64, local_date],
-            )?;
-            job.next_run_at = new_next;
-            job.last_run_at = Some(now_utc);
-            job.last_status = Some("triggered".to_string());
-            job.runs_today = new_runs;
-            job.runs_today_date = Some(local_date);
-            claimed.push(job);
-        } else {
-            let skip_status = if !should_fire {
-                "missed_skipped"
-            } else if blocked_quiet {
-                "skipped_quiet_hours"
-            } else {
-                "skipped_daily_cap"
-            };
-            tx.execute(
-                "UPDATE scheduled_jobs
-                 SET next_run_at = ?2, last_status = ?3, updated_at = ?4
-                 WHERE id = ?1",
-                params![job.id, new_next_ms, skip_status, now_ms],
-            )?;
-        }
+        let new_next_ms = new_next.map(|dt| dt.timestamp_millis());
+        tx.execute(
+            "UPDATE scheduled_jobs
+             SET next_run_at = ?2, last_status = ?3, updated_at = ?4
+             WHERE id = ?1",
+            params![job.id, new_next_ms, skip_status, now_ms],
+        )?;
     }
 
     tx.commit()?;
     Ok(claimed)
 }
+
+#[cfg(test)]
+mod cron_m4;
 
 #[cfg(test)]
 mod tests {

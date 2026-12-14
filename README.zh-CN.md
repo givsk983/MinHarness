@@ -2,6 +2,8 @@
 
 # MinHarness
 
+[源码版本 v0.5.3 · Android versionCode 8](docs/v0.5.3.md)
+
 轻量级 Rust Android Root AI GUI 与 KernelSU 自动化引擎（支持 Android 11–17 / KernelSU），灵感源自 DeepSeek Harness（`dsh`）。
 
 [![Release](https://img.shields.io/github/v/release/givsk983/MinHarness?style=flat-square&label=Release)](https://github.com/givsk983/MinHarness/releases/latest)
