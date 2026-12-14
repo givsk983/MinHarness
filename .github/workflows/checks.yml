@@ -74,7 +74,8 @@ jobs:
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;27.0.12077973'
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
-          cargo fetch --locked --target aarch64-linux-android
+          # Cross-compilation also needs host build scripts and proc macros.
+          cargo fetch --locked
           ndk="$ANDROID_HOME/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_aarch64_linux_android="$ndk/aarch64-linux-android35-clang"
           export AR_aarch64_linux_android="$ndk/llvm-ar"
