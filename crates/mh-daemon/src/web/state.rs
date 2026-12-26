@@ -1,10 +1,11 @@
+use super::pairing::PairingManager;
 use crate::config::AppConfig;
 use chrono::{DateTime, Utc};
 use mh_android::{DeviceBackend, KillSwitchHub};
 use mh_core::{
     events::TimestampedEvent, ApprovalBroker, DeviceResourceLocks, JobManager, McpClientStore,
-    McpHttpTransport, MemoryStore, ModelFactory, SkillStore, SshHostStore, SshTransport,
-    SteerMessage, TrajectoryStore,
+    McpHttpTransport, MemoryStore, ModelFactory, PricingStore, SkillStore, SshHostStore,
+    SshTransport, SteerMessage, TrajectoryStore,
 };
 use mh_model::build_provider;
 use std::collections::HashMap;
@@ -81,6 +82,12 @@ pub struct WebState {
     pub scheduler: mh_scheduler::SchedulerStore,
     pub scheduler_notify: Arc<tokio::sync::Notify>,
     pub sentinel_eval: Arc<mh_scheduler::SentinelEvaluator>,
+    pub pricing: PricingStore,
+    pub pairing: Arc<PairingManager>,
+    pub tls_enabled: bool,
+    pub tls_self_signed: bool,
+    pub tls_fingerprint_sha256: RwLock<Option<String>>,
+    pub tls_expires_at: RwLock<Option<String>>,
     pub approvals: Arc<ApprovalBroker>,
     pub killswitch: Arc<KillSwitchHub>,
     pub events_tx: broadcast::Sender<TimestampedEvent>,
@@ -92,6 +99,9 @@ pub struct WebState {
     pub(super) last_session_id: RwLock<Option<String>>,
     pub(super) running_tasks: RwLock<HashMap<String, ActiveTask>>,
     pub resource_locks: DeviceResourceLocks,
+    pub local_health_cache: mh_core::LocalHealthCache,
+    pub cloud_health_tracker: mh_core::CloudHealthTracker,
+    pub local_llm: Arc<crate::local_llm::LocalLlmManager>,
 }
 
 fn capture_binary_identity() -> (u32, String, u64, u64) {
@@ -127,7 +137,16 @@ impl WebState {
         store: TrajectoryStore,
         skills: SkillStore,
     ) -> Arc<Self> {
-        Self::new_with_transports(cfg, config_path, auth_token, device, store, skills, None, None)
+        Self::new_with_transports(
+            cfg,
+            config_path,
+            auth_token,
+            device,
+            store,
+            skills,
+            None,
+            None,
+        )
     }
 
     #[cfg(test)]
@@ -213,6 +232,13 @@ impl WebState {
         let scheduler = mh_scheduler::SchedulerStore::new(store.root_dir().join("scheduler.db"));
         let scheduler_notify = Arc::new(tokio::sync::Notify::new());
         let sentinel_eval = Arc::new(mh_scheduler::SentinelEvaluator::new());
+        let pricing = PricingStore::new(store.root_dir().join("pricing.json"));
+        let local_llm = Arc::new(crate::local_llm::LocalLlmManager::new(store.root_dir()));
+        let pairing = Arc::new(PairingManager::new());
+        let tls_enabled = cfg.server.tls_enabled;
+        let tls_self_signed = cfg.server.tls_cert_path.trim().is_empty()
+            && cfg.server.tls_key_path.trim().is_empty()
+            && cfg.server.tls_self_signed;
         Arc::new(Self {
             cfg: RwLock::new(cfg),
             config_path,
@@ -228,6 +254,12 @@ impl WebState {
             scheduler,
             scheduler_notify,
             sentinel_eval,
+            pricing,
+            pairing,
+            tls_enabled,
+            tls_self_signed,
+            tls_fingerprint_sha256: RwLock::new(None),
+            tls_expires_at: RwLock::new(None),
             approvals: Arc::new(ApprovalBroker::new()),
             killswitch,
             events_tx,
@@ -239,7 +271,19 @@ impl WebState {
             last_session_id: RwLock::new(None),
             running_tasks: RwLock::new(HashMap::new()),
             resource_locks: DeviceResourceLocks::default(),
+            local_health_cache: mh_core::LocalHealthCache::new(),
+            cloud_health_tracker: mh_core::CloudHealthTracker::new(),
+            local_llm,
         })
+    }
+
+    pub async fn set_tls_metadata(&self, fingerprint_sha256: String, expires_at: String) {
+        *self.tls_fingerprint_sha256.write().await = Some(fingerprint_sha256);
+        *self.tls_expires_at.write().await = if expires_at.is_empty() {
+            None
+        } else {
+            Some(expires_at)
+        };
     }
 
     pub(crate) async fn running_tasks_count(&self) -> usize {
@@ -275,9 +319,7 @@ impl WebState {
         }
         let id = uuid::Uuid::new_v4().to_string();
         let (input, result) = SteerMessage::tracked(text, id.clone());
-        task.steer_tx
-            .send(input)
-            .map_err(|_| SteerError::Closed)?;
+        task.steer_tx.send(input).map_err(|_| SteerError::Closed)?;
         Ok(QueuedSteer { id, result })
     }
 

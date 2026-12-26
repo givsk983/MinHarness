@@ -16,7 +16,7 @@ pub use openai_chat::OpenAiCompatProvider;
 pub use openai_responses::OpenAiResponsesProvider;
 pub use types::{
     default_provider_profiles, is_legacy_default_model_list, is_local_url,
-    is_openai_reasoning_family, legacy_default_provider_models, normalize_provider_dialect,
+    is_openai_reasoning_family, is_strict_loopback_url, legacy_default_provider_models, normalize_provider_dialect,
     normalize_reasoning_effort, sanitize_tool_call_history, truncate_error, ChatMessage,
     ContentPart, DeltaSink, FunctionCall, FunctionDefinition, ImageUrlPart, MessageContent,
     ModelConfig, ModelProvider, ModelResponse, ProviderDialect, ProviderKind, ProviderProfile,

@@ -15,6 +15,7 @@ pub enum ModelRole {
     Planner,
     Executor,
     Vision,
+    LocalFallback,
 }
 
 impl ModelRole {
@@ -24,6 +25,7 @@ impl ModelRole {
             Self::Planner => "planner",
             Self::Executor => "executor",
             Self::Vision => "vision",
+            Self::LocalFallback => "local_fallback",
         }
     }
 }
@@ -39,6 +41,10 @@ pub struct StepRoutingInput {
     pub user_steered_since_last_step: bool,
     pub last_step_was_complex_tool: bool,
     pub steps_since_planner: u32,
+    pub force_local_reason: Option<&'static str>,
+    pub primary_is_local: bool,
+    pub local_fallback_available: bool,
+    pub cloud_circuit_open: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +52,7 @@ pub struct RouteDecision {
     pub role: ModelRole,
     pub model_spec: Option<String>,
     pub reason: &'static str,
+    pub blocked: bool,
 }
 
 pub struct ModelRouter {
@@ -77,11 +84,46 @@ impl ModelRouter {
     }
 
     pub fn decide(&self, input: &StepRoutingInput) -> RouteDecision {
+        if let Some(policy_reason) = input.force_local_reason {
+            if input.primary_is_local {
+                return RouteDecision {
+                    role: ModelRole::Primary,
+                    model_spec: None,
+                    reason: policy_reason,
+                    blocked: false,
+                };
+            }
+            if input.local_fallback_available {
+                return RouteDecision {
+                    role: ModelRole::LocalFallback,
+                    model_spec: None,
+                    reason: policy_reason,
+                    blocked: false,
+                };
+            }
+            return RouteDecision {
+                role: ModelRole::LocalFallback,
+                model_spec: None,
+                reason: "local_only_blocked",
+                blocked: true,
+            };
+        }
+
+        if input.cloud_circuit_open && !input.primary_is_local && input.local_fallback_available {
+            return RouteDecision {
+                role: ModelRole::LocalFallback,
+                model_spec: None,
+                reason: "cloud_circuit_open_fallback",
+                blocked: false,
+            };
+        }
+
         if !self.is_heterogeneous() && self.vision_spec.is_empty() {
             return RouteDecision {
                 role: ModelRole::Primary,
                 model_spec: None,
                 reason: "single_model_default",
+                blocked: false,
             };
         }
 
@@ -94,12 +136,14 @@ impl ModelRouter {
                     role: ModelRole::Vision,
                     model_spec: Some(self.vision_spec.clone()),
                     reason: "visual_input_vision_eye",
+                    blocked: false,
                 };
             }
             return RouteDecision {
                 role: ModelRole::Primary,
                 model_spec: None,
                 reason: "primary_multimodal_first",
+                blocked: false,
             };
         }
 
@@ -108,6 +152,7 @@ impl ModelRouter {
                 role: ModelRole::Primary,
                 model_spec: None,
                 reason: "single_model_default",
+                blocked: false,
             };
         }
 
@@ -136,6 +181,7 @@ impl ModelRouter {
                     None
                 },
                 reason,
+                blocked: false,
             }
         } else {
             RouteDecision {
@@ -146,6 +192,7 @@ impl ModelRouter {
                     None
                 },
                 reason,
+                blocked: false,
             }
         }
     }
@@ -342,6 +389,7 @@ mod tests {
                 role: ModelRole::Primary,
                 model_spec: None,
                 reason: "single_model_default",
+                blocked: false,
             },
             &primary,
             None,
@@ -531,5 +579,63 @@ mod tests {
             Some("planner deep thought")
         );
         assert!(prep_planner[5].reasoning_content.is_none());
+    }
+
+    #[test]
+    fn v055_m1_router_local_only_and_circuit_breaker_decisions() {
+        let router = ModelRouter::new(
+            "deepseek:deepseek-v4-pro",
+            "deepseek:deepseek-flash",
+            "gemini:gemini-4-neon",
+            "deepseek-flash",
+        );
+
+        // 1. privacy_force_local with cloud primary & healthy local_fallback -> LocalFallback
+        let d_priv = router.decide(&StepRoutingInput {
+            local_step: 1,
+            has_pending_image: true,
+            force_local_reason: Some("privacy_force_local"),
+            primary_is_local: false,
+            local_fallback_available: true,
+            ..Default::default()
+        });
+        assert_eq!(d_priv.role, ModelRole::LocalFallback);
+        assert_eq!(d_priv.reason, "privacy_force_local");
+        assert!(!d_priv.blocked);
+
+        // 2. offline_only with cloud primary & NO local_fallback -> fail-closed blocked
+        let d_block = router.decide(&StepRoutingInput {
+            local_step: 1,
+            force_local_reason: Some("offline_only_local"),
+            primary_is_local: false,
+            local_fallback_available: false,
+            ..Default::default()
+        });
+        assert!(d_block.blocked);
+        assert_eq!(d_block.reason, "local_only_blocked");
+
+        // 3. force_local with local primary skips cloud planner/executor/vision
+        let d_primary_local = router.decide(&StepRoutingInput {
+            local_step: 1,
+            has_pending_image: true,
+            force_local_reason: Some("privacy_force_local"),
+            primary_is_local: true,
+            local_fallback_available: false,
+            ..Default::default()
+        });
+        assert_eq!(d_primary_local.role, ModelRole::Primary);
+        assert!(!d_primary_local.blocked);
+
+        // 4. cloud circuit open routes directly to LocalFallback when available
+        let d_cb = router.decide(&StepRoutingInput {
+            local_step: 2,
+            cloud_circuit_open: true,
+            primary_is_local: false,
+            local_fallback_available: true,
+            ..Default::default()
+        });
+        assert_eq!(d_cb.role, ModelRole::LocalFallback);
+        assert_eq!(d_cb.reason, "cloud_circuit_open_fallback");
+        assert!(!d_cb.blocked);
     }
 }

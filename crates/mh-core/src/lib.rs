@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod analytics;
 pub mod compaction;
 pub mod events;
 pub mod jobs;
@@ -6,6 +7,7 @@ pub mod mcp_client;
 pub mod memory;
 mod privacy;
 pub mod profile;
+pub mod skill_macro;
 pub mod skills;
 pub mod spill;
 pub mod ssh_hosts;
@@ -15,9 +17,16 @@ pub mod trajectory;
 pub mod web_tools;
 
 pub use agent::{
-    model_likely_supports_vision, AgentConfig, AgentRunResult, AgentRunner, ApprovalBroker,
-    ApprovalOutcome, DeviceResourceLocks, ModelRole, ObserveMode, PendingApproval, RunOptions,
-    SteerMessage, TaskAttachment,
+    is_cloud_unavailable_error, model_likely_supports_vision, AgentConfig, AgentRunResult,
+    AgentRunner, ApprovalBroker, ApprovalOutcome, CloudHealthTracker, DeviceResourceLocks,
+    LocalFallbackConfig, LocalHealthCache, LocalHealthStatus, ModelRole, ObserveMode,
+    PendingApproval, RunOptions, SteerMessage, TaskAttachment,
+};
+pub use analytics::{
+    builtin_model_rates, compute_analytics_report, resolve_model_rate, resolve_usage_rate,
+    AnalyticsOverview, AnalyticsReport, AnalyticsWindow, DailyUsageBucket, ModelRate,
+    ModelUsageBreakdown, PricingConfig, PricingStore, ProfileUsageBreakdown, RoleUsageBreakdown,
+    SchedulerUsageInput, SchedulerUsageSummary, TopSessionCost,
 };
 pub use compaction::{
     compact_messages_deterministic, compact_messages_with_model, compact_session_state,
@@ -34,6 +43,10 @@ pub use memory::{
     MemoryMaintenanceReport, MemoryStore, SaveMemoryInput,
 };
 pub use profile::HarnessProfile;
+pub use skill_macro::{
+    crystallize_macro_from_events, resolve_selector, validate_and_audit_macro, ElementSelector,
+    MacroAction, MacroStep, ResolvedTarget, SkillMacro,
+};
 pub use skills::{
     render_catalog_for_prompt, render_skill_for_agent, SaveSkillInput, Skill, SkillCultivator,
     SkillLesson, SkillMeta, SkillRevision, SkillStage, SkillStore,

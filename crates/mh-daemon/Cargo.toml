@@ -15,12 +15,15 @@ base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
 futures-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 mh-android.workspace = true
 mh-core.workspace = true
 mh-model.workspace = true
 mh-policy.workspace = true
 mh-scheduler.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
@@ -39,3 +42,6 @@ webpki-roots.workspace = true
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

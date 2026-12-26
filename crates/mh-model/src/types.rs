@@ -482,6 +482,56 @@ pub fn is_openai_reasoning_family(model: &str) -> bool {
         || base.contains("thinking")
 }
 
+/// Strictly checks whether a URL targets the local device loopback interface only
+/// (`127.0.0.0/8`, `::1`, or exact `localhost`). Rejects userinfo (`@`), port 0,
+/// non-http(s) schemes, control/whitespace characters, LAN IPs (`10.x`, `192.168.x`),
+/// link-local (`169.254.x`), unspecified (`0.0.0.0`), IPv4-mapped IPv6, and spoofed
+/// domains like `localhost.evil.com` or `127.0.0.1.nip.io`.
+pub fn is_strict_loopback_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    let authority_end = after_scheme
+        .find(['/', '?', '#', '\\'])
+        .unwrap_or(after_scheme.len());
+    if after_scheme[..authority_end].contains('@') {
+        return false;
+    }
+    if parsed.port() == Some(0) {
+        return false;
+    }
+    let Some(host_raw) = parsed.host_str() else {
+        return false;
+    };
+    if let Ok(v4) = host_raw.parse::<std::net::Ipv4Addr>() {
+        return v4.is_loopback();
+    }
+    let v6_str = host_raw.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(v6) = v6_str.parse::<std::net::Ipv6Addr>() {
+        return v6.is_loopback();
+    }
+    host_raw.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+}
+
 pub fn is_local_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
     lower.starts_with("http://127.0.0.1")
@@ -851,6 +901,12 @@ pub trait ModelProvider: Send + Sync {
         ProviderKind::OpenAiChat
     }
 
+    /// Returns true only when this provider strictly targets the device loopback interface
+    /// and never sends prompts off-device. Defaults to `false` (fail-closed).
+    fn is_local_endpoint(&self) -> bool {
+        false
+    }
+
     async fn chat(
         &self,
         messages: &[ChatMessage],
@@ -887,6 +943,20 @@ pub(crate) fn pooled_http_client(timeout_secs: u64) -> Result<Client> {
         .context("failed to build pooled reqwest rustls HTTP client")?;
     map.insert(key, client.clone());
     Ok(client)
+}
+
+/// Dedicated reqwest client for strict loopback local inference endpoints:
+/// disables proxy env vars and HTTP redirects so loopback requests cannot escape off-device.
+pub(crate) fn loopback_http_client(timeout_secs: u64) -> Result<Client> {
+    let key = timeout_secs.max(5);
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(key.min(5)))
+        .timeout(Duration::from_secs(key))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .build()
+        .context("failed to build loopback reqwest HTTP client")
 }
 
 pub(crate) enum AttemptError {

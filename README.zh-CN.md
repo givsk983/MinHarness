@@ -2,7 +2,7 @@
 
 # MinHarness
 
-[源码版本 v0.5.3 · Android versionCode 8](docs/v0.5.3.md)
+[源码版本 v0.5.4 · Android versionCode 9](docs/v0.5.4.md)
 
 轻量级 Rust Android Root AI GUI 与 KernelSU 自动化引擎（支持 Android 11–17 / KernelSU），灵感源自 DeepSeek Harness（`dsh`）。
 
@@ -16,6 +16,16 @@
 </div>
 
 ## 核心特性
+
+- **个人成本、Token 与效率仪表盘（`AnalyticsSheet` / Web / CLI）**：
+  - 汇总按日趋势、缓存省钱、P95 耗时、动作成功率、快慢路由分工、月预算、`USD`/`CNY` 切换与自定义模型单价（`minharness analytics`），`local_fallback` 本地兜底强制计 `0` 成本。
+- **Lv.3/Lv.4 Skill 确定性步骤宏与 LLM 无缝回退**：
+  - 零 Token 将历史轨迹编译为受安全审计的白名单 GUI 步骤宏（`skill_macro.rs`、`macro_exec.rs`、`SkillMacroSheet`）；纯 GUI 宏支持 `0` LLM 调用直出完成，控件缺失/策略阻断/运行中插话时无缝交回 LLM。
+- **跨网安全配对、纯原生零依赖二维码与端侧离线小模型兜底**：
+  - 可选 `tokio-rustls` HTTPS/WSS（离线 P-256 自签名/自定义 PEM、严格回环 SHA-256 指纹固定）、LAN/Tailscale/WireGuard CIDR Origin 白名单、一次性 `#pair=` 配对码与 `HttpOnly; SameSite=Strict; Secure` Cookie、主令牌/配对会话权限隔离、吊销即时断开 SSE/WS，以及纯 Java/JS 零依赖二维码渲染（`QrCodeRenderer.java` + `qr-render.js`）。
+  - `local_fallback` 支持毫秒级本地探针缓存、云端连续故障自动降级与 `offline_only`/`privacy_force_local` fail-closed 硬阻断（`offline_only` 同步拦截 `web_fetch`/`web_search`）；零 APK 膨胀管理外置 `llama-server`/`.gguf`（`local_llm.rs`、`minharness local-llm`、`LocalLlmSheet.java` 与 Web `local-llm.js`）。
+- **端上桌面小组件与个人微应用模板工厂（`dev_builder/`）**：
+  - `dev_init_project` 新增 `widget`（`AppWidgetProvider` + `RemoteViews` + 一键添加桌面）与 `micro_tool` 零 Gradle 模板，并完成 Android、Rust 与内置 Web UI 全面拆模。
 
 - **异构快慢模型路由（`planner_model` / `executor_model` / `vision_model`）与 Set-of-Mark（SoM）视觉标注**：
   - 轻量路由状态机（`agent/router.rs`）按首轮拆解/复杂纠偏走 `planner_model`、常规 GUI 推进走低延迟 `executor_model`、带图与视觉回退走 `vision_model` 自动分工，严格保持 `messages[0]` 系统提示词不可变以保护 KV Prefix Cache，并支持零配置无感退化为单主模型（`ModelRoutingSheet`）。

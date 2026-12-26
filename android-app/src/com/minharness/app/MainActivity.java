@@ -24,7 +24,6 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.animation.DecelerateInterpolator;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -129,9 +128,10 @@ public class MainActivity extends Activity {
 
         @Override
         public void onOpenSkillCultivate(String sessionId) {
-            openSkillCultivate(sessionId);
+            sheets.openSkillCultivate(sessionId);
         }
     };
+    private MainSheetsController sheets;
     private boolean activeTurnHasEvents = false;
     private volatile boolean initialBootDone = false;
     private volatile boolean taskLaunchInFlight = false;
@@ -189,6 +189,59 @@ public class MainActivity extends Activity {
             if (activeSessionId != null) controls.selection.prefer(activeSessionId);
         }
         drawerWidthPx = Theme.dp(this, 296);
+        sheets = new MainSheetsController(this, io, new MainSheetsController.Host() {
+            @Override public boolean isDaemonAlive() { return daemonAlive; }
+            @Override public String getCurrentProviderId() { return currentProviderId; }
+            @Override public String getCurrentProviderName() { return currentProviderName; }
+            @Override public String getCurrentModel() { return currentModel; }
+            @Override public String getCurrentThinking() { return currentThinking; }
+            @Override public String getCurrentMode() { return currentMode; }
+            @Override
+            public void applyModelSelection(String providerId, String model, String mode, String thinkingEffort) {
+                currentProviderId = providerId;
+                currentModel = model;
+                currentMode = mode;
+                currentThinking = thinkingEffort;
+                for (int i = 0; i < cachedProviders.length(); i++) {
+                    JSONObject p = cachedProviders.optJSONObject(i);
+                    if (p != null && providerId.equals(p.optString("id"))) {
+                        currentProviderName = p.optString("name", providerId);
+                        break;
+                    }
+                }
+                refreshModelModePills();
+            }
+            @Override
+            public void applyThinkingOnly(String thinkingEffort) {
+                currentThinking = thinkingEffort;
+                refreshModelModePills();
+            }
+            @Override public JSONArray getCachedProviders() { return cachedProviders; }
+            @Override public void setCachedProviders(JSONArray providers) { cachedProviders = providers; }
+            @Override public String getCachedCodexAuthPath() { return cachedCodexAuthPath; }
+            @Override public void setCachedCodexAuthPath(String path) { cachedCodexAuthPath = path; }
+            @Override public JSONArray getCachedSkills() { return cachedSkills; }
+            @Override public void setCachedSkills(JSONArray skills) { cachedSkills = skills; }
+            @Override public String getSelectedSkillId() { return selectedSkillId; }
+            @Override
+            public void setSelectedSkill(String skillId, String skillName) {
+                selectedSkillId = skillId;
+                selectedSkillName = skillName;
+            }
+            @Override public void refreshModelModePills() { MainActivity.this.refreshModelModePills(); }
+            @Override public void syncDaemonState() { MainActivity.this.syncDaemonState(); }
+            @Override public void updateEngineStatus(boolean healthy, String subtitle) { MainActivity.this.updateEngineStatus(healthy, subtitle); }
+            @Override public void requestLocalNetworkPermissionIfNeeded() { MainActivity.this.requestLocalNetworkPermissionIfNeeded(); }
+            @Override public void showVirtualDisplayPreview() { MainActivity.this.showVirtualDisplayPreview(); }
+            @Override public void hideVirtualDisplayPreview() { MainActivity.this.hideVirtualDisplayPreview(); }
+            @Override public void sendTask(String prompt) { MainActivity.this.sendTask(prompt); }
+            @Override
+            public void startNewChatAndPractice(String prompt, String skillId) {
+                startNewChat();
+                sendTaskWithPractice(prompt, skillId);
+            }
+            @Override public void toast(String msg) { MainActivity.this.toast(msg); }
+        });
         buildUi();
         FloatingControlService.addPreviewStateListener(previewStateListener);
         syncVirtualDisplayComposerChip();
@@ -603,7 +656,7 @@ public class MainActivity extends Activity {
 
         composer = new ComposerController(this, new ComposerController.Callbacks() {
             @Override public void onPickAttachment() { showAttachmentPickerSheet(); }
-            @Override public void onOpenModelMode() { openModelModeSheet(); }
+            @Override public void onOpenModelMode() { sheets.openModelModeSheet(); }
             @Override public void onToggleVirtualDisplayPreview() { toggleVirtualDisplayPreview(); }
             @Override public void onSendText(String text) { sendTask(text); }
             @Override public boolean onSteerText(String text) { return controls.steer(text); }
@@ -661,7 +714,7 @@ public class MainActivity extends Activity {
         modelPill.setGravity(Gravity.CENTER_VERTICAL);
         modelPill.setBackground(Theme.rounded(this, Theme.SURFACE, Theme.HAIRLINE, 99));
         modelPill.setPadding(Theme.dp(this, 12), Theme.dp(this, 7), Theme.dp(this, 12), Theme.dp(this, 7));
-        modelPill.setOnClickListener(v -> openModelModeSheet());
+        modelPill.setOnClickListener(v -> sheets.openModelModeSheet());
 
         statusDot = new View(this);
         statusDot.setBackground(Theme.circle(Theme.AMBER));
@@ -1489,495 +1542,11 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void openModelModeSheet() {
-        io.execute(() -> {
-            try {
-                JSONObject provResp = HarnessApi.listProviders();
-                if (provResp.optJSONArray("providers") != null) {
-                    cachedProviders = provResp.getJSONArray("providers");
-                }
-                cachedCodexAuthPath = provResp.optString("codex_auth_path", "");
-            } catch (Exception ignored) {
-            }
-            runOnUiThread(() -> UiSheets.showModelModeSheet(
-                this,
-                cachedProviders,
-                currentProviderId,
-                currentModel,
-                currentThinking,
-                currentMode,
-                new UiSheets.ModelModeCallback() {
-                    @Override
-                    public void onSelected(String providerId, String model, String mode, String thinkingEffort) {
-                        currentProviderId = providerId;
-                        currentModel = model;
-                        currentMode = mode;
-                        currentThinking = thinkingEffort;
-                        // Resolve display name from cache
-                        for (int i = 0; i < cachedProviders.length(); i++) {
-                            JSONObject p = cachedProviders.optJSONObject(i);
-                            if (p != null && providerId.equals(p.optString("id"))) {
-                                currentProviderName = p.optString("name", providerId);
-                                break;
-                            }
-                        }
-                        refreshModelModePills();
-                        io.execute(() -> {
-                            try {
-                                HarnessApi.switchProvider(providerId, model, thinkingEffort);
-                                HarnessApi.saveConfig(null, null, null, mode, null, null);
-                                syncDaemonState();
-                            } catch (Exception ignored) {
-                            }
-                        });
-                    }
-
-                    @Override
-                    public void onThinkingChanged(String thinkingEffort) {
-                        currentThinking = thinkingEffort;
-                        refreshModelModePills();
-                        io.execute(() -> {
-                            try {
-                                HarnessApi.saveConfig(null, null, null, null, null, null, null, null, thinkingEffort);
-                            } catch (Exception ignored) {
-                            }
-                        });
-                    }
-
-                    @Override
-                    public void onRefreshModels(String providerId, UiSheets.ModelsRefreshResult result) {
-                        io.execute(() -> {
-                            try {
-                                JSONObject res = HarnessApi.fetchProviderModels(providerId);
-                                if (res.optBoolean("ok", false) && res.optJSONArray("models") != null) {
-                                    JSONArray models = res.getJSONArray("models");
-                                    try {
-                                        JSONObject provResp = HarnessApi.listProviders();
-                                        if (provResp.optJSONArray("providers") != null) {
-                                            cachedProviders = provResp.getJSONArray("providers");
-                                            for (int i = 0; i < cachedProviders.length(); i++) {
-                                                JSONObject p = cachedProviders.optJSONObject(i);
-                                                if (p != null && providerId.equals(p.optString("id")) && p.optJSONArray("models") != null) {
-                                                    models = p.getJSONArray("models");
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    } catch (Exception ignored) {
-                                    }
-                                    final JSONArray finalModels = models;
-                                    runOnUiThread(() -> {
-                                        result.onSuccess(finalModels);
-                                        toast("已同步 " + finalModels.length() + " 个最新模型");
-                                    });
-                                } else {
-                                    String err = res.optString("error", "拉取失败");
-                                    runOnUiThread(() -> {
-                                        result.onError(err);
-                                        toast("刷新失败: " + err);
-                                    });
-                                }
-                            } catch (Exception e) {
-                                String err = e.getMessage() != null ? e.getMessage() : "网络或接口异常";
-                                runOnUiThread(() -> {
-                                    result.onError(err);
-                                    toast("刷新失败: " + err);
-                                });
-                            }
-                        });
-                    }
-
-                    @Override
-                    public void onOpenProviderManager() {
-                        openProviderManager();
-                    }
-
-                    @Override
-                    public void onOpenFullSettings() {
-                        openFullSettings();
-                    }
-                }
-            ));
-        });
-    }
-
-    private void openProviderManager() {
-        io.execute(() -> {
-            try {
-                JSONObject r = HarnessApi.listProviders();
-                if (r.optJSONArray("providers") != null) {
-                    cachedProviders = r.getJSONArray("providers");
-                }
-                cachedCodexAuthPath = r.optString("codex_auth_path", "");
-            } catch (Exception ignored) {
-            }
-            runOnUiThread(() -> FeatureSheets.showProviderManagerSheet(
-                this,
-                cachedProviders,
-                currentProviderId,
-                cachedCodexAuthPath,
-                new FeatureSheets.ProviderManagerCallback() {
-                    @Override
-                    public void onEditProvider(JSONObject provider) {
-                        openProviderEditor(provider);
-                    }
-
-                    @Override
-                    public void onAddCustomProvider() {
-                        openProviderEditor(null);
-                    }
-
-                    @Override
-                    public void onImportCodexAuto() {
-                        io.execute(() -> {
-                            try {
-                                JSONObject res = HarnessApi.importCodexAuth(null, null, true);
-                                if (res.optBoolean("ok", false)) {
-                                    syncDaemonState();
-                                    int fetched = res.optInt("auto_fetched_models", 0);
-                                    String extra = fetched > 0 ? ("（已自动同步 " + fetched + " 个最新可用模型）") : "";
-                                    runOnUiThread(() -> toast("已导入本机 Codex OAuth 并切换！" + extra));
-                                } else {
-                                    runOnUiThread(() -> toast("导入失败: " + res.optString("error")));
-                                }
-                            } catch (Exception e) {
-                                runOnUiThread(() -> toast("导入失败: " + e.getMessage()));
-                            }
-                        });
-                    }
-
-                    @Override
-                    public void onImportCodexRaw(String rawJson) {
-                        io.execute(() -> {
-                            try {
-                                JSONObject res = HarnessApi.importCodexAuth(rawJson, null, true);
-                                if (res.optBoolean("ok", false)) {
-                                    syncDaemonState();
-                                    int fetched = res.optInt("auto_fetched_models", 0);
-                                    String extra = fetched > 0 ? ("（已自动同步 " + fetched + " 个最新可用模型）") : "";
-                                    runOnUiThread(() -> toast("Codex 凭证导入成功并已切换！" + extra));
-                                } else {
-                                    runOnUiThread(() -> toast("导入失败: " + res.optString("error")));
-                                }
-                            } catch (Exception e) {
-                                runOnUiThread(() -> toast("导入失败: " + e.getMessage()));
-                            }
-                        });
-                    }
-                }
-            ));
-        });
-    }
-
-    private void openProviderEditor(JSONObject providerOrNull) {
-        FeatureSheets.showProviderEditSheet(this, providerOrNull, new FeatureSheets.ProviderEditCallback() {
-            @Override
-            public void onSave(JSONObject payload, boolean setActive) {
-                io.execute(() -> {
-                    try {
-                        JSONObject res = HarnessApi.saveProvider(payload);
-                        if (res.optBoolean("ok", false)) {
-                            syncDaemonState();
-                            int fetched = res.optInt("auto_fetched_models", 0);
-                            String extra = fetched > 0 ? ("（已自动同步 " + fetched + " 个最新可用模型）") : "";
-                            runOnUiThread(() -> toast((setActive ? "已保存并切换 AI 接入" : "AI 接入已保存") + extra));
-                        } else {
-                            runOnUiThread(() -> toast("保存失败: " + res.optString("error")));
-                        }
-                    } catch (Exception e) {
-                        runOnUiThread(() -> toast("保存失败: " + e.getMessage()));
-                    }
-                });
-            }
-
-            @Override
-            public void onFetchModels(String providerId, JSONObject formOverrides, EditText modelsEt) {
-                toast("正在在线拉取模型列表…");
-                io.execute(() -> {
-                    try {
-                        JSONObject res = HarnessApi.fetchProviderModels(providerId, formOverrides);
-                        if (res.optBoolean("ok", false) && res.optJSONArray("models") != null) {
-                            JSONArray arr = res.getJSONArray("models");
-                            StringBuilder sb = new StringBuilder();
-                            for (int i = 0; i < arr.length(); i++) {
-                                if (i > 0) sb.append(", ");
-                                sb.append(arr.optString(i));
-                            }
-                            syncDaemonState();
-                            runOnUiThread(() -> {
-                                modelsEt.setText(sb.toString());
-                                toast("成功拉取 " + arr.length() + " 个模型");
-                            });
-                        } else {
-                            runOnUiThread(() -> toast("拉取失败: " + res.optString("error")));
-                        }
-                    } catch (Exception e) {
-                        runOnUiThread(() -> toast("拉取失败: " + e.getMessage()));
-                    }
-                });
-            }
-
-            @Override
-            public void onResetModels(String providerId, EditText defModelEt, EditText modelsEt) {
-                io.execute(() -> {
-                    try {
-                        JSONObject res = HarnessApi.resetProviderModels(providerId);
-                        if (res.optBoolean("ok", false) && res.optJSONArray("models") != null) {
-                            JSONArray arr = res.getJSONArray("models");
-                            String defModel = res.optString("default_model", "");
-                            StringBuilder sb = new StringBuilder();
-                            for (int i = 0; i < arr.length(); i++) {
-                                if (i > 0) sb.append(", ");
-                                sb.append(arr.optString(i));
-                            }
-                            syncDaemonState();
-                            runOnUiThread(() -> {
-                                if (!defModel.isEmpty()) defModelEt.setText(defModel);
-                                modelsEt.setText(sb.toString());
-                                toast("已恢复内置最新模型预设（共 " + arr.length() + " 个）");
-                            });
-                        } else {
-                            runOnUiThread(() -> toast("恢复预设失败: " + res.optString("error")));
-                        }
-                    } catch (Exception e) {
-                        runOnUiThread(() -> toast("恢复预设失败: " + e.getMessage()));
-                    }
-                });
-            }
-
-            @Override
-            public void onDelete(String providerId) {
-                io.execute(() -> {
-                    try {
-                        JSONObject res = HarnessApi.deleteProvider(providerId);
-                        if (res.optBoolean("ok", false)) {
-                            syncDaemonState();
-                            runOnUiThread(() -> toast("已删除 AI 接入"));
-                        } else {
-                            runOnUiThread(() -> toast("删除失败: " + res.optString("error")));
-                        }
-                    } catch (Exception e) {
-                        runOnUiThread(() -> toast("删除失败: " + e.getMessage()));
-                    }
-                });
-            }
-        });
-    }
-
-    private void openSkillsHub() {
-        io.execute(() -> {
-            try {
-                cachedSkills = HarnessApi.listSkills();
-            } catch (Exception ignored) {
-            }
-            runOnUiThread(() -> {
-                refreshModelModePills();
-                FeatureSheets.showSkillsHubSheet(this, cachedSkills, selectedSkillId, new FeatureSheets.SkillsHubCallback() {
-                    @Override
-                    public void onSelectSkillForChat(String skillId, String skillName) {
-                        selectedSkillId = skillId;
-                        selectedSkillName = skillName;
-                        refreshModelModePills();
-                        toast(skillId != null ? ("已选用技能：" + skillName) : "已恢复自动匹配 Skill");
-                    }
-
-                    @Override
-                    public void onOpenSkillDetail(String skillId) {
-                        openSkillDetail(skillId);
-                    }
-
-                    @Override
-                    public void onOpenCultivateNew() {
-                        openSkillCultivate(null);
-                    }
-
-                    @Override
-                    public void onOpenManualEditor(JSONObject existingOrNull, String instOrNull) {
-                        openSkillEditor(existingOrNull, instOrNull);
-                    }
-
-                    @Override
-                    public void onImportSkillMd(String rawMd) {
-                        io.execute(() -> {
-                            try {
-                                JSONObject res = HarnessApi.importSkillMd(rawMd, null);
-                                if (res.optBoolean("ok", false)) {
-                                    cachedSkills = HarnessApi.listSkills();
-                                    runOnUiThread(() -> {
-                                        refreshModelModePills();
-                                        toast("导入 SKILL.md 成功！");
-                                    });
-                                } else {
-                                    runOnUiThread(() -> toast("导入失败: " + res.optString("error")));
-                                }
-                            } catch (Exception e) {
-                                runOnUiThread(() -> toast("导入失败: " + e.getMessage()));
-                            }
-                        });
-                    }
-                });
-            });
-        });
-    }
-
-    private void openSkillDetail(String skillId) {
-        io.execute(() -> {
-            try {
-                JSONObject res = HarnessApi.getSkill(skillId);
-                if (!res.optBoolean("ok", false)) {
-                    runOnUiThread(() -> toast("加载 Skill 失败: " + res.optString("error")));
-                    return;
-                }
-                JSONObject meta = res.getJSONObject("skill");
-                String inst = res.optString("instructions", "");
-                String md = res.optString("skill_md", "");
-                runOnUiThread(() -> FeatureSheets.showSkillDetailSheet(this, meta, inst, md, new FeatureSheets.SkillDetailCallback() {
-                    @Override
-                    public void onPracticeSkill(String sid, String sname) {
-                        startNewChat();
-                        sendTaskWithPractice("按照技能「" + sname + "」执行一次实战演练验证", sid);
-                    }
-
-                    @Override
-                    public void onEvolveWithFeedback(String sid, String feedback) {
-                        toast("🌱 AI 正在吸收反馈并进化此 Skill…");
-                        io.execute(() -> {
-                            try {
-                                JSONObject req = new JSONObject();
-                                req.put("target_skill_id", sid);
-                                req.put("goal", feedback);
-                                JSONObject r = HarnessApi.cultivateSkill(req);
-                                if (r.optBoolean("ok", false)) {
-                                    cachedSkills = HarnessApi.listSkills();
-                                    JSONObject sk = r.optJSONObject("skill");
-                                    runOnUiThread(() -> {
-                                        refreshModelModePills();
-                                        toast("已进化至 v" + (sk != null ? sk.optInt("version", 2) : 2) + "！");
-                                        openSkillDetail(sid);
-                                    });
-                                } else {
-                                    runOnUiThread(() -> toast("进化失败: " + r.optString("error")));
-                                }
-                            } catch (Exception e) {
-                                runOnUiThread(() -> toast("进化失败: " + e.getMessage()));
-                            }
-                        });
-                    }
-
-                    @Override
-                    public void onEditSkill(JSONObject skillMeta, String instructions) {
-                        openSkillEditor(skillMeta, instructions);
-                    }
-
-                    @Override
-                    public void onToggleEnabled(String sid, boolean enabled) {
-                        io.execute(() -> {
-                            try {
-                                HarnessApi.toggleSkill(sid, enabled);
-                                cachedSkills = HarnessApi.listSkills();
-                                runOnUiThread(() -> {
-                                    refreshModelModePills();
-                                    toast(enabled ? "已启用 Skill" : "已停用 Skill");
-                                });
-                            } catch (Exception e) {
-                                runOnUiThread(() -> toast("操作失败: " + e.getMessage()));
-                            }
-                        });
-                    }
-
-                    @Override
-                    public void onDeleteSkill(String sid) {
-                        io.execute(() -> {
-                            try {
-                                HarnessApi.deleteSkill(sid);
-                                cachedSkills = HarnessApi.listSkills();
-                                if (sid.equals(selectedSkillId)) {
-                                    selectedSkillId = null;
-                                    selectedSkillName = null;
-                                }
-                                runOnUiThread(() -> {
-                                    refreshModelModePills();
-                                    toast("已删除 Skill");
-                                });
-                            } catch (Exception e) {
-                                runOnUiThread(() -> toast("删除失败: " + e.getMessage()));
-                            }
-                        });
-                    }
-                }));
-            } catch (Exception e) {
-                runOnUiThread(() -> toast("加载失败: " + e.getMessage()));
-            }
-        });
-    }
-
-    private void openSkillCultivate(String preselectedSessionId) {
-        io.execute(() -> {
-            try {
-                cachedSkills = HarnessApi.listSkills();
-            } catch (Exception ignored) {
-            }
-            runOnUiThread(() -> FeatureSheets.showSkillCultivateSheet(
-                this,
-                preselectedSessionId,
-                cachedSkills,
-                (sessionIdOrNull, targetSkillIdOrNull, goal, feedback) -> {
-                    toast("🌱 AI 正在培养 Skill，请稍候…");
-                    io.execute(() -> {
-                        try {
-                            JSONObject req = new JSONObject();
-                            if (sessionIdOrNull != null && !sessionIdOrNull.isEmpty()) req.put("session_id", sessionIdOrNull);
-                            if (targetSkillIdOrNull != null && !targetSkillIdOrNull.isEmpty()) req.put("target_skill_id", targetSkillIdOrNull);
-                            if (goal != null && !goal.isEmpty()) req.put("goal", goal);
-                            if (feedback != null && !feedback.isEmpty()) req.put("feedback", feedback);
-                            JSONObject res = HarnessApi.cultivateSkill(req);
-                            if (res.optBoolean("ok", false)) {
-                                cachedSkills = HarnessApi.listSkills();
-                                JSONObject sk = res.optJSONObject("skill");
-                                String newId = sk != null ? sk.optString("id") : "";
-                                String newName = sk != null ? sk.optString("name", newId) : "Skill";
-                                runOnUiThread(() -> {
-                                    refreshModelModePills();
-                                    toast("🌱 培育成功：「" + newName + "」");
-                                    if (!newId.isEmpty()) openSkillDetail(newId);
-                                });
-                            } else {
-                                runOnUiThread(() -> toast("培育失败: " + res.optString("error")));
-                            }
-                        } catch (Exception e) {
-                            runOnUiThread(() -> toast("培育失败: " + e.getMessage()));
-                        }
-                    });
-                }
-            ));
-        });
-    }
-
-    private void openSkillEditor(JSONObject existingMetaOrNull, String existingInstructionsOrNull) {
-        FeatureSheets.showSkillEditorSheet(this, existingMetaOrNull, existingInstructionsOrNull, payload -> {
-            io.execute(() -> {
-                try {
-                    JSONObject res = HarnessApi.saveSkill(payload);
-                    if (res.optBoolean("ok", false)) {
-                        cachedSkills = HarnessApi.listSkills();
-                        runOnUiThread(() -> {
-                            refreshModelModePills();
-                            toast("Skill 已保存");
-                        });
-                    } else {
-                        runOnUiThread(() -> toast("保存失败: " + res.optString("error")));
-                    }
-                } catch (Exception e) {
-                    runOnUiThread(() -> toast("保存失败: " + e.getMessage()));
-                }
-            });
-        });
-    }
-
     private void openSettingsHub() {
         io.execute(() -> {
             JSONObject cur = new JSONObject();
             String chSummary = "配置远程聊天入口、运行中 steer 插话与主动汇报";
+            String llmSummary = "零 APK 膨胀外置引擎管理、模型目录与回环兜底联动";
             try {
                 JSONObject r = HarnessApi.getConfig();
                 if (r.optJSONObject("config") != null) cur = r.getJSONObject("config");
@@ -1992,10 +1561,18 @@ public class MainActivity extends Activity {
                     }
                     chSummary = "已配置 " + chs.length() + " 个通道 · " + runningCh + " 个运行中";
                 }
+                JSONObject llmSt = HarnessApi.getLocalLlmStatus().optJSONObject("status");
+                if (llmSt != null) {
+                    boolean llmRun = llmSt.optBoolean("running", false);
+                    int mCount = llmSt.optInt("models_count", 0);
+                    llmSummary = (llmRun ? ("运行中 · PID " + llmSt.optLong("pid", 0)) : "未启动")
+                        + " · " + mCount + " 个 .gguf";
+                }
             } catch (Exception ignored) {
             }
             final JSONObject cfg = cur;
             final String finalChSummary = chSummary;
+            final String finalLlmSummary = llmSummary;
             runOnUiThread(() -> {
                 UiSheets.SettingsHubState st = new UiSheets.SettingsHubState();
                 st.providerName = currentProviderName;
@@ -2030,16 +1607,17 @@ public class MainActivity extends Activity {
                     st.routingSummary = "单模型模式（可配规划/执行/视觉脑）" + (somOn ? " · SoM 已开启" : "");
                 }
                 st.channelsSummary = finalChSummary;
+                st.localLlmSummary = finalLlmSummary;
 
                 UiSheets.showSettingsHub(this, st, new UiSheets.SettingsHubCallback() {
                     @Override
                     public void onOpenProviderManager() {
-                        openProviderManager();
+                        sheets.openProviderManager();
                     }
 
                     @Override
                     public void onOpenSkillsHub() {
-                        openSkillsHub();
+                        sheets.openSkillsHub();
                     }
 
                     @Override
@@ -2061,17 +1639,32 @@ public class MainActivity extends Activity {
 
                     @Override
                     public void onOpenApiSettings() {
-                        openFullSettings();
+                        sheets.openFullSettings();
                     }
 
                     @Override
                     public void onOpenModelMode() {
-                        openModelModeSheet();
+                        sheets.openModelModeSheet();
                     }
 
                     @Override
                     public void onOpenModelRouting() {
                         ModelRoutingSheet.show(MainActivity.this, io, MainActivity.this::toast);
+                    }
+
+                    @Override
+                    public void onOpenLocalLlm() {
+                        sheets.openLocalLlmSheet();
+                    }
+
+                    @Override
+                    public void onOpenAnalytics() {
+                        AnalyticsSheet.show(
+                            MainActivity.this,
+                            io,
+                            MainActivity.this::toast,
+                            MainActivity.this::replaySessionInChat
+                        );
                     }
 
                     @Override
@@ -2124,17 +1717,17 @@ public class MainActivity extends Activity {
 
                     @Override
                     public void onOpenVirtualDisplayManager() {
-                        openVirtualDisplaySheet();
+                        sheets.openVirtualDisplaySheet();
                     }
 
                     @Override
                     public void onOpenForensics() {
-                        openForensicsSheet();
+                        sheets.openForensicsSheet();
                     }
 
                     @Override
                     public void onOpenMcpAndSdk() {
-                        openMcpAndSdkSheet();
+                        sheets.openMcpAndSdkSheet();
                     }
 
                     @Override
@@ -2149,22 +1742,27 @@ public class MainActivity extends Activity {
 
                     @Override
                     public void onOpenServerPortSettings() {
-                        openServerPortSheet();
+                        sheets.openServerPortSheet();
+                    }
+
+                    @Override
+                    public void onOpenPairingSecurity() {
+                        sheets.openPairingSecuritySheet();
                     }
 
                     @Override
                     public void onOpenPrivacyWebSettings() {
-                        openPrivacyWebSettingsSheet();
+                        sheets.openPrivacyWebSettingsSheet();
                     }
 
                     @Override
                     public void onOpenKvm() {
-                        openKvmSheet(false);
+                        sheets.openKvmSheet(false);
                     }
 
                     @Override
                     public void onOpenPilot() {
-                        openPilotSheet();
+                        sheets.openPilotSheet();
                     }
 
                     @Override
@@ -2237,7 +1835,7 @@ public class MainActivity extends Activity {
 
                     @Override
                     public void onOpenLogs() {
-                        openLogsSheet();
+                        sheets.openLogsSheet();
                     }
 
                     @Override
@@ -2247,242 +1845,10 @@ public class MainActivity extends Activity {
 
                     @Override
                     public void onOpenAbout() {
-                        openAboutSheet();
+                        sheets.openAboutSheet();
                     }
                 });
             });
-        });
-    }
-
-    private void openPrivacyWebSettingsSheet() {
-        io.execute(() -> {
-            JSONObject cfgObj;
-            try {
-                JSONObject res = HarnessApi.getConfig();
-                cfgObj = res.optJSONObject("config");
-            } catch (Exception e) {
-                cfgObj = null;
-            }
-            final JSONObject cfg = cfgObj != null ? cfgObj : new JSONObject();
-            runOnUiThread(() -> {
-                UiSheets.BottomSheetHost host = new UiSheets.BottomSheetHost(this);
-                UiSheets.addHandle(this, host.sheet);
-                UiSheets.addSheetTitle(this, host.sheet, "隐私护栏与联网搜索");
-
-                UiSheets.BoundedScrollView sv = new UiSheets.BoundedScrollView(this);
-                LinearLayout body = new LinearLayout(this);
-                body.setOrientation(LinearLayout.VERTICAL);
-
-                final boolean[] redactOn = {cfg.optBoolean("redact_pii_before_llm", false)};
-                UiSheets.ToggleRowHolder redactRow = UiSheets.makeToggleRow(
-                    this,
-                    "上云前自动脱敏 PII 与密钥",
-                    "隐藏 sk-/ghp_/Bearer 令牌、银行卡号、身份证号及短信验证码",
-                    redactOn[0]
-                );
-                redactRow.row.setOnClickListener(v -> {
-                    redactOn[0] = !redactOn[0];
-                    redactRow.setChecked(redactOn[0]);
-                });
-                UiSheets.addWithTopMargin(body, redactRow.row, 10);
-
-                JSONArray pkgArr = cfg.optJSONArray("privacy_blocked_packages");
-                StringBuilder pkgSb = new StringBuilder();
-                if (pkgArr != null) {
-                    for (int i = 0; i < pkgArr.length(); i++) {
-                        String p = pkgArr.optString(i, "").trim();
-                        if (!p.isEmpty()) {
-                            if (pkgSb.length() > 0) pkgSb.append('\n');
-                            pkgSb.append(p);
-                        }
-                    }
-                }
-                EditText pkgsEt = UiSheets.addDarkMultilineField(
-                    this,
-                    body,
-                    "隐私黑名单包名（每行一个，支持通配 *；命中时阻断 UI 树与截屏上云）",
-                    pkgSb.toString(),
-                    "com.agilebits.onepassword\ncom.icbc",
-                    4
-                );
-
-                EditText searchProvEt = UiSheets.addDarkField(
-                    this,
-                    body,
-                    "联网搜索提供商（留空默认 DuckDuckGo 免 Key；可选 tavily / brave / searxng）",
-                    cfg.optString("web_search_provider", ""),
-                    "duckduckgo / tavily / brave / searxng",
-                    android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI
-                );
-                EditText searchEndpointEt = UiSheets.addDarkField(
-                    this,
-                    body,
-                    "SearXNG 实例地址（仅 provider=searxng 时填写）",
-                    cfg.optString("web_search_endpoint", ""),
-                    "https://search.example.com",
-                    android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI
-                );
-                boolean hasSearchKey = cfg.optBoolean("has_web_search_api_key", false);
-                EditText searchKeyEt = UiSheets.addDarkField(
-                    this,
-                    body,
-                    "搜索 API Key（Tavily / Brave）",
-                    "",
-                    hasSearchKey ? "已保存（留空保持不变）" : "留空则使用免 Key 搜索",
-                    android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-                );
-                EditText visionModelEt = UiSheets.addDarkField(
-                    this,
-                    body,
-                    "视觉兜底模型（主模型不支持识图时自动切换，如 openai:gpt-5.4 / gemini-2.5-pro）",
-                    cfg.optString("vision_model", ""),
-                    "留空则仅用当前主模型",
-                    android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI
-                );
-
-                sv.addView(body, new FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
-                ));
-                host.setScrollBody(sv, 0);
-
-                TextView saveBtn = UiSheets.makePrimaryAction(this, "保存设置");
-                saveBtn.setOnClickListener(v -> {
-                    try {
-                        JSONObject req = new JSONObject();
-                        req.put("redact_pii_before_llm", redactOn[0]);
-                        JSONArray outPkgs = new JSONArray();
-                        String rawPkgs = pkgsEt.getText() != null ? pkgsEt.getText().toString() : "";
-                        for (String part : rawPkgs.split("[,\\n\\r]+")) {
-                            String trimmed = part.trim();
-                            if (!trimmed.isEmpty()) outPkgs.put(trimmed);
-                        }
-                        req.put("privacy_blocked_packages", outPkgs);
-                        req.put("web_search_provider", searchProvEt.getText() != null ? searchProvEt.getText().toString().trim() : "");
-                        req.put("web_search_endpoint", searchEndpointEt.getText() != null ? searchEndpointEt.getText().toString().trim() : "");
-                        String rawKey = searchKeyEt.getText() != null ? searchKeyEt.getText().toString().trim() : "";
-                        if (!rawKey.isEmpty()) {
-                            req.put("web_search_api_key", rawKey);
-                        }
-                        req.put("vision_model", visionModelEt.getText() != null ? visionModelEt.getText().toString().trim() : "");
-                        host.dialog.dismiss();
-                        io.execute(() -> {
-                            try {
-                                JSONObject r = HarnessApi.saveConfigJson(req);
-                                runOnUiThread(() -> toast(r.optBoolean("ok", false) ? "已保存隐私与联网设置" : r.optString("error", "保存失败")));
-                            } catch (Exception ex) {
-                                runOnUiThread(() -> toast("保存失败: " + ex.getMessage()));
-                            }
-                        });
-                    } catch (Exception ex) {
-                        toast("参数错误: " + ex.getMessage());
-                    }
-                });
-                UiSheets.addWithTopMargin(host.sheet, saveBtn, 14);
-                host.show();
-            });
-        });
-    }
-
-    private void openAboutSheet() {
-        io.execute(() -> {
-            UiSheets.AboutInfo info = new UiSheets.AboutInfo();
-            info.packageName = getPackageName();
-            try {
-                android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
-                long verCode = Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
-                info.appVersion = pi.versionName + " (" + verCode + ")";
-            } catch (Exception e) {
-                info.appVersion = "0.5.3";
-            }
-
-            String manufacturer = Build.MANUFACTURER != null ? Build.MANUFACTURER : "";
-            String model = Build.MODEL != null ? Build.MODEL : "Android";
-            info.deviceModel = model.toLowerCase().startsWith(manufacturer.toLowerCase())
-                ? model
-                : (manufacturer + " " + model).trim();
-            info.androidVersion = "Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ")";
-            info.abi = (Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0)
-                ? Build.SUPPORTED_ABIS[0]
-                : "arm64-v8a";
-            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-            info.screenResolution = dm.widthPixels + " × " + dm.heightPixels;
-            info.kernelVersion = System.getProperty("os.version", "unknown");
-            String bindAddr = DaemonManager.getBindAddr(this);
-            info.daemonStatus = daemonAlive ? ("在线 (" + bindAddr + ")") : "离线";
-            info.rootStatus = "检测中 / 未连接引擎";
-            info.bridgeStatus = "按需启动（Shell 自动回退）";
-
-            try {
-                JSONObject devResp = HarnessApi.getDevice();
-                JSONObject dev = devResp.optJSONObject("device");
-                if (dev != null) {
-                    String m = dev.optString("model", "");
-                    if (!m.isEmpty()) info.deviceModel = m;
-                    String av = dev.optString("android_version", "");
-                    int sdk = dev.optInt("sdk_int", Build.VERSION.SDK_INT);
-                    if (!av.isEmpty()) info.androidVersion = "Android " + av + " (SDK " + sdk + ")";
-                    String a = dev.optString("abi", "");
-                    if (!a.isEmpty()) info.abi = a;
-                    JSONObject sc = dev.optJSONObject("screen");
-                    if (sc != null && sc.optInt("width") > 0 && sc.optInt("height") > 0) {
-                        info.screenResolution = sc.optInt("width") + " × " + sc.optInt("height");
-                    }
-                    info.rootStatus = dev.optBoolean("is_root_available", false)
-                        ? "Root 已就绪 (uid=0)"
-                        : "Shell 模式（未授权 Root）";
-                    info.bridgeStatus = dev.optBoolean("dex_bridge_active", false)
-                        ? "常驻 DEX 高速桥接已连接"
-                        : "按需启动（Shell 自动回退）";
-                    info.daemonStatus = "在线 (" + dev.optString("transport", "local") + " · " + bindAddr + ")";
-                }
-            } catch (Exception ignored) {
-            }
-
-            runOnUiThread(() -> UiSheets.showAboutSheet(this, info));
-        });
-    }
-
-    private void openFullSettings() {
-        io.execute(() -> {
-            JSONObject cur = new JSONObject();
-            try {
-                JSONObject r = HarnessApi.getConfig();
-                if (r.optJSONObject("config") != null) cur = r.getJSONObject("config");
-            } catch (Exception ignored) {
-            }
-            final JSONObject cfg = cur;
-            runOnUiThread(() -> UiSheets.showSettingsSheet(this, cfg, (url, model, key, maxSteps, capSs, ghProxy, dialect) -> {
-                io.execute(() -> {
-                    try {
-                        JSONObject res = HarnessApi.saveConfig(
-                            url, model, key, currentMode, maxSteps, capSs,
-                            null, null, null, null, ghProxy, dialect
-                        );
-                        if (res.optBoolean("ok", false)) {
-                            syncDaemonState();
-                            runOnUiThread(() -> {
-                                if (FloatingControlService.isRunning) {
-                                    Intent i = new Intent(MainActivity.this, FloatingControlService.class);
-                                    i.setAction(FloatingControlService.ACTION_REFRESH_CONFIG);
-                                    startService(i);
-                                }
-                                toast("配置已保存");
-                            });
-                        } else {
-                            runOnUiThread(() -> toast("保存失败: " + res.optString("error")));
-                        }
-                    } catch (Exception e) {
-                        runOnUiThread(() -> toast("保存失败: " + e.getMessage()));
-                    }
-                });
-            }));
-        });
-    }
-
-    private void openLogsSheet() {
-        io.execute(() -> {
-            String log = DaemonManager.readLogTail(this, 6000);
-            runOnUiThread(() -> UiSheets.showTextSheet(this, "Rust 引擎日志", log));
         });
     }
 
@@ -2546,423 +1912,6 @@ public class MainActivity extends Activity {
         Intent svc = new Intent(this, FloatingControlService.class);
         svc.setAction(FloatingControlService.ACTION_HIDE_VDISPLAY_PREVIEW);
         startService(svc);
-    }
-
-    private void openVirtualDisplaySheet() {
-        io.execute(() -> {
-            try {
-                JSONObject st = HarnessApi.getVirtualDisplay();
-                Bitmap preview = st.optBoolean("active", false)
-                    ? HarnessApi.fetchVirtualDisplayScreenshot()
-                    : null;
-                final boolean previewVisible = FloatingControlService.isVDisplayPreviewVisible();
-                runOnUiThread(() -> UiSheets.showVirtualDisplaySheet(this, st, preview, previewVisible, op -> {
-                    if ("refresh".equals(op)) {
-                        openVirtualDisplaySheet();
-                        return;
-                    }
-                    if ("show_preview".equals(op)) {
-                        showVirtualDisplayPreview();
-                        return;
-                    }
-                    if ("hide_preview".equals(op)) {
-                        hideVirtualDisplayPreview();
-                        return;
-                    }
-                    io.execute(() -> {
-                        try {
-                            JSONObject res = HarnessApi.controlVirtualDisplay(op, null, null, null);
-                            runOnUiThread(() -> {
-                                toast("虚拟屏操作 " + op + " 完成");
-                                if (res.optBoolean("ok", false)) {
-                                    openVirtualDisplaySheet();
-                                }
-                            });
-                        } catch (Exception e) {
-                            runOnUiThread(() -> toast("虚拟屏操作失败: " + e.getMessage()));
-                        }
-                    });
-                }));
-            } catch (Exception e) {
-                runOnUiThread(() -> toast("查询虚拟屏失败: " + e.getMessage()));
-            }
-        });
-    }
-
-    private void openForensicsSheet() {
-        toast("正在采样 3 秒功耗、唤醒与帧率数据…");
-        io.execute(() -> {
-            try {
-                JSONObject res = HarnessApi.runForensics("all", null, 3);
-                String text = res.optBoolean("ok", false)
-                    ? res.optString("report", "(empty)")
-                    : ("诊断失败: " + res.optString("error", "unknown"));
-                runOnUiThread(() -> UiSheets.showTextSheet(this, "功耗 · 唤醒 · 帧率法医诊断", text));
-            } catch (Exception e) {
-                runOnUiThread(() -> UiSheets.showTextSheet(this, "诊断失败", e.getMessage()));
-            }
-        });
-    }
-
-    private void openMcpAndSdkSheet() {
-        io.execute(() -> {
-            StringBuilder sb = new StringBuilder();
-            try {
-                JSONObject dev = HarnessApi.getDevStatus();
-                sb.append("=== 本机原生编译链 & LSPosed SDK ===\n");
-                sb.append("sdk_dir: ").append(dev.optString("sdk_dir", "/data/local/tmp/mh-sdk")).append("\n");
-                sb.append("核心工具链 (aapt2/ecj/d8/apksigner): ").append(dev.optBoolean("ready", false) ? "已就绪" : "缺失").append("\n");
-                sb.append("Xposed API 82 (compileOnly LSPosed): ").append(dev.optBoolean("xposed_ready", false) ? "已就绪" : "缺失").append("\n");
-                JSONArray projs = dev.optJSONArray("projects");
-                sb.append("已有工程数: ").append(projs != null ? projs.length() : 0).append("\n\n");
-            } catch (Exception e) {
-                sb.append("SDK 状态查询失败: ").append(e.getMessage()).append("\n\n");
-            }
-            try {
-                JSONObject mcp = HarnessApi.getMcpInfo();
-                sb.append("=== 标准 MCP Server 接入指南 ===\n");
-                sb.append("协议版本: ").append(mcp.optString("protocol_version", "2024-11-05")).append("\n");
-                sb.append("HTTP Endpoint: ").append(mcp.optString("endpoint")).append("\n");
-                sb.append("ADB 端口转发: ").append(mcp.optString("adb_forward_cmd")).append("\n");
-                sb.append("工具数: ").append(mcp.optInt("tools_count", 10)).append("\n\n");
-                sb.append("可直接粘贴到 Cursor / Claude Code / Antigravity 的配置:\n");
-                JSONObject cfg = mcp.optJSONObject("client_config");
-                sb.append(cfg != null ? cfg.toString(2) : "{}").append("\n");
-            } catch (Exception e) {
-                sb.append("MCP 信息查询失败: ").append(e.getMessage()).append("\n");
-            }
-            final String out = sb.toString();
-            runOnUiThread(() -> UiSheets.showTextSheet(this, "MCP Server & LSPosed SDK", out));
-        });
-    }
-
-    private void openServerPortSheet() {
-        DaemonManager.init(this);
-        UiSheets.showServerPortSheet(
-            this,
-            DaemonManager.getBindHost(this),
-            DaemonManager.getPort(this),
-            (host, port) -> {
-                if ("0.0.0.0".equals(host)) {
-                    runOnUiThread(this::requestLocalNetworkPermissionIfNeeded);
-                }
-                io.execute(() -> {
-                try {
-                    DaemonManager.setServerBind(this, host, port);
-                    updateEngineStatus(false, "正在切换端口至 " + DaemonManager.getBindAddr(this) + " 并重启引擎…");
-                    String msg = DaemonManager.startDaemon(this);
-                    HarnessEventHub.forceReconnect();
-                    if (FloatingControlService.isRunning) {
-                        Intent i = new Intent(MainActivity.this, FloatingControlService.class);
-                        i.setAction(FloatingControlService.ACTION_REFRESH_CONFIG);
-                        startService(i);
-                    }
-                    syncDaemonState();
-                    runOnUiThread(() -> toast("已切换端口为 " + DaemonManager.getBindAddr(this) + " · " + msg));
-                } catch (Exception e) {
-                    runOnUiThread(() -> UiSheets.showTextSheet(this, "端口切换失败", e.getMessage()));
-                }
-            });
-            }
-        );
-    }
-
-    private void openKvmSheet(boolean withCamera) {
-        io.execute(() -> {
-            try {
-                JSONObject st = HarnessApi.getKvmStatus();
-                Bitmap camBmp = withCamera ? HarnessApi.fetchKvmCameraFrame("back") : null;
-                runOnUiThread(() -> UiSheets.showKvmSheet(this, st, camBmp, new UiSheets.KvmActionCallback() {
-                    @Override
-                    public void onRefresh(boolean cam) {
-                        openKvmSheet(cam);
-                    }
-
-                    @Override
-                    public void onStartAiPrompt(String prompt) {
-                        sendTask(prompt);
-                    }
-
-                    @Override
-                    public void onGadgetProfile(String profile, String isoPath) {
-                        io.execute(() -> {
-                            try {
-                                JSONObject r = HarnessApi.controlKvmGadget(profile, false, "rel", isoPath, true, true);
-                                boolean ok = r.optBoolean("ok", false);
-                                String out = ok ? r.optString("output", "OK") : ("失败: " + r.optString("error"));
-                                syncDaemonState();
-                                runOnUiThread(() -> {
-                                    if (ok && "restore".equalsIgnoreCase(profile)) {
-                                        toast("✅ 已安全恢复手机默认 USB（UDC 已重绑）");
-                                    } else if (ok) {
-                                        toast("USB Gadget 已更新");
-                                        UiSheets.showTextSheet(MainActivity.this, "USB Gadget (" + profile + ")", out);
-                                    } else {
-                                        toast("操作失败");
-                                        UiSheets.showTextSheet(MainActivity.this, "USB Gadget (" + profile + ") 失败", out);
-                                    }
-                                });
-                            } catch (Exception e) {
-                                runOnUiThread(() -> UiSheets.showTextSheet(MainActivity.this, "USB Gadget 失败", e.getMessage()));
-                            }
-                        });
-                    }
-
-                    @Override
-                    public void onIsoOp(String operation, String isoPath) {
-                        io.execute(() -> {
-                            try {
-                                JSONObject r = HarnessApi.controlKvmIso(operation, isoPath, true, true, 256);
-                                String out = r.optBoolean("ok", false) ? r.optString("output", "OK") : ("失败: " + r.optString("error"));
-                                syncDaemonState();
-                                runOnUiThread(() -> UiSheets.showTextSheet(MainActivity.this, "ISO 管理 (" + operation + ")", out));
-                            } catch (Exception e) {
-                                runOnUiThread(() -> UiSheets.showTextSheet(MainActivity.this, "ISO 操作失败", e.getMessage()));
-                            }
-                        });
-                    }
-
-                    @Override
-                    public void onSendKey(String keys, int repeat) {
-                        io.execute(() -> {
-                            try {
-                                JSONObject r = HarnessApi.sendKvmHidKey(keys, repeat);
-                                runOnUiThread(() -> toast(r.optBoolean("ok", false) ? ("已发送: " + keys) : ("失败: " + r.optString("error"))));
-                            } catch (Exception e) {
-                                runOnUiThread(() -> toast("HID 失败: " + e.getMessage()));
-                            }
-                        });
-                    }
-
-                    @Override
-                    public void onTypeText(String text, boolean pressEnter) {
-                        io.execute(() -> {
-                            try {
-                                JSONObject r = HarnessApi.sendKvmHidType(text, pressEnter);
-                                runOnUiThread(() -> toast(r.optBoolean("ok", false) ? "已物理输入命令" : ("失败: " + r.optString("error"))));
-                            } catch (Exception e) {
-                                runOnUiThread(() -> toast("HID 输入失败: " + e.getMessage()));
-                            }
-                        });
-                    }
-                }));
-            } catch (Exception e) {
-                runOnUiThread(() -> toast("查询 KVM 状态失败: " + e.getMessage()));
-            }
-        });
-    }
-
-    private static String clipForAiPrompt(String text, int maxChars) {
-        if (text == null) return "";
-        String t = text.trim();
-        if (t.length() <= maxChars) return t;
-        return t.substring(0, maxChars) + "\n...(已截断，其余部分可按需继续调用工具查询)";
-    }
-
-    private void openPilotSheet() {
-        io.execute(() -> {
-            JSONObject st;
-            try {
-                st = HarnessApi.pilotStatus();
-            } catch (Exception e) {
-                st = new JSONObject();
-            }
-            final JSONObject finalSt = st;
-            runOnUiThread(() -> UiSheets.showPilotSheet(this, finalSt, new UiSheets.PilotActionCallback() {
-                @Override
-                public void onRefresh() {
-                    openPilotSheet();
-                }
-
-                @Override
-                public void onStartAiPrompt(String prompt) {
-                    sendTask(prompt);
-                }
-
-                @Override
-                public void onAnalyze(String pkg, String mode, String query) {
-                    toast("正在纯 Rust 离线解析 " + pkg + "…");
-                    io.execute(() -> {
-                        try {
-                            String cls = null;
-                            String mth = null;
-                            String q = query;
-                            if ("inspect_class".equals(mode)) {
-                                cls = query;
-                                q = null;
-                            } else if ("disassemble_method".equals(mode)) {
-                                int hash = query.indexOf('#');
-                                if (hash > 0) {
-                                    cls = query.substring(0, hash).trim();
-                                    mth = query.substring(hash + 1).trim();
-                                } else {
-                                    cls = query;
-                                    mth = "";
-                                }
-                                q = null;
-                            }
-                            JSONObject r = HarnessApi.pilotAnalyzeApk(pkg, mode, q, cls, mth, 35);
-                            boolean ok = r.optBoolean("ok", false);
-                            String out = ok ? r.optString("report", "") : ("分析失败: " + r.optString("error"));
-                            runOnUiThread(() -> {
-                                if (!ok) {
-                                    UiSheets.showTextSheet(MainActivity.this, "LSPilot 分析失败: " + pkg, out);
-                                    return;
-                                }
-                                String clipped = clipForAiPrompt(out, 5000);
-                                UiSheets.showTextSheetWithActions(
-                                    MainActivity.this,
-                                    "LSPilot 分析: " + pkg,
-                                    out,
-                                    "🤖 AI 解读/翻译",
-                                    () -> sendTask(
-                                        "请帮我用通俗易懂的中文解读下面这段针对 `" + pkg + "`（模式 `" + mode + "`）的 LSPilot 纯 Rust 静态分析/反汇编结果；如果是 Dalvik 字节码，请还原为等价 Java 伪代码并说明关键分支、参数和返回值：\n\n```\n"
-                                            + clipped + "\n```"
-                                    ),
-                                    "⚡ AI 起草 Hook",
-                                    () -> sendTask(
-                                        "我刚对 `" + pkg + "` 运行了 LSPilot 静态分析（模式 `" + mode + "`），结果如下。请基于这些线索按需进一步调用 pilot_analyze_apk 查清完整类名、参数签名与真实逻辑，并用 ask_user 向我确认方案后，起草并部署安全的只读 Trace 或动态 Hook：\n\n```\n"
-                                            + clipped + "\n```"
-                                    )
-                                );
-                            });
-                        } catch (Exception e) {
-                            runOnUiThread(() -> UiSheets.showTextSheet(MainActivity.this, "LSPilot 分析失败", e.getMessage()));
-                        }
-                    });
-                }
-
-                @Override
-                public void onListRulesAndScripts(String pkg) {
-                    io.execute(() -> {
-                        try {
-                            JSONObject rulesResp = HarnessApi.pilotGetRules(pkg);
-                            JSONObject scriptsResp;
-                            try {
-                                scriptsResp = HarnessApi.pilotManageScripts("list", pkg, null, false);
-                            } catch (Exception ex) {
-                                scriptsResp = new JSONObject().put("error", ex.getMessage());
-                            }
-                            JSONArray rulesArr = rulesResp.optJSONArray("rules");
-                            JSONArray scriptsArr = scriptsResp.optJSONArray("scripts");
-                            int rCnt = rulesArr != null ? rulesArr.length() : 0;
-                            int sCnt = scriptsArr != null ? scriptsArr.length() : 0;
-
-                            StringBuilder sb = new StringBuilder();
-                            sb.append("应用包名: ").append(pkg)
-                              .append("\n声明式热规则: ").append(rCnt).append(" 条 · 动态 DEX 脚本: ").append(sCnt).append(" 个\n\n");
-                            sb.append("=== 声明式热 Hook 规则 (rules.json) ===\n");
-                            sb.append(rulesResp.toString(2)).append("\n\n");
-                            sb.append("=== 动态单文件 DEX 脚本 (scripts/*.dex) ===\n");
-                            sb.append(scriptsResp.toString(2));
-                            final String text = sb.toString();
-                            final String clipped = clipForAiPrompt(text, 5000);
-                            runOnUiThread(() -> UiSheets.showTextSheetWithActions(
-                                MainActivity.this,
-                                "Hook 规则与脚本: " + pkg,
-                                text,
-                                "🤖 AI 审查规则与脚本",
-                                () -> sendTask(
-                                    "请帮我审查目标应用 `" + pkg + "` 当前挂载的 LSPilot 规则与动态脚本，用通俗中文解释每条规则/脚本的作用、是否存在失效或冲突风险，并在需要时协助我调整或清理：\n\n```json\n"
-                                        + clipped + "\n```"
-                                ),
-                                "🛡️ AI 协助调优/清理",
-                                () -> sendTask(
-                                    "请结合 `" + pkg + "` 当前的 LSPilot 规则、脚本和最近日志（可先调用 pilot_read_logs），帮我检查是否需要启停、修改或清理某条 Hook，并在动手前通过 ask_user 与我确认。"
-                                )
-                            ));
-                        } catch (Exception e) {
-                            runOnUiThread(() -> UiSheets.showTextSheet(MainActivity.this, "读取规则与脚本失败", e.getMessage()));
-                        }
-                    });
-                }
-
-                @Override
-                public void onAddTraceRule(String pkg, String className, String methodName, boolean restart) {
-                    io.execute(() -> {
-                        try {
-                            JSONObject rule = new JSONObject();
-                            rule.put("id", "trace_" + (System.currentTimeMillis() % 100000));
-                            rule.put("enabled", true);
-                            rule.put("class_name", className);
-                            rule.put("method_name", methodName);
-                            rule.put("action", "trace");
-                            rule.put("include_stack", true);
-                            JSONObject r = HarnessApi.pilotManageRules("upsert", pkg, rule.toString(), null, null, restart);
-                            final String text = r.toString(2);
-                            runOnUiThread(() -> UiSheets.showTextSheetWithActions(
-                                MainActivity.this,
-                                "LSPilot 规则已同步",
-                                text,
-                                "📋 让 AI 查看并解读日志",
-                                () -> sendTask(
-                                    "我刚对 `" + pkg + "` 的 `" + className + "." + methodName + "` 下发了一条只读 Trace 规则。请调用 pilot_read_logs 读取运行日志，告诉我 Hook 是否已经成功触发并解释打印出的参数与调用栈。"
-                                ),
-                                null,
-                                null
-                            ));
-                        } catch (Exception e) {
-                            runOnUiThread(() -> UiSheets.showTextSheet(MainActivity.this, "同步规则失败", e.getMessage()));
-                        }
-                    });
-                }
-
-                @Override
-                public void onReadLogs(String pkg) {
-                    io.execute(() -> {
-                        try {
-                            JSONObject r = HarnessApi.pilotReadLogs(pkg, 120);
-                            boolean ok = r.optBoolean("ok", false);
-                            String out = ok ? r.optString("log", "") : ("读取失败: " + r.optString("error"));
-                            runOnUiThread(() -> {
-                                if (!ok) {
-                                    UiSheets.showTextSheet(MainActivity.this, "LSPilot 日志读取失败", out);
-                                    return;
-                                }
-                                String clipped = clipForAiPrompt(out, 5000);
-                                UiSheets.showTextSheetWithActions(
-                                    MainActivity.this,
-                                    "LSPilot 日志: " + pkg,
-                                    out,
-                                    "🩺 AI 诊断日志",
-                                    () -> sendTask(
-                                        "请帮我诊断下面这段 `" + pkg + "` 的 LSPilot 运行日志（必要时联查 pilot_status / pilot_rules / dev_read_logcat），判断 Hook 是否已加载命中、有没有报错或未勾作用域，并用大白话解读输出的参数/返回值：\n\n```\n"
-                                            + clipped + "\n```"
-                                    ),
-                                    "🛡️ AI 协助修复/回滚",
-                                    () -> sendTask(
-                                        "下面是我读取到的 `" + pkg + "` LSPilot 日志，似乎存在异常或未生效情况。请调用 pilot_status / pilot_rules / pilot_scripts / dev_read_logcat 定位根因，并通过 ask_user 询问我是自动修复还是清空回滚：\n\n```\n"
-                                            + clipped + "\n```"
-                                    )
-                                );
-                            });
-                        } catch (Exception e) {
-                            runOnUiThread(() -> UiSheets.showTextSheet(MainActivity.this, "读取日志失败", e.getMessage()));
-                        }
-                    });
-                }
-
-                @Override
-                public void onCleanupPackage(String pkg) {
-                    toast("正在清空 " + pkg + " 的 Hook 规则与动态脚本…");
-                    io.execute(() -> {
-                        try {
-                            JSONObject r = HarnessApi.pilotCleanupPackage(pkg, true);
-                            boolean ok = r.optBoolean("ok", false);
-                            runOnUiThread(() -> {
-                                if (ok) {
-                                    toast("✅ 已彻底清空 " + pkg + " 的全部规则与动态脚本");
-                                } else {
-                                    UiSheets.showTextSheet(MainActivity.this, "清空失败", r.optString("error", "unknown"));
-                                }
-                            });
-                        } catch (Exception e) {
-                            runOnUiThread(() -> UiSheets.showTextSheet(MainActivity.this, "清空失败", e.getMessage()));
-                        }
-                    });
-                }
-            }));
-        });
     }
 
     private void toggleOverlay() {
@@ -3198,7 +2147,7 @@ public class MainActivity extends Activity {
             activeTurnHasEvents = true;
             int step = ev.optInt("step");
             String pkg = ev.optString("foreground_package");
-            String shortPkg = shortAppLabel(pkg);
+            String shortPkg = ChatActionFormatter.shortAppLabel(pkg);
             activeTurn.setRunningStatus("第 " + step + " 步 · 正在阅读「" + shortPkg + "」界面…");
             activeTurn.addStepRow(
                 "观察屏幕 #" + step + " · " + shortPkg,
@@ -3256,7 +2205,7 @@ public class MainActivity extends Activity {
                     if (fn != null) {
                         String fnName = fn.optString("name");
                         String fnArgs = fn.optString("arguments");
-                        String human = formatActionHuman(fnName, fnArgs);
+                        String human = ChatActionFormatter.formatActionHuman(fnName, fnArgs);
                         String inspect = null;
                         if ("shell".equals(fnName)) {
                             try {
@@ -3424,6 +2373,33 @@ public class MainActivity extends Activity {
                 activeTurnHasEvents = true;
                 activeTurn.addStepRow("载入 Skill · " + ev.optString("skill_name"), ev.optString("skill_id"), null);
             }
+        } else if ("macro_started".equals(type)) {
+            if (activeTurn != null) {
+                activeTurnHasEvents = true;
+                activeTurn.addStepRow(
+                    "⚡ 执行步骤宏 · " + ev.optString("skill_name"),
+                    ev.optInt("total_steps", 0) + " 步" + (ev.optBoolean("auto_complete", false) ? " · 零 Token" : " · 收集后汇总"),
+                    null
+                );
+            }
+        } else if ("macro_completed".equals(type)) {
+            if (activeTurn != null) {
+                activeTurnHasEvents = true;
+                activeTurn.addStepRow(
+                    "⚡ 步骤宏完成",
+                    ev.optInt("executed_steps", 0) + "/" + ev.optInt("total_steps", 0) + " 步 · " + ev.optLong("duration_ms", 0L) + "ms",
+                    null
+                );
+            }
+        } else if ("macro_fallback".equals(type)) {
+            if (activeTurn != null) {
+                activeTurnHasEvents = true;
+                activeTurn.addStepRow(
+                    "宏回退交由 LLM",
+                    "第 " + ev.optInt("failed_step", 0) + " 步: " + ev.optString("reason", ""),
+                    null
+                );
+            }
         } else if ("skill_cultivated".equals(type)) {
             if (activeTurn != null) {
                 activeTurnHasEvents = true;
@@ -3453,11 +2429,11 @@ public class MainActivity extends Activity {
                 if ("completed".equals(st)) {
                     activeTurn.finishSuccess(summary, steps, pTok, cHit, sessionId, ev.optJSONArray("action_cards"));
                 } else if ("max_steps_reached".equals(st)) {
-                    String notice = formatMaxStepsNotice(summary, steps);
+                    String notice = ChatActionFormatter.formatMaxStepsNotice(summary, steps);
                     activeTurn.finishMaxStepsReached(notice, steps, pTok, cHit, sessionId);
                     lastPausedTurn = activeTurn;
                 } else {
-                    activeTurn.finishError(formatStatusErrorNotice(st, summary));
+                    activeTurn.finishError(ChatActionFormatter.formatStatusErrorNotice(st, summary));
                 }
             }
             activeTurn = null;
@@ -3500,245 +2476,6 @@ public class MainActivity extends Activity {
         lp.bottomMargin = Theme.dp(this, 22);
         chatContainer.addView(turn.root, lp);
         return turn;
-    }
-
-    static String formatMaxStepsNotice(String rawSummary, int totalSteps) {
-        if (rawSummary == null || rawSummary.trim().isEmpty()
-            || rawSummary.trim().startsWith("reached max_steps")) {
-            return "已达到单次任务步数上限（已执行 " + totalSteps + " 步），任务已暂停。点击下方「继续执行」可接着当前进度继续运行，或选择「无限制继续」。";
-        }
-        return rawSummary.trim();
-    }
-
-    static String formatStatusErrorNotice(String status, String rawSummary) {
-        String s = rawSummary == null ? "" : rawSummary.trim();
-        if ("cancelled".equals(status)) {
-            if (s.isEmpty() || "cancelled by user or hardware kill switch".equals(s)) {
-                return "[已取消] 任务已被用户或硬件急停中断";
-            }
-            if (s.startsWith("cancelled")) {
-                return "[已取消] 任务已取消";
-            }
-            return "[已取消] " + s;
-        }
-        if ("failed".equals(status)) {
-            String base;
-            if (s.startsWith("model call error:")) {
-                base = "[执行失败] 模型调用失败：" + s.substring("model call error:".length()).trim();
-            } else if (s.startsWith("initial screen observation failed:")) {
-                base = "[执行失败] 初始屏幕观察失败：" + s.substring("initial screen observation failed:".length()).trim();
-            } else if (s.startsWith("stopped: exceeded max_prompt_tokens budget")) {
-                return "[已停止] 超出单次任务 Prompt Token 预算";
-            } else {
-                base = s.isEmpty() ? "[执行失败] 任务未能完成" : ("[执行失败] " + s);
-            }
-            String lower = s.toLowerCase();
-            if (lower.contains("tool_call_id")
-                || lower.contains("insufficient tool messages")
-                || (lower.contains("tool_use") && lower.contains("tool_result"))) {
-                return base + "\n\n提示：当前会话的工具调用上下文不完整，建议点击右上角「新建对话」后重试。";
-            }
-            return base;
-        }
-        if ("max_steps_reached".equals(status)) {
-            return formatMaxStepsNotice(s, 0);
-        }
-        return s.isEmpty() ? "任务未完成" : ("[" + status + "] " + s);
-    }
-
-    // === Friendly Chinese Action Formatting ===
-
-    static String formatRiskBadge(String risk) {
-        if (risk == null || risk.isEmpty() || "null".equals(risk)) return "";
-        String r = risk.toLowerCase();
-        if ("critical".equals(r)) return " [极高危]";
-        if ("high".equals(r)) return " [高危]";
-        if ("medium".equals(r)) return " [中危]";
-        if ("low".equals(r)) return " [低危·只读]";
-        return "";
-    }
-
-    static String formatApprovalActionPreview(JSONObject actionObj) {
-        if (actionObj == null) return "";
-        String kind = actionObj.optString("action", "");
-        if ("shell".equals(kind)) {
-            return (actionObj.optBoolean("as_root", false) ? "[ROOT] $ " : "$ ")
-                + actionObj.optString("command", "");
-        }
-        if ("ksu_module".equals(kind)) {
-            return "ksud module " + actionObj.optString("operation", "")
-                + " " + actionObj.optString("target", "");
-        }
-        if ("download_github_release".equals(kind)) {
-            return "GitHub: " + actionObj.optString("repo", "")
-                + (actionObj.has("asset_pattern") ? " (" + actionObj.optString("asset_pattern", "") + ")" : "");
-        }
-        if ("dev_install_sdk".equals(kind)) {
-            String loc = actionObj.optString("local_archive", "").trim();
-            if (!loc.isEmpty()) return "SDK Archive: " + loc;
-            return "GitHub SDK: " + actionObj.optString("repo", "");
-        }
-        if ("dev_build_apk".equals(kind)) {
-            return "Build & Install APK: " + actionObj.optString("project_id", "");
-        }
-        if ("open_uri".equals(kind)) {
-            return "URI: " + actionObj.optString("uri", "");
-        }
-        if ("tap".equals(kind) || "double_tap".equals(kind) || "long_press".equals(kind)) {
-            if (!actionObj.isNull("element_id")) {
-                return kind + " element #" + actionObj.optInt("element_id");
-            }
-            return kind + " (" + actionObj.optInt("x") + ", " + actionObj.optInt("y") + ")";
-        }
-        if ("ask_user".equals(kind)) {
-            return "";
-        }
-        return actionObj.toString();
-    }
-
-    static String formatActionHuman(String name, String argsJson) {
-        try {
-            JSONObject a = (argsJson == null || argsJson.isEmpty()) ? new JSONObject() : new JSONObject(argsJson);
-            switch (name) {
-                case "launch_app": return "打开应用「" + a.optString("query") + "」";
-                case "open_uri": return "跳转链接 " + a.optString("uri");
-                case "tap":
-                    if (a.has("element_id")) return "点击元素 #" + a.optInt("element_id");
-                    return "点击坐标 (" + a.optInt("x") + "," + a.optInt("y") + ")";
-                case "double_tap":
-                    if (a.has("element_id")) return "双击元素 #" + a.optInt("element_id");
-                    return "双击坐标 (" + a.optInt("x") + "," + a.optInt("y") + ")";
-                case "long_press": return "长按屏幕";
-                case "scroll_element":
-                    return "向" + a.optString("direction", "down") + "滚动"
-                        + (a.has("element_id") ? "容器 #" + a.optInt("element_id") : "屏幕");
-                case "swipe":
-                    return a.optInt("y1") > a.optInt("y2") ? "向上滑动翻页" : "向下滑动屏幕";
-                case "type_text": return "输入「" + a.optString("text") + "」";
-                case "press_key":
-                    String k = a.optString("key");
-                    if ("BACK".equals(k)) return "返回上一页";
-                    if ("HOME".equals(k)) return "回到桌面";
-                    if ("ENTER".equals(k)) return "按下回车";
-                    return "按键 " + k;
-                case "wake_screen": return "唤醒手机屏幕";
-                case "observe_screen": return "按需查看当前屏幕";
-                case "inspect_screen_visual": return "视觉识别当前屏幕";
-                case "web_fetch": return "抓取网页 " + a.optString("url");
-                case "web_search": return "联网搜索「" + a.optString("query") + "」";
-                case "read_notifications": return "读取系统通知栏";
-                case "clipboard":
-                    return "get".equals(a.optString("operation")) ? "读取剪贴板" : "写入剪贴板";
-                case "wait": return "等待页面加载";
-                case "probe_system":
-                    String sc = a.optString("scope", "all");
-                    if ("battery".equals(sc)) return "直读内核电池电量计";
-                    if ("hardware".equals(sc)) return "探测 SoC / CPU / GPU 硬件";
-                    if ("ksu".equals(sc)) return "检查 KernelSU 与已装模块";
-                    return "探测系统底层与 Root 环境";
-                case "create_ksu_module":
-                    return "打包 KSU 模块「" + a.optString("name", a.optString("id")) + "」";
-                case "ksu_module":
-                    return "KernelSU 模块 " + a.optString("operation") + " " + a.optString("target");
-                case "download_github_release":
-                    return "下载 GitHub Release (" + a.optString("repo") + ")";
-                case "shell":
-                    String purpose = a.optString("purpose", "").trim();
-                    String prefix = a.optBoolean("as_root", false) ? "Root Shell：" : "Shell：";
-                    if (!purpose.isEmpty()) {
-                        return prefix + purpose;
-                    }
-                    String cmd = a.optString("command", "");
-                    if (cmd.length() > 64) cmd = cmd.substring(0, 63) + "…";
-                    return prefix + cmd;
-                case "list_skills":
-                    return "检索技能库";
-                case "load_skill":
-                    return "载入 Skill「" + a.optString("skill_id") + "」";
-                case "save_skill":
-                    return "保存/进化 Skill「" + a.optString("name", a.optString("id")) + "」";
-                case "record_skill_lesson":
-                    return "记录 Skill 避坑经验";
-                case "dev_sdk_status":
-                    return "检查本地 Android 编译工具链";
-                case "dev_install_sdk":
-                    return "安装本地原生编译 SDK";
-                case "dev_init_project":
-                    return "lsposed".equalsIgnoreCase(a.optString("template", ""))
-                        ? "创建 LSPosed 模块「" + a.optString("project_id") + "」"
-                        : "创建原生工程「" + a.optString("project_id") + "」";
-                case "dev_list_files":
-                    return "列出工程文件";
-                case "dev_read_file":
-                    return "读取代码 " + a.optString("path");
-                case "dev_write_file":
-                    return "写入代码 " + a.optString("path");
-                case "dev_edit_file":
-                    return "修改代码 " + a.optString("path");
-                case "dev_build_apk":
-                    return (a.optBoolean("install", false) ? "编译并安装 APK「" : "编译 APK「")
-                        + a.optString("project_id") + "」";
-                case "dev_read_logcat":
-                    return "读取 Logcat 日志";
-                case "dev_inspect_app":
-                    return "探测目标应用与 LSPosed 日志";
-                case "virtual_display":
-                    return "虚拟屏控制 (" + a.optString("operation") + ")";
-                case "probe_forensics":
-                    return "功耗/唤醒/帧率采样 (" + a.optString("focus", "all") + ")";
-                case "kvm_status":
-                    return "探测 L3 物理 KVM 与 USB 状态";
-                case "kvm_usb_gadget":
-                    return "restore".equalsIgnoreCase(a.optString("profile"))
-                        ? "安全恢复手机默认 USB 模式"
-                        : "切换 USB Gadget 模式 (" + a.optString("profile") + ")";
-                case "kvm_iso":
-                    return "USB 虚拟光驱 (" + a.optString("operation") + ")";
-                case "kvm_capture_camera":
-                    return "拍照观察外接电脑屏幕";
-                case "kvm_hid_key":
-                    return "物理键盘按键 (" + a.optString("keys") + ")";
-                case "kvm_hid_type":
-                    return "物理键盘输入 ASCII 文本";
-                case "kvm_hid_mouse":
-                    return "jiggle".equalsIgnoreCase(a.optString("operation"))
-                        ? "物理鼠标防锁屏轻晃"
-                        : "物理鼠标 (" + a.optString("operation") + ")";
-                case "read_spilled_output": return "分页检索长输出 (" + a.optString("spill_id") + ")";
-                case "memory_save": return "写入小本本记忆「" + a.optString("key") + "」";
-                case "memory_search": return "检索小本本记忆 (" + a.optString("query", "") + ")";
-                case "memory_delete": return "删除记忆 (" + a.optString("id") + ")";
-                case "update_todo": return "更新任务清单进度";
-                case "job_start": return "启动后台长任务「" + a.optString("label", a.optString("kind")) + "」";
-                case "job_status": return "查询后台任务进度";
-                case "job_cancel": return "取消后台任务 (" + a.optString("job_id") + ")";
-                case "delegate_subagent":
-                    return (a.optBoolean("virtual_display", false) ? "后台虚拟屏委派子Agent：" : "委派子Agent：")
-                        + a.optString("goal", "");
-                case "mcp_list_tools": return "列出外部 MCP 服务工具";
-                case "mcp_call_tool":
-                    return "调用外部 MCP「" + a.optString("server_id") + "/" + a.optString("tool_name") + "」";
-                case "ask_user": return "请求人工接管";
-                case "done": return "整理结果并完成";
-                case "fail": return "中止任务";
-                default: return name;
-            }
-        } catch (Exception e) {
-            return name;
-        }
-    }
-
-    static String shortAppLabel(String pkg) {
-        if (pkg == null) return "桌面";
-        if (pkg.contains("settings")) return "系统设置";
-        if (pkg.equals("com.tencent.mm")) return "微信";
-        if (pkg.contains("Alipay")) return "支付宝";
-        if (pkg.contains("meituan")) return "美团";
-        if (pkg.contains("autonavi")) return "高德地图";
-        if (pkg.contains("kernelsu")) return "KernelSU";
-        if (pkg.contains("launcher") || pkg.contains("home")) return "桌面";
-        int idx = pkg.lastIndexOf('.');
-        return idx >= 0 ? pkg.substring(idx + 1) : pkg;
     }
 
     private void toast(String msg) {

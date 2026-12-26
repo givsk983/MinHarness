@@ -17,6 +17,7 @@ mod s03;
 mod budget_m4;
 mod storage_m3;
 mod steering_m5;
+mod local_fallback_m1;
 
 struct MockDevice {
     screen_idx: AtomicUsize,

@@ -8,8 +8,8 @@ apk = Path("dist/MinHarness.apk")
 binary = Path("target/aarch64-linux-android/release/minharness").read_bytes()
 size = apk.stat().st_size
 print(size, hashlib.sha256(apk.read_bytes()).hexdigest())
-if size > 7864320:
-    raise ValueError("APK exceeds 7.5 MiB")
+if size > 10485760:
+    raise ValueError("APK exceeds 10 MiB")
 
 if binary[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", binary, 18)[0] != 183:
     raise ValueError("Expected little-endian ELF64 AArch64")

@@ -55,6 +55,8 @@ pub(super) struct TurnDispatchCtx<'a> {
     pub identical_count: &'a mut u32,
     pub last_effective_stuck: &'a mut u32,
     pub recent_history: &'a mut VecDeque<(String, String)>,
+    pub offline_only: bool,
+    pub privacy_force_local: bool,
 }
 
 pub(super) struct DispatchScratch {
@@ -221,7 +223,18 @@ impl AgentRunner {
         ctx: &TurnDispatchCtx<'_>,
         event: HarnessEvent,
     ) -> Option<super::ApprovalOutcome> {
-        let wrapped = crate::trajectory::TrajectoryStore::make_event(ctx.session_id, event);
+        self.request_approval_event(ctx.session_id, ctx.approval_timeout_secs, ctx.cancel, event)
+            .await
+    }
+
+    pub(super) async fn request_approval_event(
+        &self,
+        session_id: &str,
+        approval_timeout_secs: u64,
+        cancel: &CancellationToken,
+        event: HarnessEvent,
+    ) -> Option<super::ApprovalOutcome> {
+        let wrapped = crate::trajectory::TrajectoryStore::make_event(session_id, event);
         self.publish(wrapped.clone()).await;
         let HarnessEvent::ApprovalRequested {
             request_id, step, kind, action, reason, risk, options, scope_key,
@@ -231,7 +244,7 @@ impl AgentRunner {
         self.approvals
             .request_with_timeout(
                 PendingApproval {
-                    session_id: ctx.session_id.to_string(),
+                    session_id: session_id.to_string(),
                     request_id,
                     step,
                     kind,
@@ -241,9 +254,9 @@ impl AgentRunner {
                     options,
                     scope_key,
                 },
-                ctx.cancel,
-                (ctx.approval_timeout_secs > 0)
-                    .then(|| Duration::from_secs(ctx.approval_timeout_secs)),
+                cancel,
+                (approval_timeout_secs > 0)
+                    .then(|| Duration::from_secs(approval_timeout_secs)),
             )
             .await
     }
@@ -424,6 +437,28 @@ impl AgentRunner {
                 ref url,
                 max_chars,
             } => {
+                if ctx.offline_only {
+                    scratch.had_action_error = true;
+                    let msg = "Blocked by offline_only: outbound web_fetch request denied";
+                    self.emit(
+                        session_id,
+                        HarnessEvent::ActionExecuted {
+                            step,
+                            action: action.clone(),
+                            ok: false,
+                            output: msg.to_string(),
+                            duration_ms: 0,
+                        },
+                    )
+                    .await;
+                    push_tool_result(
+                        ctx.messages,
+                        &mut scratch.responded_tool_ids,
+                        &tc.id,
+                        msg,
+                    );
+                    return ActionDispatchStep::Handled;
+                }
                 match self.policy.evaluate(action, ctx.last_snap) {
                     PolicyDecision::Deny { reason } => {
                         scratch.had_action_error = true;
@@ -507,6 +542,28 @@ impl AgentRunner {
                 ActionDispatchStep::Handled
             }
             GuiAction::WebSearch { ref query, count } => {
+                if ctx.offline_only {
+                    scratch.had_action_error = true;
+                    let msg = "Blocked by offline_only: outbound web_search request denied";
+                    self.emit(
+                        session_id,
+                        HarnessEvent::ActionExecuted {
+                            step,
+                            action: action.clone(),
+                            ok: false,
+                            output: msg.to_string(),
+                            duration_ms: 0,
+                        },
+                    )
+                    .await;
+                    push_tool_result(
+                        ctx.messages,
+                        &mut scratch.responded_tool_ids,
+                        &tc.id,
+                        msg,
+                    );
+                    return ActionDispatchStep::Handled;
+                }
                 match self.policy.evaluate(action, ctx.last_snap) {
                     PolicyDecision::Deny { reason } => {
                         scratch.had_action_error = true;

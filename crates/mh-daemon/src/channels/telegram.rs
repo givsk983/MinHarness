@@ -2,16 +2,16 @@ use super::inbox::Incoming;
 use super::router::{
     route_inbound_callback, route_inbound_message, InboundCallback, InboundMessage,
 };
-use super::ws_client::{
-    build_multipart_image_body, split_text_chunks, ChannelTransport, HttpReq,
+use super::ws_client::{build_multipart_image_body, split_text_chunks, ChannelTransport, HttpReq};
+use super::{
+    ApprovalPrompt, ChannelAdapter, ChannelConfig, ChannelKind, ChannelTestReport, OutboundPhoto,
 };
-use super::{ApprovalPrompt, ChannelAdapter, ChannelConfig, ChannelKind, ChannelTestReport, OutboundPhoto};
 use crate::web::WebState;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Serialize, Deserialize)]
@@ -38,7 +38,12 @@ impl TelegramAdapter {
         } else {
             base
         };
-        format!("{}/bot{}/{}", root, self.cfg.telegram_bot_token.trim(), method)
+        format!(
+            "{}/bot{}/{}",
+            root,
+            self.cfg.telegram_bot_token.trim(),
+            method
+        )
     }
 
     async fn post_api(&self, method: &str, body: Value, timeout_secs: u64) -> Result<Value> {
@@ -47,9 +52,12 @@ impl TelegramAdapter {
             .http(HttpReq::post_json(self.api_url(method), &body).with_timeout(timeout_secs))
             .await
             .with_context(|| format!("Telegram {} request failed", method))?;
-        let val: Value = resp
-            .json()
-            .with_context(|| format!("Telegram {} returned non-JSON (HTTP {})", method, resp.status))?;
+        let val: Value = resp.json().with_context(|| {
+            format!(
+                "Telegram {} returned non-JSON (HTTP {})",
+                method, resp.status
+            )
+        })?;
         if !resp.is_success() || !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
             let desc = val
                 .get("description")
@@ -113,9 +121,15 @@ impl ChannelAdapter for TelegramAdapter {
                 error: Some("telegram_bot_token is empty".to_string()),
             };
         }
-        match self.transport.http(HttpReq::get(self.api_url("getMe"))).await {
+        match self
+            .transport
+            .http(HttpReq::get(self.api_url("getMe")))
+            .await
+        {
             Ok(resp) => match resp.json::<Value>() {
-                Ok(v) if resp.is_success() && v.get("ok").and_then(Value::as_bool) == Some(true) => {
+                Ok(v)
+                    if resp.is_success() && v.get("ok").and_then(Value::as_bool) == Some(true) =>
+                {
                     let uname = v
                         .pointer("/result/username")
                         .and_then(Value::as_str)
@@ -259,30 +273,55 @@ impl ChannelAdapter for TelegramAdapter {
     }
 
     async fn run_inbound_loop(&self, state: Arc<WebState>, cancel: CancellationToken) {
-        state.channels.run_polling(
-            &self.cfg.id, ChannelKind::Telegram, &cancel,
-            |cursor| self.fetch_inbound(cursor),
-            |delivery| async {
-                match delivery {
-                    TelegramInbound::Message(msg) => self.handle_message_update(&state, msg).await,
-                    TelegramInbound::Callback(cb) => self.handle_callback_update(&state, cb).await,
-                    TelegramInbound::CallbackNotice { id, authorized } => {
-                        let text = if authorized { "未知回调指令" } else { "未授权操作" };
-                        self.answer_callback_query(&id, text).await;
+        state
+            .channels
+            .run_polling(
+                &self.cfg.id,
+                ChannelKind::Telegram,
+                &cancel,
+                |cursor| self.fetch_inbound(cursor),
+                |delivery| async {
+                    match delivery {
+                        TelegramInbound::Message(msg) => {
+                            self.handle_message_update(&state, msg).await
+                        }
+                        TelegramInbound::Callback(cb) => {
+                            self.handle_callback_update(&state, cb).await
+                        }
+                        TelegramInbound::CallbackNotice { id, authorized } => {
+                            let text = if authorized {
+                                "未知回调指令"
+                            } else {
+                                "未授权操作"
+                            };
+                            self.answer_callback_query(&id, text).await;
+                        }
                     }
-                }
-            },
-        ).await;
+                },
+            )
+            .await;
     }
 }
 
 impl TelegramAdapter {
-    async fn fetch_inbound(&self, cursor: Option<String>) -> Result<(Option<String>, Vec<Incoming<TelegramInbound>>)> {
-        let offset = cursor.as_deref().map(str::parse::<i64>).transpose()
+    async fn fetch_inbound(
+        &self,
+        cursor: Option<String>,
+    ) -> Result<(Option<String>, Vec<Incoming<TelegramInbound>>)> {
+        let offset = cursor
+            .as_deref()
+            .map(str::parse::<i64>)
+            .transpose()
             .context("invalid Telegram update cursor")?;
-        let mut updates = self.poll_updates(offset).await?.into_iter()
+        let mut updates = self
+            .poll_updates(offset)
+            .await?
+            .into_iter()
             .map(|update| {
-                let id = update.get("update_id").and_then(Value::as_i64).context("Telegram update lacks update_id")?;
+                let id = update
+                    .get("update_id")
+                    .and_then(Value::as_i64)
+                    .context("Telegram update lacks update_id")?;
                 Ok((id, update))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -293,9 +332,17 @@ impl TelegramAdapter {
             if offset.is_some_and(|offset| id < offset) {
                 continue;
             }
-            next = Some(id.checked_add(1).context("Telegram update_id overflow")?.to_string());
+            next = Some(
+                id.checked_add(1)
+                    .context("Telegram update_id overflow")?
+                    .to_string(),
+            );
             if let Some((payload, persist)) = self.normalize_inbound(&update) {
-                incoming.push(Incoming { id: id.to_string(), payload, persist });
+                incoming.push(Incoming {
+                    id: id.to_string(),
+                    payload,
+                    persist,
+                });
             }
         }
         Ok((next, incoming))
@@ -303,24 +350,35 @@ impl TelegramAdapter {
 
     fn normalize_inbound(&self, update: &Value) -> Option<(TelegramInbound, bool)> {
         if let Some(msg) = update.get("message") {
-            if msg.pointer("/from/is_bot").and_then(Value::as_bool).unwrap_or(false) {
+            if msg
+                .pointer("/from/is_bot")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
                 return None;
             }
             let chat_id = json_id_to_string(msg.pointer("/chat/id"))?;
             let user_id = json_id_to_string(msg.pointer("/from/id")).unwrap_or_default();
             super::router::authorize_inbound(&self.cfg, &chat_id, &user_id).ok()?;
-            let text = msg.get("text").or_else(|| msg.get("caption"))?.as_str()?.trim();
+            let text = msg
+                .get("text")
+                .or_else(|| msg.get("caption"))?
+                .as_str()?
+                .trim();
             if text.is_empty() {
                 return None;
             }
             let persist = mh_policy::redact_record_text(text) == text;
-            return Some((TelegramInbound::Message(InboundMessage {
-                channel_id: self.cfg.id.clone(),
-                chat_id,
-                user_id,
-                text: text.to_string(),
-                message_id: json_id_to_string(msg.get("message_id")),
-            }), persist));
+            return Some((
+                TelegramInbound::Message(InboundMessage {
+                    channel_id: self.cfg.id.clone(),
+                    chat_id,
+                    user_id,
+                    text: text.to_string(),
+                    message_id: json_id_to_string(msg.get("message_id")),
+                }),
+                persist,
+            ));
         }
         let cb = update.get("callback_query")?;
         let chat_id = json_id_to_string(cb.pointer("/message/chat/id")).unwrap_or_default();
@@ -328,16 +386,41 @@ impl TelegramAdapter {
         let callback_id = json_id_to_string(cb.get("id"));
         let data = cb.get("data").and_then(Value::as_str).unwrap_or_default();
         let Some((approved, allow_session_scope, request_id)) = parse_tg_callback_data(data) else {
-            return callback_id.map(|id| (TelegramInbound::CallbackNotice { id, authorized: true }, true));
+            return callback_id.map(|id| {
+                (
+                    TelegramInbound::CallbackNotice {
+                        id,
+                        authorized: true,
+                    },
+                    true,
+                )
+            });
         };
         if super::router::authorize_inbound(&self.cfg, &chat_id, &user_id).is_err() {
-            return callback_id.map(|id| (TelegramInbound::CallbackNotice { id, authorized: false }, true));
+            return callback_id.map(|id| {
+                (
+                    TelegramInbound::CallbackNotice {
+                        id,
+                        authorized: false,
+                    },
+                    true,
+                )
+            });
         }
         let persist = mh_policy::redact_record_text(&request_id) == request_id;
-        Some((TelegramInbound::Callback(InboundCallback {
-            channel_id: self.cfg.id.clone(), chat_id, user_id, callback_id,
-            request_id, approved, allow_session_scope, note: None,
-        }), persist))
+        Some((
+            TelegramInbound::Callback(InboundCallback {
+                channel_id: self.cfg.id.clone(),
+                chat_id,
+                user_id,
+                callback_id,
+                request_id,
+                approved,
+                allow_session_scope,
+                note: None,
+            }),
+            persist,
+        ))
     }
 
     async fn handle_message_update(&self, state: &Arc<WebState>, msg: InboundMessage) {

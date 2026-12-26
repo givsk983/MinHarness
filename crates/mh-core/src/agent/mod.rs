@@ -1,5 +1,7 @@
 mod dispatch;
+mod local_fallback;
 mod loop_core;
+mod macro_exec;
 mod observe;
 mod prompt;
 mod router;
@@ -7,6 +9,10 @@ mod steering;
 #[cfg(test)]
 mod tests;
 
+pub use local_fallback::{
+    is_cloud_unavailable_error, CloudHealthTracker, LocalFallbackConfig, LocalHealthCache,
+    LocalHealthStatus,
+};
 pub use router::ModelRole;
 pub use steering::SteerMessage;
 
@@ -159,6 +165,9 @@ pub struct AgentConfig {
     /// Optional timeout (seconds) for interactive HITL approvals (`0` = wait indefinitely; background scheduler jobs set e.g. `90`).
     #[serde(default)]
     pub approval_timeout_secs: u64,
+    /// Local OpenAI-compatible fallback model role and fail-closed offline/privacy guards.
+    #[serde(default)]
+    pub local_fallback: LocalFallbackConfig,
 }
 
 impl Default for AgentConfig {
@@ -188,6 +197,7 @@ impl Default for AgentConfig {
             executor_model: String::new(),
             enable_som_overlay: true,
             approval_timeout_secs: 0,
+            local_fallback: LocalFallbackConfig::default(),
         }
     }
 }
@@ -243,6 +253,10 @@ pub struct RunOptions {
     pub attachments: Vec<TaskAttachment>,
     pub max_prompt_tokens: Option<u64>,
     pub approval_timeout_secs: Option<u64>,
+    /// Monotonic per-run tightening switch: blocks all cloud calls when true.
+    pub offline_only: bool,
+    /// Monotonic per-run tightening switch: forces loopback-local models only when true.
+    pub privacy_force_local: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -371,6 +385,10 @@ pub struct AgentRunner {
     scheduler: Option<mh_scheduler::SchedulerStore>,
     scheduler_notify: Option<Arc<tokio::sync::Notify>>,
     model_factory: Option<ModelFactory>,
+    local_health: LocalHealthCache,
+    cloud_health: CloudHealthTracker,
+    #[cfg(test)]
+    local_fallback_provider: Option<Arc<dyn ModelProvider>>,
     resource_locks: DeviceResourceLocks,
     approvals: Arc<ApprovalBroker>,
     events_tx: broadcast::Sender<TimestampedEvent>,
@@ -400,6 +418,10 @@ impl AgentRunner {
             scheduler: None,
             scheduler_notify: None,
             model_factory: None,
+            local_health: LocalHealthCache::new(),
+            cloud_health: CloudHealthTracker::new(),
+            #[cfg(test)]
+            local_fallback_provider: None,
             resource_locks: DeviceResourceLocks::default(),
             approvals,
             events_tx,
@@ -444,6 +466,69 @@ impl AgentRunner {
     pub fn with_model_factory(mut self, model_factory: ModelFactory) -> Self {
         self.model_factory = Some(model_factory);
         self
+    }
+
+    pub fn with_local_health_cache(mut self, cache: LocalHealthCache) -> Self {
+        self.local_health = cache;
+        self
+    }
+
+    pub fn with_cloud_health_tracker(mut self, tracker: CloudHealthTracker) -> Self {
+        self.cloud_health = tracker;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_local_fallback_provider(mut self, prov: Arc<dyn ModelProvider>) -> Self {
+        self.local_fallback_provider = Some(prov);
+        self
+    }
+
+    pub(super) async fn resolve_verified_local_fallback(
+        &self,
+        force_refresh: bool,
+    ) -> std::result::Result<(Arc<dyn ModelProvider>, LocalHealthStatus), String> {
+        let local_cfg = &self.cfg.local_fallback;
+        if !local_cfg.enabled {
+            return Err("local_fallback is disabled".to_string());
+        }
+        #[cfg(test)]
+        if let Some(ref injected) = self.local_fallback_provider {
+            if !injected.is_local_endpoint() {
+                return Err(
+                    "injected local_fallback provider rejected: endpoint is not strictly loopback"
+                        .to_string(),
+                );
+            }
+            return Ok((
+                injected.clone(),
+                LocalHealthStatus {
+                    endpoint_url: local_cfg.endpoint_url.trim().to_string(),
+                    healthy: true,
+                    latency_ms: 0,
+                    cached: false,
+                    checked_at_ms: chrono::Utc::now().timestamp_millis(),
+                    models: vec![injected.model_name().to_string()],
+                    error: None,
+                },
+            ));
+        }
+        if !local_cfg.is_configured() {
+            return Err("local_fallback endpoint_url or model is empty".to_string());
+        }
+        let status = self.local_health.probe(local_cfg, force_refresh).await;
+        if !status.healthy {
+            return Err(status
+                .error
+                .unwrap_or_else(|| "local fallback endpoint unhealthy".to_string()));
+        }
+        let prov = local_cfg
+            .build_provider()
+            .map_err(|e| e.to_string())?;
+        if !prov.is_local_endpoint() {
+            return Err("local_fallback provider rejected: endpoint is not strictly loopback".to_string());
+        }
+        Ok((prov, status))
     }
 
     pub fn with_resource_locks(mut self, locks: DeviceResourceLocks) -> Self {

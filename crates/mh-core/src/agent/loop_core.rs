@@ -1,4 +1,5 @@
 use super::dispatch::{TurnDispatchCtx, TurnDispatchOutcome};
+use super::local_fallback::is_cloud_unavailable_error;
 use super::observe::{strip_images_for_checkpoint, wrap_screen_observation};
 use super::prompt::build_system_prompt;
 use super::steering;
@@ -9,7 +10,7 @@ use super::{
     model_likely_supports_vision, AgentRunResult, AgentRunner, ObserveMode, RunOptions,
     SteerMessage, TaskAttachment,
 };
-use crate::compaction::compact_messages_with_model;
+use crate::compaction::{compact_messages_deterministic, compact_messages_with_model};
 use crate::events::{HarnessEvent, SessionStatus};
 use crate::memory::render_for_turn_preamble;
 use crate::profile::HarnessProfile;
@@ -110,7 +111,7 @@ impl AgentRunner {
             .unwrap_or(self.cfg.approval_timeout_secs);
 
         let vision_enabled = self.cfg.enable_vision || !self.cfg.vision_model.trim().is_empty();
-        let (session_id, mut meta, mut messages, step_offset, effective_profile) =
+        let (session_id, mut meta, mut messages, mut step_offset, effective_profile) =
             if let Some((mut prev_meta, mut previous)) = history {
                 // Strip old reasoning_content from previous turns (DeepSeek multi-turn protocol)
                 // and repair any legacy corrupted tool-call history before appending the new turn.
@@ -294,9 +295,80 @@ impl AgentRunner {
             }
         };
 
+        let mut session_allowed_scopes: HashSet<String> = HashSet::new();
+        let mut macro_handoff_snap: Option<UiSnapshot> = None;
+        if let Some(macro_cand) = self.select_macro_candidate(task, &opts, step_offset).await {
+            match self
+                .try_run_skill_macro(
+                    &session_id,
+                    macro_cand,
+                    display_target,
+                    holds_virtual_lock,
+                    approval_timeout_secs,
+                    &mut session_allowed_scopes,
+                    &mut activated_skill_ids,
+                    &steer_rx,
+                    &cancel,
+                )
+                .await
+            {
+                super::macro_exec::MacroRunOutcome::AutoCompleted {
+                    summary,
+                    executed_steps,
+                } => {
+                    steering::close(self, &session_id, steer_rx).await;
+                    return self
+                        .finalize_session(
+                            &session_id,
+                            &mut meta,
+                            &messages,
+                            &activated_skill_ids,
+                            SessionStatus::Completed,
+                            summary,
+                            executed_steps,
+                            Vec::new(),
+                        )
+                        .await;
+                }
+                super::macro_exec::MacroRunOutcome::Cancelled {
+                    summary,
+                    executed_steps,
+                } => {
+                    steering::close(self, &session_id, steer_rx).await;
+                    return self
+                        .finalize_session(
+                            &session_id,
+                            &mut meta,
+                            &messages,
+                            &activated_skill_ids,
+                            SessionStatus::Cancelled,
+                            summary,
+                            executed_steps,
+                            Vec::new(),
+                        )
+                        .await;
+                }
+                super::macro_exec::MacroRunOutcome::HandOffToLlm {
+                    executed_steps,
+                    handoff_note,
+                    last_snap: m_snap,
+                    has_fresh_snap,
+                } => {
+                    step_offset = step_offset.saturating_add(executed_steps);
+                    skill_preamble.push_str(&handoff_note);
+                    if has_fresh_snap {
+                        macro_handoff_snap = Some(m_snap);
+                    }
+                }
+            }
+        }
+
         // Initial observation — skipped in lazy/assistant mode, or gracefully degraded if locked/off!
         let init_obs_step = step_offset;
-        let (mut last_snap, init_obs_text) = if skip_initial_observe {
+        let (mut last_snap, init_obs_text) = if let Some(m_snap) = macro_handoff_snap {
+            let txt = wrap_screen_observation(&self.sanitize_text_for_llm(m_snap.to_llm_text()));
+            (m_snap, txt)
+        } else if skip_initial_observe {
             (
                 UiSnapshot::empty_unobserved(),
                 "[Lazy mode: screen not observed yet. For pure chat/Q&A/web/memory tasks, answer directly via `done(summary)` or respond cleanly. Call `observe_screen` or `launch_app` if you need to inspect or interact with the phone screen.]".to_string(),
@@ -399,7 +471,6 @@ impl AgentRunner {
         let final_status: SessionStatus;
         let final_summary: String;
         let mut final_action_cards: Vec<ActionCard> = Vec::new();
-        let mut session_allowed_scopes: HashSet<String> = HashSet::new();
         let mut total_steps: u32 = step_offset;
         let mut local_step: u32 = 0;
         let mut checkpoints = CheckpointWriter::default();
@@ -422,6 +493,21 @@ impl AgentRunner {
         let mut last_step_was_complex_tool: bool = false;
         let mut pending_visual_fallback: bool = false;
         let mut steps_since_planner: u32 = 0;
+        let effective_offline_only =
+            self.cfg.local_fallback.offline_only || opts.offline_only;
+        let effective_privacy_force_local =
+            self.cfg.local_fallback.privacy_force_local || opts.privacy_force_local;
+        let force_local_reason: Option<&'static str> = if effective_offline_only {
+            Some("offline_only_local")
+        } else if effective_privacy_force_local {
+            Some("privacy_force_local")
+        } else {
+            None
+        };
+        let primary_is_local = self.model.is_local_endpoint();
+        let fallback_threshold = self.cfg.local_fallback.effective_failure_threshold();
+        let recovery_cooldown = self.cfg.local_fallback.recovery_cooldown();
+        let mut session_local_fallback_latched = false;
 
         // The persisted totals include earlier turns. Check this turn's reported
         // usage before the next call, since a single response can exceed the limit.
@@ -458,16 +544,78 @@ impl AgentRunner {
             total_steps = step;
 
             // Prefix-cache-safe checkpoint compaction ONLY when history exceeds budget
+            let circuit_open_now = session_local_fallback_latched
+                || self
+                    .cloud_health
+                    .is_circuit_open(fallback_threshold, recovery_cooldown);
+            let mut step_local_prov: Option<std::sync::Arc<dyn mh_model::ModelProvider>> = None;
+            let mut step_local_err: Option<String> = None;
+            let need_local_probe = (force_local_reason.is_some() && !primary_is_local)
+                || (circuit_open_now && !primary_is_local && self.cfg.local_fallback.enabled);
+            if need_local_probe {
+                match self.resolve_verified_local_fallback(false).await {
+                    Ok((prov, _)) => step_local_prov = Some(prov),
+                    Err(e) => step_local_err = Some(e),
+                }
+            }
+
             if self.cfg.max_context_chars > 0 {
-                if let Some(outcome) = compact_messages_with_model(
-                    &mut messages,
-                    self.model.as_ref(),
-                    self.cfg.max_context_chars,
-                    8,
-                    false,
-                )
-                .await
-                {
+                let compaction_outcome = if force_local_reason.is_some() {
+                    if primary_is_local {
+                        compact_messages_with_model(
+                            &mut messages,
+                            self.model.as_ref(),
+                            self.cfg.max_context_chars,
+                            8,
+                            false,
+                        )
+                        .await
+                    } else if let Some(ref lp) = step_local_prov {
+                        compact_messages_with_model(
+                            &mut messages,
+                            lp.as_ref(),
+                            self.cfg.max_context_chars,
+                            8,
+                            false,
+                        )
+                        .await
+                    } else {
+                        compact_messages_deterministic(
+                            &mut messages,
+                            self.cfg.max_context_chars,
+                            8,
+                            false,
+                        )
+                    }
+                } else if circuit_open_now && !primary_is_local {
+                    if let Some(ref lp) = step_local_prov {
+                        compact_messages_with_model(
+                            &mut messages,
+                            lp.as_ref(),
+                            self.cfg.max_context_chars,
+                            8,
+                            false,
+                        )
+                        .await
+                    } else {
+                        compact_messages_deterministic(
+                            &mut messages,
+                            self.cfg.max_context_chars,
+                            8,
+                            false,
+                        )
+                    }
+                } else {
+                    compact_messages_with_model(
+                        &mut messages,
+                        self.model.as_ref(),
+                        self.cfg.max_context_chars,
+                        8,
+                        false,
+                    )
+                    .await
+                };
+                if let Some(outcome) = compaction_outcome {
                     assistant_origins.clear();
                     self.emit(
                         &session_id,
@@ -543,9 +691,74 @@ impl AgentRunner {
                 user_steered_since_last_step: !pending_steer.is_empty(),
                 last_step_was_complex_tool,
                 steps_since_planner,
+                force_local_reason,
+                primary_is_local,
+                local_fallback_available: step_local_prov.is_some(),
+                cloud_circuit_open: circuit_open_now,
             });
+            if decision.blocked {
+                messages.truncate(before_steer);
+                for input in pending_steer {
+                    steering::undelivered(self, &session_id, input).await;
+                }
+                if local_step == 1
+                    && messages.len() == pre_turn_msg_len + 1
+                    && messages.last().map(|m| m.role.as_str()) == Some("user")
+                {
+                    messages.pop();
+                }
+                let reason_label = force_local_reason.unwrap_or("local_only");
+                let detail = step_local_err.unwrap_or_else(|| "no healthy loopback local model".to_string());
+                final_status = SessionStatus::Failed;
+                final_summary = format!(
+                    "已硬阻断上云请求（{}）：{}",
+                    reason_label, detail
+                );
+                break 'agent_loop;
+            }
             let (mut active_model, mut actual_role, mut actual_reason) =
-                router.resolve_provider(&decision, &self.model, self.model_factory.as_ref());
+                if decision.role == ModelRole::LocalFallback {
+                    let Some(lp) = step_local_prov.clone() else {
+                        messages.truncate(before_steer);
+                        for input in pending_steer {
+                            steering::undelivered(self, &session_id, input).await;
+                        }
+                        if local_step == 1
+                            && messages.len() == pre_turn_msg_len + 1
+                            && messages.last().map(|m| m.role.as_str()) == Some("user")
+                        {
+                            messages.pop();
+                        }
+                        final_status = SessionStatus::Failed;
+                        final_summary = "已阻断请求：local_fallback 提供商不可用".to_string();
+                        break 'agent_loop;
+                    };
+                    (lp, ModelRole::LocalFallback, decision.reason)
+                } else {
+                    router.resolve_provider(&decision, &self.model, self.model_factory.as_ref())
+                };
+
+            // Defense-in-depth fail-closed guard: never send any request off-device while
+            // offline_only or privacy_force_local is active.
+            if force_local_reason.is_some() && !active_model.is_local_endpoint() {
+                messages.truncate(before_steer);
+                for input in pending_steer {
+                    steering::undelivered(self, &session_id, input).await;
+                }
+                if local_step == 1
+                    && messages.len() == pre_turn_msg_len + 1
+                    && messages.last().map(|m| m.role.as_str()) == Some("user")
+                {
+                    messages.pop();
+                }
+                final_status = SessionStatus::Failed;
+                final_summary = format!(
+                    "已硬阻断上云请求（{}）：目标模型 '{}' 非严格回环本地端点",
+                    force_local_reason.unwrap_or("local_only"),
+                    active_model.model_name()
+                );
+                break 'agent_loop;
+            }
 
             let target_supports_vision = actual_role == ModelRole::Vision
                 || model_likely_supports_vision(active_model.model_name());
@@ -572,29 +785,113 @@ impl AgentRunner {
                 && !cancel.is_cancelled()
                 && has_pending_image
                 && actual_role != ModelRole::Vision
+                && actual_role != ModelRole::LocalFallback
                 && !self.cfg.vision_model.trim().is_empty()
             {
                 if let Some(fallback_prov) =
                     router.resolve_vision_fallback(self.model_factory.as_ref())
                 {
-                    warn!(
-                        primary = %active_model.model_name(),
-                        vision_model = %fallback_prov.model_name(),
-                        "active model failed on multimodal turn; retrying with configured vision_model"
-                    );
-                    let fallback_messages = prepare(fallback_prov.model_name(), true);
-                    active_model = fallback_prov;
-                    actual_role = ModelRole::Vision;
-                    actual_reason = "vision_runtime_fallback";
-                    model_result = active_model
-                        .chat_stream(
-                            &fallback_messages,
-                            &tools,
-                            delta_sink.as_ref(),
-                            Some(&retry_sink),
-                            &cancel,
-                        )
-                        .await;
+                    if force_local_reason.is_none() || fallback_prov.is_local_endpoint() {
+                        warn!(
+                            primary = %active_model.model_name(),
+                            vision_model = %fallback_prov.model_name(),
+                            "active model failed on multimodal turn; retrying with configured vision_model"
+                        );
+                        if let Ok(mut lines) = pending.lock() {
+                            lines.0.clear();
+                            lines.1.clear();
+                        }
+                        let fallback_messages = prepare(fallback_prov.model_name(), true);
+                        active_model = fallback_prov;
+                        actual_role = ModelRole::Vision;
+                        actual_reason = "vision_runtime_fallback";
+                        model_result = active_model
+                            .chat_stream(
+                                &fallback_messages,
+                                &tools,
+                                delta_sink.as_ref(),
+                                Some(&retry_sink),
+                                &cancel,
+                            )
+                            .await;
+                    }
+                }
+            }
+
+            if let Ok(_) = &model_result {
+                if actual_role != ModelRole::LocalFallback && !active_model.is_local_endpoint() {
+                    self.cloud_health.record_success();
+                }
+            } else if let Err(ref err) = model_result {
+                if !cancel.is_cancelled()
+                    && actual_role != ModelRole::LocalFallback
+                    && !active_model.is_local_endpoint()
+                    && is_cloud_unavailable_error(&err.to_string())
+                {
+                    let failures = self
+                        .cloud_health
+                        .record_failure(fallback_threshold, &err.to_string());
+                    if self.cfg.local_fallback.enabled && failures >= fallback_threshold {
+                        let resolved_fb = match step_local_prov.clone() {
+                            Some(p) => Ok(p),
+                            None => self
+                                .resolve_verified_local_fallback(false)
+                                .await
+                                .map(|(p, _)| p),
+                        };
+                        match resolved_fb {
+                            Ok(local_prov) => {
+                                warn!(
+                                    primary = %active_model.model_name(),
+                                    local_model = %local_prov.model_name(),
+                                    failures,
+                                    "cloud unavailable; falling back to local_fallback model"
+                                );
+                                session_local_fallback_latched = true;
+                                if let Ok(mut lines) = pending.lock() {
+                                    lines.0.clear();
+                                    lines.1.clear();
+                                }
+                                let fb_notice = TrajectoryStore::make_event(
+                                    &session_id,
+                                    HarnessEvent::RetryNotice {
+                                        step,
+                                        attempt: failures,
+                                        reason: format!(
+                                            "云端不可用（连续 {} 次），已切换至本地兜底模型 {}",
+                                            failures,
+                                            local_prov.model_name()
+                                        ),
+                                        wait_ms: 0,
+                                    },
+                                );
+                                let _ = self.events_tx.send(fb_notice);
+                                let fb_supports_vision =
+                                    model_likely_supports_vision(local_prov.model_name());
+                                let fb_messages =
+                                    prepare(local_prov.model_name(), fb_supports_vision);
+                                active_model = local_prov;
+                                actual_role = ModelRole::LocalFallback;
+                                actual_reason = "cloud_unavailable_fallback";
+                                model_result = active_model
+                                    .chat_stream(
+                                        &fb_messages,
+                                        &tools,
+                                        delta_sink.as_ref(),
+                                        Some(&retry_sink),
+                                        &cancel,
+                                    )
+                                    .await;
+                            }
+                            Err(fb_err) => {
+                                warn!(
+                                    error = %fb_err,
+                                    failures,
+                                    "cloud unavailable and local_fallback probe failed"
+                                );
+                            }
+                        }
+                    }
                 }
             }
 
@@ -729,6 +1026,8 @@ impl AgentRunner {
                 identical_count: &mut identical_count,
                 last_effective_stuck: &mut last_effective_stuck,
                 recent_history: &mut recent_history,
+                offline_only: effective_offline_only,
+                privacy_force_local: effective_privacy_force_local,
             };
 
             match self

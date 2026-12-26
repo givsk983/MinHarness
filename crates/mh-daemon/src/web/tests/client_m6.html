@@ -3,18 +3,26 @@
 <script>
 const frame = document.querySelector('iframe');
 const check = (ok, label) => { if (!ok) throw Error(label); };
+let firstLoad = true;
 async function load() {
   await new Promise(resolve => {
     frame.onload = resolve;
-    frame.src = '/?token=' + location.hash.slice(1);
+    if (firstLoad) {
+      firstLoad = false;
+      frame.src = '/#pair=' + location.hash.slice(1);
+    } else {
+      frame.contentWindow.location.reload();
+    }
   });
   const w = frame.contentWindow;
-  for (let i = 0; i < 50; i++) {
-    await w.fetchStatus();
-    if (w.document.getElementById('live-target').options.length === 3) return w;
+  for (let i = 0; i < 100; i++) {
+    if (w.mhAuthed) {
+      await w.fetchStatus();
+      if (w.document.getElementById('live-target').options.length === 3) return w;
+    }
     await new Promise(resolve => setTimeout(resolve, 20));
   }
-  throw Error('no status ' + w.document.getElementById('run-pill').textContent);
+  throw Error('no status authed=' + w.mhAuthed + ' pill=' + w.document.getElementById('run-pill').textContent);
 }
 (async () => {
   let w = await load();

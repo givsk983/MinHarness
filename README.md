@@ -2,7 +2,7 @@
 
 # MinHarness
 
-[Source build v0.5.3 · Android versionCode 8](docs/v0.5.3.md)
+[Source build v0.5.4 · Android versionCode 9](docs/v0.5.4.md)
 
 Lightweight Rust AI GUI & Root/KernelSU Automation Harness for Rooted Android (Android 11–17 / KernelSU), inspired by DeepSeek Harness (`dsh`).
 
@@ -16,6 +16,16 @@ Lightweight Rust AI GUI & Root/KernelSU Automation Harness for Rooted Android (A
 </div>
 
 ## Highlights
+
+- **Personal Cost, Token & Efficiency Dashboard (`AnalyticsSheet` / Web / CLI)**:
+  - Tracks daily cost/token trends, cache savings, P95 latency, action success rates, fast/slow role breakdowns, monthly budgets, `USD`/`CNY` conversion, and custom per-model pricing (`minharness analytics`), billing `local_fallback` calls at `$0.00`.
+- **Lv.3/Lv.4 Skill Deterministic Step-Macros & Seamless LLM Fallback**:
+  - Compiles trajectory logs into audited, allowlisted GUI step macros with zero tokens (`skill_macro.rs`, `macro_exec.rs`, `SkillMacroSheet`). Pure GUI `auto_complete` macros run with `0` LLM calls and seamlessly fall back to the LLM when a selector is missing, policy denies an action, or mid-run `steer` arrives.
+- **Encrypted Cross-Network Pairing, Pure-Native QR Codes & Offline Local LLM Fallback**:
+  - Optional `tokio-rustls` HTTPS/WSS listener with offline P-256 self-signed or custom PEM certificates, strict loopback SHA-256 pinning, LAN/Tailscale/WireGuard CIDR Origin allowlists, one-time `#pair=` codes exchanged for `HttpOnly; SameSite=Strict; Secure` cookies, privilege separation (`Master` vs `PairedSession`), immediate SSE/WS revocation, and pure-native zero-dependency QR rendering (`QrCodeRenderer.java` + `qr-render.js`).
+  - `local_fallback` routing adds cached loopback health probing, automatic cloud-outage fallback, and fail-closed `offline_only` / `privacy_force_local` blocking (`offline_only` also blocks `web_fetch`/`web_search`). Zero-bloat external `llama-server` / `.gguf` lifecycle management ships via `local_llm.rs`, `minharness local-llm`, modular Web UI, and `LocalLlmSheet.java`.
+- **On-Device Home-Screen Widgets & Micro-Tool Templates (`dev_builder/`)**:
+  - Extends zero-Gradle `dev_init_project` with `widget` (`AppWidgetProvider` + `RemoteViews` + `requestPinAppWidget`) and `micro_tool` templates alongside modularized Android, Rust, and Web codebases.
 
 - **Heterogeneous Fast/Slow Model Routing (`planner_model` / `executor_model` / `vision_model`) & Set-of-Mark (SoM)**:
   - Lightweight routing state machine (`agent/router.rs`) splits initial planning/recovery (`planner_model`), routine GUI execution (`executor_model`), and visual steps (`vision_model`), while preserving byte-immutable `messages[0]` KV Prefix Cache, cross-role `reasoning_content` cleanup, and zero-config single-model fallback (`ModelRoutingSheet`).

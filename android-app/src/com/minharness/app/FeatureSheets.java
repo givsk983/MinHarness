@@ -51,6 +51,7 @@ public final class FeatureSheets {
 
     public interface SkillDetailCallback {
         void onPracticeSkill(String skillId, String skillName);
+        void onOpenSkillMacro(String skillId, String skillName);
         void onEvolveWithFeedback(String skillId, String feedback);
         void onEditSkill(JSONObject skillMeta, String instructions);
         void onToggleEnabled(String skillId, boolean enabled);
@@ -634,6 +635,14 @@ public final class FeatureSheets {
         eLp.leftMargin = Theme.dp(ctx, 8);
         actRow.addView(editBtn, eLp);
         UiSheets.addWithTopMargin(body, actRow, 10);
+
+        TextView macroBtn = UiSheets.makeSecondaryAction(ctx, "⚡ 确定性步骤宏（零 Token 回放 / 异常回退）");
+        macroBtn.setTextColor(Theme.BRAND);
+        macroBtn.setOnClickListener(v -> {
+            host.dialog.dismiss();
+            cb.onOpenSkillMacro(id, name);
+        });
+        UiSheets.addWithTopMargin(body, macroBtn, 8);
 
         // Coaching feedback -> AI Evolve
         EditText fbEt = UiSheets.addDarkMultilineField(

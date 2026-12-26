@@ -1,9 +1,9 @@
 use super::{shell_single_quote, ShellDeviceBackend, TransportMode};
 use crate::dev_builder::{
     build_art_java_cmd, clip_utf8_head_tail, merge_apk_with_dex_and_align, parse_manifest_meta,
-    render_lsposed_starter_project, render_starter_project, sanitize_rel_path,
-    stream_download_github_release_to_file, validate_local_archive_path, validate_package_name,
-    validate_project_id, SdkComponentCheck, SdkStatusReport,
+    render_project_for_template, sanitize_rel_path, stream_download_github_release_to_file,
+    validate_local_archive_path, validate_package_name, validate_project_id, SdkComponentCheck,
+    SdkStatusReport,
 };
 use crate::geek::build_forensics_script;
 use anyhow::{anyhow, Context, Result};
@@ -334,37 +334,15 @@ impl ShellDeviceBackend {
             ));
         }
 
-        let files = match tpl.as_str() {
-            "app" | "standard" => render_starter_project(
-                clean_name,
-                &clean_pkg,
-                min_sdk.unwrap_or(29),
-                target_sdk.unwrap_or(35),
-            ),
-            "lsposed" | "xposed" => {
-                let mut clean_targets = Vec::with_capacity(target_packages.len());
-                for p in target_packages {
-                    let trimmed = p.trim();
-                    if !trimmed.is_empty() {
-                        clean_targets.push(validate_package_name(trimmed)?);
-                    }
-                }
-                render_lsposed_starter_project(
-                    clean_name,
-                    &clean_pkg,
-                    description,
-                    &clean_targets,
-                    min_sdk.unwrap_or(29),
-                    target_sdk.unwrap_or(35),
-                )
-            }
-            other => {
-                return Err(anyhow!(
-                    "unsupported project template '{}' (allowed: app, lsposed)",
-                    other
-                ))
-            }
-        };
+        let files = render_project_for_template(
+            &tpl,
+            clean_name,
+            &clean_pkg,
+            description,
+            target_packages,
+            min_sdk.unwrap_or(29),
+            target_sdk.unwrap_or(35),
+        )?;
         let mut created = Vec::with_capacity(files.len());
         for (rel, body) in &files {
             let full = format!("{}/{}", proj_dir, rel);
@@ -831,12 +809,22 @@ impl ShellDeviceBackend {
             Err(_) => String::new(),
         };
 
+        let widget_note = match self
+            .read_device_file(&format!("{}/res/xml/widget_info.xml", proj_dir))
+            .await
+        {
+            Ok(bytes) if !String::from_utf8_lossy(&bytes).trim().is_empty() => {
+                "\n- app_widget: true (res/xml/widget_info.xml)\n- activation: Long-press home screen -> Widgets -> add this widget (or open the app to configure & pin)"
+            }
+            _ => "",
+        };
+
         Ok(format!(
             "APK build succeeded for '{}' ({}):\n\
              - apk: {} ({} bytes)\n\
              - stages: aapt2={}ms ({}), ecj={}ms, d8={}ms ({} dex), zip+align={}ms, sign={}ms\n\
              - total: {}ms\n\
-             - install: {}{}",
+             - install: {}{}{}",
             clean_id,
             package_name,
             out_apk,
@@ -850,7 +838,8 @@ impl ShellDeviceBackend {
             sign_ms,
             t_total.elapsed().as_millis(),
             install_note,
-            xposed_note
+            xposed_note,
+            widget_note
         ))
     }
 

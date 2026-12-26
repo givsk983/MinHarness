@@ -1,6 +1,9 @@
 #[allow(dead_code)]
 #[path = "../src/config.rs"]
 mod config;
+#[allow(dead_code)]
+#[path = "../src/local_llm.rs"]
+mod local_llm;
 use mh_core::trajectory::TrajectoryStore;
 use mh_scheduler::SchedulerStore;
 #[tokio::main]

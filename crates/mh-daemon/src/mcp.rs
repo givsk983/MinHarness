@@ -1,10 +1,11 @@
-use crate::web::{StartTaskParams, WebState};
+use crate::web::{AuthPrincipal, StartTaskParams, WebState};
 use anyhow::Result;
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{Extension, State},
     http::{header, StatusCode},
     response::IntoResponse,
+    Json,
 };
 use base64::Engine as _;
 use mh_android::{format_som_legend, DisplayTarget, GuiAction, UiSnapshot};
@@ -18,7 +19,24 @@ use tokio::time::{sleep, Duration, Instant};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
-pub async fn mcp_http_handler(State(st): State<Arc<WebState>>, body: Bytes) -> impl IntoResponse {
+pub async fn mcp_http_handler(
+    State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
+    body: Bytes,
+) -> impl IntoResponse {
+    if !matches!(
+        principal.as_ref().map(|e| &e.0),
+        Some(AuthPrincipal::Master)
+    ) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "master auth token required for /mcp"
+            })),
+        )
+            .into_response();
+    }
     let parsed: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(err) => {
@@ -125,7 +143,9 @@ pub async fn run_mcp_stdio(st: Arc<WebState>) -> Result<()> {
 pub async fn handle_jsonrpc_message(st: &Arc<WebState>, msg: &Value) -> Option<Value> {
     let id = msg.get("id").cloned();
     let Some(method) = msg.get("method").and_then(|m| m.as_str()) else {
-        return id.map(|req_id| json_rpc_error(req_id, -32600, "Invalid Request: missing method".into()));
+        return id.map(|req_id| {
+            json_rpc_error(req_id, -32600, "Invalid Request: missing method".into())
+        });
     };
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
@@ -151,10 +171,16 @@ pub async fn handle_jsonrpc_message(st: &Arc<WebState>, msg: &Value) -> Option<V
             }),
         )),
         "ping" => Some(json_rpc_ok(req_id, json!({}))),
-        "tools/list" => Some(json_rpc_ok(req_id, json!({ "tools": mcp_tool_definitions() }))),
+        "tools/list" => Some(json_rpc_ok(
+            req_id,
+            json!({ "tools": mcp_tool_definitions() }),
+        )),
         "tools/call" => {
             let name = params.get("name").and_then(|s| s.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             match call_mcp_tool(st, name, args).await {
                 Ok(result) => Some(json_rpc_ok(req_id, result)),
                 Err(err) => Some(json_rpc_ok(
@@ -336,7 +362,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "android_dev_project",
-            "description": "On-device native Android App & LSPosed module factory (sdk_status, init [app|lsposed], list_files, read_file, write_file, edit_file, build_apk, read_logcat, inspect_app).",
+            "description": "On-device native Android App & LSPosed module factory (sdk_status, init [app|lsposed|widget|micro_tool], list_files, read_file, write_file, edit_file, build_apk, read_logcat, inspect_app).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -347,7 +373,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "project_id": { "type": "string" },
                     "app_name": { "type": "string" },
                     "package_name": { "type": "string" },
-                    "template": { "type": "string", "enum": ["app", "lsposed"] },
+                    "template": { "type": "string", "enum": ["app", "lsposed", "widget", "micro_tool"] },
                     "target_packages": { "type": "array", "items": { "type": "string" } },
                     "description": { "type": "string" },
                     "min_sdk": { "type": "integer" },
@@ -533,7 +559,10 @@ async fn observe_with_privacy_guard(
     Ok((snap, privacy_blocked, ui_text, legend_opt))
 }
 
-async fn read_mcp_resource(st: &Arc<WebState>, uri: &str) -> std::result::Result<(&'static str, String), String> {
+async fn read_mcp_resource(
+    st: &Arc<WebState>,
+    uri: &str,
+) -> std::result::Result<(&'static str, String), String> {
     match uri {
         "minharness://device/info" => {
             let info = st.device.device_info().await.map_err(|e| e.to_string())?;
@@ -552,7 +581,11 @@ async fn read_mcp_resource(st: &Arc<WebState>, uri: &str) -> std::result::Result
             Ok(("text/plain", ui_text))
         }
         "minharness://device/vdisplay" => {
-            let vd = st.device.virtual_display_status().await.map_err(|e| e.to_string())?;
+            let vd = st
+                .device
+                .virtual_display_status()
+                .await
+                .map_err(|e| e.to_string())?;
             let json = serde_json::to_string_pretty(&vd).map_err(|e| e.to_string())?;
             Ok(("application/json", json))
         }
@@ -562,7 +595,11 @@ async fn read_mcp_resource(st: &Arc<WebState>, uri: &str) -> std::result::Result
             Ok(("application/json", json))
         }
         "minharness://remote/hosts" => {
-            let mcp_servers = st.mcp_clients.list_servers().await.map_err(|e| e.to_string())?;
+            let mcp_servers = st
+                .mcp_clients
+                .list_servers()
+                .await
+                .map_err(|e| e.to_string())?;
             let ssh_hosts = st.ssh_hosts.list_hosts().await.map_err(|e| e.to_string())?;
             let mcp_redacted: Vec<Value> = mcp_servers
                 .into_iter()
@@ -621,7 +658,9 @@ async fn evaluate_action_for_mcp(
     let policy = PolicyEngine::new(policy_cfg);
     match policy.evaluate(action, snap) {
         PolicyDecision::Allow => Ok(()),
-        PolicyDecision::Deny { reason } => Err(format!("Blocked by MinHarness safety policy: {}", reason)),
+        PolicyDecision::Deny { reason } => {
+            Err(format!("Blocked by MinHarness safety policy: {}", reason))
+        }
         PolicyDecision::RequireApproval { reason, risk } => {
             if confirm {
                 Ok(())
@@ -654,9 +693,15 @@ async fn call_mcp_tool(
             let vdisp = st.device.virtual_display_status().await.ok();
             if let Some(map) = obj.as_object_mut() {
                 map.insert("ok".to_string(), json!(true));
-                map.insert("daemon_version".to_string(), json!(env!("CARGO_PKG_VERSION")));
+                map.insert(
+                    "daemon_version".to_string(),
+                    json!(env!("CARGO_PKG_VERSION")),
+                );
                 map.insert("policy_mode".to_string(), json!(policy_mode));
-                map.insert("running_tasks_count".to_string(), json!(running_tasks_count));
+                map.insert(
+                    "running_tasks_count".to_string(),
+                    json!(running_tasks_count),
+                );
                 if let Some(vd) = vdisp {
                     map.insert("virtual_display".to_string(), vd);
                 }
@@ -669,21 +714,14 @@ async fn call_mcp_tool(
                 .get("include_screenshot")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let som = args
-                .get("som")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let som = args.get("som").and_then(|v| v.as_bool()).unwrap_or(false);
             let disp_id = match args.get("display_id").and_then(|v| v.as_u64()) {
                 Some(n) => n as u32,
                 None => st.device.active_display_id().await,
             };
-            let (snap, privacy_blocked, ui_text, legend) = observe_with_privacy_guard(
-                st,
-                DisplayTarget::from_display_id(disp_id),
-                ss,
-                som,
-            )
-            .await?;
+            let (snap, privacy_blocked, ui_text, legend) =
+                observe_with_privacy_guard(st, DisplayTarget::from_display_id(disp_id), ss, som)
+                    .await?;
 
             let meta = json!({
                 "ok": true,
@@ -774,7 +812,10 @@ async fn call_mcp_tool(
                 .trim()
                 .to_ascii_lowercase();
             let width = args.get("width").and_then(|v| v.as_u64()).map(|n| n as u32);
-            let height = args.get("height").and_then(|v| v.as_u64()).map(|n| n as u32);
+            let height = args
+                .get("height")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32);
             let dpi = args.get("dpi").and_then(|v| v.as_u64()).map(|n| n as u32);
             let include_screenshot = args
                 .get("include_screenshot")
@@ -806,7 +847,12 @@ async fn call_mcp_tool(
             };
             let txt = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
             let mut content = vec![json!({ "type": "text", "text": txt })];
-            if include_screenshot && payload.get("active").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if include_screenshot
+                && payload
+                    .get("active")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            {
                 if let Ok((bytes, mime)) = st.device.virtual_display_screenshot().await {
                     let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
                     content.push(json!({
@@ -839,7 +885,10 @@ async fn call_mcp_tool(
         "android_forensics" => {
             let focus = args.get("focus").and_then(|v| v.as_str()).unwrap_or("all");
             let pkg = args.get("package_name").and_then(|v| v.as_str());
-            let sample_secs = args.get("sample_secs").and_then(|v| v.as_u64()).unwrap_or(3);
+            let sample_secs = args
+                .get("sample_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3);
             let action =
                 parse_tool_call("probe_forensics", &args.to_string()).map_err(|e| e.to_string())?;
             let snap = UiSnapshot::empty_unavailable("mcp");
@@ -884,9 +933,15 @@ async fn call_mcp_tool(
                 "build_apk" => "dev_build_apk",
                 "read_logcat" => "dev_read_logcat",
                 "inspect_app" => "dev_inspect_app",
-                other => return Err(format!("Unsupported android_dev_project action '{}'", other)),
+                other => {
+                    return Err(format!(
+                        "Unsupported android_dev_project action '{}'",
+                        other
+                    ))
+                }
             };
-            let action = parse_tool_call(tool_name, &args.to_string()).map_err(|e| e.to_string())?;
+            let action =
+                parse_tool_call(tool_name, &args.to_string()).map_err(|e| e.to_string())?;
             let snap = UiSnapshot::empty_unavailable("mcp");
             evaluate_action_for_mcp(st, &action, &snap, confirm).await?;
             let out = st
@@ -944,7 +999,10 @@ async fn call_mcp_tool(
                 PolicyMode::SafeGui | PolicyMode::FullAuto => {}
             }
 
-            let reinstall = args.get("reinstall").and_then(|v| v.as_bool()).unwrap_or(true);
+            let reinstall = args
+                .get("reinstall")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             let allow_downgrade = args
                 .get("allow_downgrade")
                 .and_then(|v| v.as_bool())
@@ -1137,12 +1195,16 @@ async fn call_mcp_tool(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "android_kvm requires 'action'".to_string())?;
             if sub == "camera" {
-                let action =
-                    parse_tool_call("kvm_capture_camera", &args.to_string()).map_err(|e| e.to_string())?;
+                let action = parse_tool_call("kvm_capture_camera", &args.to_string())
+                    .map_err(|e| e.to_string())?;
                 let snap = UiSnapshot::empty_unavailable("mcp");
                 evaluate_action_for_mcp(st, &action, &snap, confirm).await?;
                 let lens = args.get("lens").and_then(|v| v.as_str()).unwrap_or("back");
-                let quality = args.get("quality").and_then(|v| v.as_u64()).unwrap_or(82).clamp(50, 95) as u8;
+                let quality = args
+                    .get("quality")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(82)
+                    .clamp(50, 95) as u8;
                 let (bytes, mime, w, h) = st
                     .device
                     .capture_camera_frame(lens, quality)
@@ -1165,7 +1227,8 @@ async fn call_mcp_tool(
                 "hid_mouse" => "kvm_hid_mouse",
                 other => return Err(format!("Unsupported android_kvm action '{}'", other)),
             };
-            let action = parse_tool_call(tool_name, &args.to_string()).map_err(|e| e.to_string())?;
+            let action =
+                parse_tool_call(tool_name, &args.to_string()).map_err(|e| e.to_string())?;
             let snap = UiSnapshot::empty_unavailable("mcp");
             evaluate_action_for_mcp(st, &action, &snap, confirm).await?;
             let out = st
@@ -1187,7 +1250,8 @@ async fn call_mcp_tool(
                 "read_logs" => "pilot_read_logs",
                 other => return Err(format!("Unsupported android_pilot action '{}'", other)),
             };
-            let action = parse_tool_call(tool_name, &args.to_string()).map_err(|e| e.to_string())?;
+            let action =
+                parse_tool_call(tool_name, &args.to_string()).map_err(|e| e.to_string())?;
             let snap = UiSnapshot::empty_unavailable("mcp");
             evaluate_action_for_mcp(st, &action, &snap, confirm).await?;
             let out = st
@@ -1289,14 +1353,20 @@ mod tests {
                 is_root_available: true,
                 transport: "mock".into(),
                 dex_bridge_active: true,
-                active_display_id: self.active_display.load(std::sync::atomic::Ordering::Relaxed),
+                active_display_id: self
+                    .active_display
+                    .load(std::sync::atomic::Ordering::Relaxed),
             })
         }
         async fn list_packages(&self) -> Result<Vec<String>> {
-            Ok(vec!["com.android.settings".into(), "com.minharness.app".into()])
+            Ok(vec![
+                "com.android.settings".into(),
+                "com.minharness.app".into(),
+            ])
         }
         async fn active_display_id(&self) -> u32 {
-            self.active_display.load(std::sync::atomic::Ordering::Relaxed)
+            self.active_display
+                .load(std::sync::atomic::Ordering::Relaxed)
         }
         async fn observe(&self, capture_screenshot: bool) -> Result<UiSnapshot> {
             self.observe_on(
@@ -1305,7 +1375,11 @@ mod tests {
             )
             .await
         }
-        async fn observe_on(&self, target: DisplayTarget, capture_screenshot: bool) -> Result<UiSnapshot> {
+        async fn observe_on(
+            &self,
+            target: DisplayTarget,
+            capture_screenshot: bool,
+        ) -> Result<UiSnapshot> {
             let pkg = self
                 .pkg_override
                 .lock()
@@ -1347,7 +1421,9 @@ mod tests {
             Ok(snap)
         }
         async fn virtual_display_status(&self) -> Result<Value> {
-            let id = self.active_display.load(std::sync::atomic::Ordering::Relaxed);
+            let id = self
+                .active_display
+                .load(std::sync::atomic::Ordering::Relaxed);
             Ok(json!({
                 "ok": true,
                 "active": id > 0,
@@ -1373,7 +1449,9 @@ mod tests {
                         .store(0, std::sync::atomic::Ordering::Relaxed);
                     0
                 }
-                _ => self.active_display.load(std::sync::atomic::Ordering::Relaxed),
+                _ => self
+                    .active_display
+                    .load(std::sync::atomic::Ordering::Relaxed),
             };
             Ok(json!({
                 "ok": true,
@@ -1393,10 +1471,7 @@ mod tests {
                     package_name,
                     lines,
                     ..
-                } => Ok(format!(
-                    "logcat pkg={:?} lines={:?}",
-                    package_name, lines
-                )),
+                } => Ok(format!("logcat pkg={:?} lines={:?}", package_name, lines)),
                 _ => Ok("mock_ok".into()),
             }
         }

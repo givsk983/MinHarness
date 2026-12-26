@@ -1,12 +1,11 @@
 use crate::web::{spawn_agent_task, StartTaskParams, WebState};
 use axum::http::StatusCode;
 use chrono::Utc;
-use mh_core::{
-    events::HarnessEvent, HarnessProfile, ObserveMode, SessionStatus, TrajectoryStore,
-};
+use mh_core::{events::HarnessEvent, HarnessProfile, ObserveMode, SessionStatus, TrajectoryStore};
 use mh_policy::PolicyMode;
 use mh_scheduler::{
-    sleep_until_alarm, spawn_system_sentinel_watcher, ScheduledJob, SentinelEvalReport, SentinelEvent,
+    sleep_until_alarm, spawn_system_sentinel_watcher, ScheduledJob, SentinelEvalReport,
+    SentinelEvent,
 };
 use serde::Serialize;
 use std::sync::Arc;
@@ -123,7 +122,9 @@ pub(crate) async fn dispatch_sentinel_matches(
         let job = match state.scheduler.claim_event_job(&m.job, now).await {
             Ok(Some(job)) => job,
             Ok(None) => {
-                report.skipped_guards.push(format!("{}:claim_rejected", m.job.id));
+                report
+                    .skipped_guards
+                    .push(format!("{}:claim_rejected", m.job.id));
                 continue;
             }
             Err(err) => {
@@ -326,12 +327,7 @@ async fn execute_scheduled_job(
     }
 }
 
-fn broadcast_scheduler_update(
-    state: &WebState,
-    job: &ScheduledJob,
-    status: &str,
-    summary: &str,
-) {
+fn broadcast_scheduler_update(state: &WebState, job: &ScheduledJob, status: &str, summary: &str) {
     let preview: String = summary.chars().take(160).collect();
     let _ = state.events_tx.send(TrajectoryStore::make_event(
         &job.id,

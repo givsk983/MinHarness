@@ -2,8 +2,8 @@ use super::crypto::{
     hex_encode, hmac_sha256, sha256, sign_webhook_payload, verify_webhook_signature,
 };
 use super::feishu::{
-    decode_pbbp2_frame, encode_pbbp2_frame, parse_feishu_card_callback,
-    parse_feishu_event_message, strip_feishu_mentions, FeishuAdapter, Pbbp2Frame, Pbbp2Header,
+    decode_pbbp2_frame, encode_pbbp2_frame, parse_feishu_card_callback, parse_feishu_event_message,
+    strip_feishu_mentions, FeishuAdapter, Pbbp2Frame, Pbbp2Header,
 };
 use super::matrix::{extract_matrix_sync_messages, MatrixAdapter};
 use super::router::{
@@ -39,7 +39,8 @@ use tokio_tungstenite::{tungstenite::Message as TgWsMsg, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-type WsServerFn = Arc<dyn Fn(WebSocketStream<DuplexStream>) -> BoxFuture<'static, ()> + Send + Sync>;
+type WsServerFn =
+    Arc<dyn Fn(WebSocketStream<DuplexStream>) -> BoxFuture<'static, ()> + Send + Sync>;
 
 struct MockChannelTransport {
     router: Router,
@@ -104,7 +105,8 @@ impl ChannelTransport for MockChannelTransport {
                 h(ws).await;
             }
         });
-        let (ws_stream, _) = tokio_tungstenite::client_async(url, WsStream::Duplex(client_io)).await?;
+        let (ws_stream, _) =
+            tokio_tungstenite::client_async(url, WsStream::Duplex(client_io)).await?;
         Ok(ws_stream)
     }
 }
@@ -132,7 +134,11 @@ impl DeviceBackend for DummyDevice {
     async fn observe(&self, _capture_screenshot: bool) -> anyhow::Result<UiSnapshot> {
         Ok(UiSnapshot::empty_unavailable("test"))
     }
-    async fn execute_action(&self, _action: &GuiAction, _snap: &UiSnapshot) -> anyhow::Result<String> {
+    async fn execute_action(
+        &self,
+        _action: &GuiAction,
+        _snap: &UiSnapshot,
+    ) -> anyhow::Result<String> {
         Ok("ok".into())
     }
     async fn run_shell(&self, _cmd: &str, _as_root: bool) -> anyhow::Result<String> {
@@ -203,9 +209,20 @@ fn sha256_and_hmac_vectors_and_signature_verification() {
     let body = br#"{"chat_id":"c1","user_id":"u1","text":"hi"}"#;
     let now = 1_700_000_000i64;
     let sig = sign_webhook_payload(secret, body, Some(now));
-    assert!(verify_webhook_signature(secret, body, Some("1700000000"), Some(&sig), now + 10).is_ok());
-    assert!(verify_webhook_signature(secret, b"tampered", Some("1700000000"), Some(&sig), now + 10).is_err());
-    assert!(verify_webhook_signature(secret, body, Some("1700000000"), Some(&sig), now + 500).is_err());
+    assert!(
+        verify_webhook_signature(secret, body, Some("1700000000"), Some(&sig), now + 10).is_ok()
+    );
+    assert!(verify_webhook_signature(
+        secret,
+        b"tampered",
+        Some("1700000000"),
+        Some(&sig),
+        now + 10
+    )
+    .is_err());
+    assert!(
+        verify_webhook_signature(secret, body, Some("1700000000"), Some(&sig), now + 500).is_err()
+    );
 
     let raw_sig = sign_webhook_payload(secret, body, None);
     assert!(verify_webhook_signature(secret, body, None, Some(&raw_sig), now).is_ok());
@@ -228,16 +245,28 @@ fn allowlist_default_deny_and_command_parsing() {
     assert!(authorize_inbound(&cfg, "chat_2", "user_1").is_err());
     assert!(authorize_inbound(&cfg, "chat_1", "user_2").is_err());
 
-    assert_eq!(parse_inbound_command("/new"), InboundCommand::New { initial_task: None });
+    assert_eq!(
+        parse_inbound_command("/new"),
+        InboundCommand::New { initial_task: None }
+    );
     assert_eq!(
         parse_inbound_command("/new@minharness_bot 打开设置"),
         InboundCommand::New {
             initial_task: Some("打开设置".to_string())
         }
     );
-    assert_eq!(parse_inbound_command("/stop"), InboundCommand::Stop { all: false });
-    assert_eq!(parse_inbound_command("/stop all"), InboundCommand::Stop { all: true });
-    assert_eq!(parse_inbound_command("/status@mybot"), InboundCommand::Status);
+    assert_eq!(
+        parse_inbound_command("/stop"),
+        InboundCommand::Stop { all: false }
+    );
+    assert_eq!(
+        parse_inbound_command("/stop all"),
+        InboundCommand::Stop { all: true }
+    );
+    assert_eq!(
+        parse_inbound_command("/status@mybot"),
+        InboundCommand::Status
+    );
     assert_eq!(
         parse_inbound_command("/approve req-42 always looks fine"),
         InboundCommand::Approve {
@@ -266,8 +295,14 @@ fn allowlist_default_deny_and_command_parsing() {
         InboundCommand::Prompt("请帮我查看电池温度".to_string())
     );
 
-    assert_eq!(cap_policy_mode("full_auto", PolicyMode::SafeGui), PolicyMode::SafeGui);
-    assert_eq!(cap_policy_mode("observe_only", PolicyMode::SafeGui), PolicyMode::ObserveOnly);
+    assert_eq!(
+        cap_policy_mode("full_auto", PolicyMode::SafeGui),
+        PolicyMode::SafeGui
+    );
+    assert_eq!(
+        cap_policy_mode("observe_only", PolicyMode::SafeGui),
+        PolicyMode::ObserveOnly
+    );
 }
 
 #[tokio::test]
@@ -403,14 +438,23 @@ async fn storage_m3_remote_binding_resume_and_corruption() {
     let mut cfg = base_channel("storage", ChannelKind::Webhook);
     cfg.virtual_display = true;
     cfg.webhook_inbound_bearer_token = "mock_inbound".into();
-    state.channels.upsert_channel(state.clone(), cfg).await.unwrap();
-    let send = || route_inbound_message(&state, InboundMessage {
-        channel_id: "storage".into(),
-        chat_id: "chat_1".into(),
-        user_id: "user_1".into(),
-        text: "hello".into(),
-        message_id: None,
-    });
+    state
+        .channels
+        .upsert_channel(state.clone(), cfg)
+        .await
+        .unwrap();
+    let send = || {
+        route_inbound_message(
+            &state,
+            InboundMessage {
+                channel_id: "storage".into(),
+                chat_id: "chat_1".into(),
+                user_id: "user_1".into(),
+                text: "hello".into(),
+                message_id: None,
+            },
+        )
+    };
     let mut sid = None;
     for turn in 1..=2 {
         let result = send().await;
@@ -421,7 +465,9 @@ async fn storage_m3_remote_binding_resume_and_corruption() {
             while state.is_session_running(&id).await {
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(state.store.read_meta(&id).await.unwrap().turns, turn);
     }
     let path = state.store.session_dir(&sid.unwrap()).join("meta.json");
@@ -437,22 +483,35 @@ async fn router_steers_running_task_and_resolves_approvals() {
     let (state, tmp) = make_test_state();
     let (notify, mut notices) = mpsc::unbounded_channel();
     let mock = Router::new()
-        .route("/bot12345:abc/getUpdates", post(|| async {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            Json(json!({"ok": true, "result": []}))
-        }))
-        .route("/bot12345:abc/sendMessage", post(move |Json(body): Json<Value>| {
-            let notify = notify.clone();
-            async move {
-                let _ = notify.send(body);
-                Json(json!({"ok": true, "result": {}}))
-            }
-        }));
-    state.channels.set_transport(MockChannelTransport::http_only(mock)).await;
+        .route(
+            "/bot12345:abc/getUpdates",
+            post(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Json(json!({"ok": true, "result": []}))
+            }),
+        )
+        .route(
+            "/bot12345:abc/sendMessage",
+            post(move |Json(body): Json<Value>| {
+                let notify = notify.clone();
+                async move {
+                    let _ = notify.send(body);
+                    Json(json!({"ok": true, "result": {}}))
+                }
+            }),
+        );
+    state
+        .channels
+        .set_transport(MockChannelTransport::http_only(mock))
+        .await;
     let mut cfg = base_channel("tg_main", ChannelKind::Telegram);
     cfg.telegram_bot_token = "12345:abc".to_string();
     cfg.telegram_api_base = "http://mock.test".to_string();
-    state.channels.upsert_channel(state.clone(), cfg).await.unwrap();
+    state
+        .channels
+        .upsert_channel(state.clone(), cfg)
+        .await
+        .unwrap();
 
     let sid = "sess_active_1".to_string();
     let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
@@ -494,9 +553,18 @@ async fn router_steers_running_task_and_resolves_approvals() {
     assert_eq!(steered.steer_status, Some("queued"));
     let receipt = steered.steer_id.as_deref().unwrap();
     assert!(steered.reply_text.as_deref().unwrap().contains("已排队"));
-    assert_eq!(steer_rx.recv().await.as_ref().map(|input| input.text.as_str()), Some("顺便打开蓝牙"));
+    assert_eq!(
+        steer_rx
+            .recv()
+            .await
+            .as_ref()
+            .map(|input| input.text.as_str()),
+        Some("顺便打开蓝牙")
+    );
     let notice = tokio::time::timeout(std::time::Duration::from_secs(2), notices.recv())
-        .await.unwrap().unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     let notice_text = notice["text"].as_str().unwrap();
     assert!(notice_text.contains(short_id(receipt)));
     assert!(notice_text.contains("未送达"));
@@ -582,7 +650,11 @@ async fn router_steers_running_task_and_resolves_approvals() {
     )
     .await;
     assert!(new_res.ok);
-    assert!(state.channels.get_binding("tg_main", "chat_1").await.is_none());
+    assert!(state
+        .channels
+        .get_binding("tg_main", "chat_1")
+        .await
+        .is_none());
 
     state.channels.stop_channel("tg_main").await.unwrap();
     let _ = tokio::fs::remove_dir_all(&tmp).await;
@@ -750,7 +822,11 @@ async fn telegram_adapter_chunking_mock_api_and_callback() {
     // Verify getUpdates loop ignores bot update 500, routes update 501 (/status), and saves cursor 502
     let (state, tmp) = make_test_state();
     state.channels.set_transport(transport).await;
-    state.channels.upsert_channel(state.clone(), cfg).await.unwrap();
+    state
+        .channels
+        .upsert_channel(state.clone(), cfg)
+        .await
+        .unwrap();
     for _ in 0..40 {
         if captured.lock().await.len() >= 3 {
             break;
@@ -758,7 +834,15 @@ async fn telegram_adapter_chunking_mock_api_and_callback() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     state.channels.stop_channel("tg_mock").await.unwrap();
-    assert_eq!(state.channels.poll_cursor("tg_mock", ChannelKind::Telegram).await.unwrap().as_deref(), Some("502"));
+    assert_eq!(
+        state
+            .channels
+            .poll_cursor("tg_mock", ChannelKind::Telegram)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("502")
+    );
     assert!(captured
         .lock()
         .await
@@ -859,8 +943,14 @@ async fn feishu_pbbp2_ws_ack_and_card_approval_roundtrip() {
                 service: 77,
                 method: 1,
                 headers: vec![
-                    Pbbp2Header { key: "type".into(), value: "event".into() },
-                    Pbbp2Header { key: "message_id".into(), value: "msg_1".into() },
+                    Pbbp2Header {
+                        key: "type".into(),
+                        value: "event".into(),
+                    },
+                    Pbbp2Header {
+                        key: "message_id".into(),
+                        value: "msg_1".into(),
+                    },
                 ],
                 payload: ev_payload,
                 ..Default::default()
@@ -883,13 +973,21 @@ async fn feishu_pbbp2_ws_ack_and_card_approval_roundtrip() {
                 service: 77,
                 method: 1,
                 headers: vec![
-                    Pbbp2Header { key: "type".into(), value: "card".into() },
-                    Pbbp2Header { key: "message_id".into(), value: "card_1".into() },
+                    Pbbp2Header {
+                        key: "type".into(),
+                        value: "card".into(),
+                    },
+                    Pbbp2Header {
+                        key: "message_id".into(),
+                        value: "card_1".into(),
+                    },
                 ],
                 payload: card_payload,
                 ..Default::default()
             };
-            let _ = w.send(TgWsMsg::Binary(encode_pbbp2_frame(&card_frame))).await;
+            let _ = w
+                .send(TgWsMsg::Binary(encode_pbbp2_frame(&card_frame)))
+                .await;
 
             while let Some(Ok(msg)) = r.next().await {
                 if let TgWsMsg::Binary(b) = msg {
@@ -965,7 +1063,11 @@ async fn feishu_pbbp2_ws_ack_and_card_approval_roundtrip() {
         .await
     });
 
-    state.channels.upsert_channel(state.clone(), cfg.clone()).await.unwrap();
+    state
+        .channels
+        .upsert_channel(state.clone(), cfg.clone())
+        .await
+        .unwrap();
     let rep = FeishuAdapter::new(cfg, transport).test_connection().await;
     assert!(rep.ok, "feishu test_connection failed: {:?}", rep);
 
@@ -1113,13 +1215,32 @@ async fn matrix_adapter_sync_bootstrap_and_outbound() {
         )
         .await
         .unwrap();
-    assert!(calls.lock().await.iter().any(|s| s.contains("mxc://example.org/img1")));
-    assert!(calls.lock().await.iter().any(|s| s.contains("hi &lt;tag&gt;")));
+    assert!(calls
+        .lock()
+        .await
+        .iter()
+        .any(|s| s.contains("mxc://example.org/img1")));
+    assert!(calls
+        .lock()
+        .await
+        .iter()
+        .any(|s| s.contains("hi &lt;tag&gt;")));
 
     calls.lock().await.clear();
-    state.channels.upsert_channel(state.clone(), cfg).await.unwrap();
+    state
+        .channels
+        .upsert_channel(state.clone(), cfg)
+        .await
+        .unwrap();
     for _ in 0..40 {
-        if sync_calls.lock().await.iter().filter(|s| s.as_deref() == Some("b2")).count() >= 2 {
+        if sync_calls
+            .lock()
+            .await
+            .iter()
+            .filter(|s| s.as_deref() == Some("b2"))
+            .count()
+            >= 2
+        {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
@@ -1131,7 +1252,13 @@ async fn matrix_adapter_sync_bootstrap_and_outbound() {
     assert!(sc.iter().any(|s| s.as_deref() == Some("b1")));
     assert!(sc.iter().filter(|s| s.as_deref() == Some("b2")).count() >= 2);
     let calls = calls.lock().await;
-    assert_eq!(calls.iter().filter(|s| s.contains("receipt:!r:org:$new")).count(), 1);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|s| s.contains("receipt:!r:org:$new"))
+            .count(),
+        1
+    );
     assert!(calls.iter().all(|s| !s.contains("$old")));
 
     let _ = tokio::fs::remove_dir_all(&tmp).await;
@@ -1139,7 +1266,8 @@ async fn matrix_adapter_sync_bootstrap_and_outbound() {
 
 #[tokio::test]
 async fn webhook_http_routes_event_bridge_and_proactive_reports() {
-    let outbound_events: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let outbound_events: Arc<Mutex<Vec<(String, String, String)>>> =
+        Arc::new(Mutex::new(Vec::new()));
     let ob_ref = outbound_events.clone();
     let mock_hook_target = Router::new().route(
         "/hook",
@@ -1174,7 +1302,12 @@ async fn webhook_http_routes_event_bridge_and_proactive_reports() {
     // 1. Unauthenticated /api/channels -> 401
     let r_unauth = app
         .clone()
-        .oneshot(Request::builder().uri("/api/channels").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/api/channels")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
@@ -1232,11 +1365,16 @@ async fn webhook_http_routes_event_bridge_and_proactive_reports() {
         .unwrap();
     assert_eq!(r_save.status(), StatusCode::OK);
     let save_body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(r_save.into_body(), usize::MAX).await.unwrap(),
+        &axum::body::to_bytes(r_save.into_body(), usize::MAX)
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(save_body["channel"]["has_webhook_hmac_secret"], true);
-    assert_eq!(save_body["channel"]["webhook_hmac_secret_preview"], "hma***999");
+    assert_eq!(
+        save_body["channel"]["webhook_hmac_secret_preview"],
+        "hma***999"
+    );
 
     // 4. Re-saving without secrets preserves stored secrets
     let r_resave = app
@@ -1317,7 +1455,14 @@ async fn webhook_http_routes_event_bridge_and_proactive_reports() {
     assert_eq!(response["steered"], true);
     assert_eq!(response["steer_status"], "queued");
     assert!(response["steer_id"].is_string());
-    assert_eq!(steer_rx.recv().await.as_ref().map(|input| input.text.as_str()), Some("only check errors"));
+    assert_eq!(
+        steer_rx
+            .recv()
+            .await
+            .as_ref()
+            .map(|input| input.text.as_str()),
+        Some("only check errors")
+    );
 
     // Valid auth + HMAC but unauthorized user_id -> 403 Forbidden
     let bad_user_payload = br#"{"chat_id":"c_main","user_id":"intruder","text":"hi"}"#;
@@ -1457,13 +1602,28 @@ async fn webhook_http_routes_event_bridge_and_proactive_reports() {
     }
 
     let hooks = outbound_events.lock().await;
-    assert!(hooks.iter().any(|(_, _, b)| b.contains("\"event\":\"approval_requested\"")));
-    assert!(hooks.iter().any(|(_, _, b)| b.contains("\"event\":\"message\"") && b.contains("任务结束")));
-    assert!(hooks.iter().any(|(_, _, b)| b.contains("\"event\":\"proactive_report\"") && b.contains("电量正常 85%")));
-    assert!(hooks.iter().any(|(_, _, b)| b.contains("\"event\":\"photo\"")));
+    assert!(hooks
+        .iter()
+        .any(|(_, _, b)| b.contains("\"event\":\"approval_requested\"")));
+    assert!(hooks
+        .iter()
+        .any(|(_, _, b)| b.contains("\"event\":\"message\"") && b.contains("任务结束")));
+    assert!(hooks.iter().any(
+        |(_, _, b)| b.contains("\"event\":\"proactive_report\"") && b.contains("电量正常 85%")
+    ));
+    assert!(hooks
+        .iter()
+        .any(|(_, _, b)| b.contains("\"event\":\"photo\"")));
     for (ts, sig_hdr, raw_b) in hooks.iter() {
         let now_s = chrono::Utc::now().timestamp();
-        assert!(verify_webhook_signature("hmac_sec_999", raw_b.as_bytes(), Some(ts), Some(sig_hdr), now_s).is_ok());
+        assert!(verify_webhook_signature(
+            "hmac_sec_999",
+            raw_b.as_bytes(),
+            Some(ts),
+            Some(sig_hdr),
+            now_s
+        )
+        .is_ok());
     }
 
     let bad_cb = route_inbound_callback(

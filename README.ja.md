@@ -2,7 +2,7 @@
 
 # MinHarness
 
-[ソース版 v0.5.3 · Android versionCode 8](docs/v0.5.3.md)
+[ソース版 v0.5.4 · Android versionCode 9](docs/v0.5.4.md)
 
 Root 化された Android（Android 11–17 / KernelSU）向けの軽量 Rust 製 AI GUI & Root/KernelSU 自動化ハーネスです。DeepSeek Harness（`dsh`）に着想を得て設計されています。
 
@@ -16,6 +16,11 @@ Root 化された Android（Android 11–17 / KernelSU）向けの軽量 Rust �
 </div>
 
 ## 主な特徴
+
+- **個人コスト・トークン・効率ダッシュボード（`AnalyticsSheet` / Web / CLI）**。日別推移、キャッシュ節約、P95 レイテンシ、予算管理、`USD`/`CNY` 切替、モデル別単価設定（`local_fallback` は `$0.00` 計上）。
+- **Skill 決定論的ステップマクロとシームレスな LLM フォールバック**。過去の軌跡からゼロトークンで監査済み GUI マクロを生成（`0` LLM 呼び出しで完結、要素不在やポリシー拒否時は LLM へ自動引き継ぎ）。
+- **暗号化クロスネットワークペアリング・純ネイティブ QR コード・ローカル LLM フォールバック**。`tokio-rustls` HTTPS/WSS、SHA-256 ループバック証明書ピン留め、LAN/Tailscale/WireGuard Origin 許可リスト、使い捨て `#pair=` + `HttpOnly; SameSite=Strict; Secure` Cookie、権限分離と SSE/WS 即時失効、ゼロ依存 QR（`QrCodeRenderer.java` / `qr-render.js`）、`local_fallback`（`offline_only`/`privacy_force_local` fail-closed）および外部 `llama-server`/`.gguf` 管理（`LocalLlmSheet.java`）。
+- **オンデバイスホーム画面ウィジェット & マイクロツールテンプレート（`dev_builder/`）**。ゼロ Gradle で `widget`（`AppWidgetProvider`）と `micro_tool` を生成・ビルド可能。
 
 - **異種高速/低速モデルルーティング（`planner_model` / `executor_model` / `vision_model`）& Set-of-Mark（SoM）**:
   - 軽量ルーティング状態機械（`agent/router.rs`）により初回計画・復旧は `planner_model`、通常 GUI 操作は低遅延 `executor_model`、画像・視覚フォールバックは `vision_model` へ自動振り分けし、`messages[0]` 不変による KV Prefix Cache 保護と未設定時の単一モデル透過フォールバックを両立します（`ModelRoutingSheet`）。

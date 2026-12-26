@@ -417,7 +417,8 @@ impl ChannelStore {
         cfg.allowed_user_ids = clean_id_list(cfg.allowed_user_ids, "allowed_user_ids")?;
         cfg.report_chat_ids = clean_id_list(cfg.report_chat_ids, "report_chat_ids")?;
         cfg.default_profile = cfg.default_profile.trim().to_string();
-        cfg.default_policy_mode = match cfg.default_policy_mode.trim().to_ascii_lowercase().as_str() {
+        cfg.default_policy_mode = match cfg.default_policy_mode.trim().to_ascii_lowercase().as_str()
+        {
             "observe_only" => "observe_only".to_string(),
             "full_auto" => "full_auto".to_string(),
             _ => "safe_gui".to_string(),
@@ -541,38 +542,50 @@ fn validate_channel_fields(cfg: &mut ChannelConfig) -> Result<()> {
     match cfg.kind {
         ChannelKind::Telegram => {
             cfg.telegram_bot_token = cfg.telegram_bot_token.trim().to_string();
-            cfg.telegram_api_base =
-                validate_http_base(&cfg.telegram_api_base, "https://api.telegram.org", "telegram_api_base")?;
+            cfg.telegram_api_base = validate_http_base(
+                &cfg.telegram_api_base,
+                "https://api.telegram.org",
+                "telegram_api_base",
+            )?;
             if cfg.enabled && cfg.telegram_bot_token.is_empty() {
-                return Err(anyhow!("telegram_bot_token is required when channel is enabled"));
+                return Err(anyhow!(
+                    "telegram_bot_token is required when channel is enabled"
+                ));
             }
         }
         ChannelKind::Feishu => {
             cfg.feishu_app_id = cfg.feishu_app_id.trim().to_string();
             cfg.feishu_app_secret = cfg.feishu_app_secret.trim().to_string();
-            cfg.feishu_api_base =
-                validate_http_base(&cfg.feishu_api_base, "https://open.feishu.cn", "feishu_api_base")?;
-            if cfg.enabled
-                && (cfg.feishu_app_id.is_empty() || cfg.feishu_app_secret.is_empty())
-            {
+            cfg.feishu_api_base = validate_http_base(
+                &cfg.feishu_api_base,
+                "https://open.feishu.cn",
+                "feishu_api_base",
+            )?;
+            if cfg.enabled && (cfg.feishu_app_id.is_empty() || cfg.feishu_app_secret.is_empty()) {
                 return Err(anyhow!(
                     "feishu_app_id and feishu_app_secret are required when channel is enabled"
                 ));
             }
         }
         ChannelKind::Matrix => {
-            cfg.matrix_homeserver_url =
-                validate_http_base(&cfg.matrix_homeserver_url, "https://matrix.org", "matrix_homeserver_url")?;
+            cfg.matrix_homeserver_url = validate_http_base(
+                &cfg.matrix_homeserver_url,
+                "https://matrix.org",
+                "matrix_homeserver_url",
+            )?;
             cfg.matrix_access_token = cfg.matrix_access_token.trim().to_string();
             cfg.matrix_user_id = cfg.matrix_user_id.trim().to_string();
             if cfg.enabled && cfg.matrix_access_token.is_empty() {
-                return Err(anyhow!("matrix_access_token is required when channel is enabled"));
+                return Err(anyhow!(
+                    "matrix_access_token is required when channel is enabled"
+                ));
             }
         }
         ChannelKind::Webhook => {
             cfg.webhook_inbound_bearer_token = cfg.webhook_inbound_bearer_token.trim().to_string();
             cfg.webhook_hmac_secret = cfg.webhook_hmac_secret.trim().to_string();
-            cfg.webhook_outbound_bearer_token = cfg.webhook_outbound_bearer_token.trim().to_string();
+            cfg.webhook_outbound_bearer_token =
+                cfg.webhook_outbound_bearer_token.trim().to_string();
             cfg.webhook_outbound_url = cfg.webhook_outbound_url.trim().to_string();
             if !cfg.webhook_outbound_url.is_empty() {
                 cfg.webhook_outbound_url = webhook::validate_webhook_outbound_url(
@@ -676,11 +689,7 @@ impl ChannelManager {
         self.caches_loaded.store(true, Ordering::Release);
     }
 
-    pub async fn start_all(
-        self: &Arc<Self>,
-        state: Arc<WebState>,
-        cancel: CancellationToken,
-    ) {
+    pub async fn start_all(self: &Arc<Self>, state: Arc<WebState>, cancel: CancellationToken) {
         let _lifecycle = self.worker_lifecycle.lock().await;
         *self.root_cancel.write().await = cancel.clone();
         self.ensure_caches_loaded().await;
@@ -701,7 +710,9 @@ impl ChannelManager {
             .cloned()
             .collect();
         for ch in channels {
-            let _ = self.start_worker_for(state.clone(), ch, cancel.clone()).await;
+            let _ = self
+                .start_worker_for(state.clone(), ch, cancel.clone())
+                .await;
         }
     }
 
@@ -747,7 +758,8 @@ impl ChannelManager {
         let existing = self.workers.lock().await.remove(id);
         if let Some(mut h) = existing {
             h.cancel.cancel();
-            let stopped = tokio::time::timeout(std::time::Duration::from_secs(2), &mut h.join).await;
+            let stopped =
+                tokio::time::timeout(std::time::Duration::from_secs(2), &mut h.join).await;
             if stopped.is_err() && matches!(h.kind, ChannelKind::Telegram | ChannelKind::Matrix) {
                 // A replacement poller must see the old dispatch finish or recover its receipt.
                 h.join.abort();
@@ -896,7 +908,10 @@ impl ChannelManager {
     pub async fn find_default_webhook_channel_id(&self) -> Option<String> {
         self.ensure_caches_loaded().await;
         let cache = self.channels_cache.read().await;
-        if cache.get("webhook").is_some_and(|c| c.kind == ChannelKind::Webhook) {
+        if cache
+            .get("webhook")
+            .is_some_and(|c| c.kind == ChannelKind::Webhook)
+        {
             return Some("webhook".to_string());
         }
         let mut enabled_hooks: Vec<&ChannelConfig> = cache
@@ -925,9 +940,16 @@ impl ChannelManager {
             .cloned()
     }
 
-    pub async fn set_binding(&self, channel_id: &str, chat_id: &str, session_id: &str) -> Result<()> {
+    pub async fn set_binding(
+        &self,
+        channel_id: &str,
+        chat_id: &str,
+        session_id: &str,
+    ) -> Result<()> {
         self.ensure_caches_loaded().await;
-        self.store.set_binding(channel_id, chat_id, session_id).await?;
+        self.store
+            .set_binding(channel_id, chat_id, session_id)
+            .await?;
         self.bindings_cache
             .write()
             .await
@@ -1054,9 +1076,10 @@ impl ChannelManager {
                     let Some(route) = routes.get_mut(&sid) else {
                         return;
                     };
-                    let snap = route.latest_screenshot.clone().filter(|(s, _)| {
-                        route.last_sent_screenshot_step != Some(*s)
-                    });
+                    let snap = route
+                        .latest_screenshot
+                        .clone()
+                        .filter(|(s, _)| route.last_sent_screenshot_step != Some(*s));
                     if let Some((s, _)) = snap {
                         route.last_sent_screenshot_step = Some(s);
                     }
@@ -1083,7 +1106,9 @@ impl ChannelManager {
                 tokio::spawn(async move {
                     if cfg.send_screenshots {
                         if let Some((s, file)) = screenshot_to_send {
-                            if let Ok((bytes, mime)) = st_clone.store.read_screenshot(&sid, &file).await {
+                            if let Ok((bytes, mime)) =
+                                st_clone.store.read_screenshot(&sid, &file).await
+                            {
                                 if adapter
                                     .send_photo(
                                         &chat_id,
@@ -1126,9 +1151,9 @@ impl ChannelManager {
                 if !cfg.enabled {
                     return;
                 }
-                let screenshot_to_send = route.latest_screenshot.filter(|(s, _)| {
-                    route.last_sent_screenshot_step != Some(*s)
-                });
+                let screenshot_to_send = route
+                    .latest_screenshot
+                    .filter(|(s, _)| route.last_sent_screenshot_step != Some(*s));
                 let text = format!(
                     "🏁 任务结束 [{:?}]\n• 会话：`{}` · 步数：{}\n• Token：prompt={} (cache={}), completion={}\n• 摘要：{}",
                     status,
@@ -1149,7 +1174,9 @@ impl ChannelManager {
                     }
                     if cfg.send_screenshots {
                         if let Some((s, file)) = screenshot_to_send {
-                            if let Ok((bytes, mime)) = st_clone.store.read_screenshot(&sid, &file).await {
+                            if let Ok((bytes, mime)) =
+                                st_clone.store.read_screenshot(&sid, &file).await
+                            {
                                 if adapter
                                     .send_photo(
                                         &chat_id,
@@ -1183,15 +1210,23 @@ impl ChannelManager {
         steer_id: &str,
         applied: bool,
     ) {
-        let Some(cfg) = self.get_channel_raw(channel_id).await else { return };
+        let Some(cfg) = self.get_channel_raw(channel_id).await else {
+            return;
+        };
         if !cfg.enabled || router::authorize_inbound(&cfg, chat_id, user_id).is_err() {
             return;
         }
         let adapter = build_adapter(cfg, self.current_transport().await);
-        let outcome = if applied { "已应用" } else { "未送达，模型未确认收到" };
+        let outcome = if applied {
+            "已应用"
+        } else {
+            "未送达，模型未确认收到"
+        };
         let reply = format!(
             "💬 插话 `{}`{}。会话 `{}`。",
-            short_id(steer_id), outcome, short_id(session_id),
+            short_id(steer_id),
+            outcome,
+            short_id(session_id),
         );
         if adapter.send_text(chat_id, &reply).await.is_ok() {
             self.mark_outbound(channel_id).await;
@@ -1246,7 +1281,8 @@ impl ChannelManager {
                 ch.report_chat_ids.clone()
             } else if !ch.allowed_chat_ids.is_empty() {
                 ch.allowed_chat_ids.clone()
-            } else if ch.kind == ChannelKind::Webhook && !ch.webhook_outbound_url.trim().is_empty() {
+            } else if ch.kind == ChannelKind::Webhook && !ch.webhook_outbound_url.trim().is_empty()
+            {
                 vec!["proactive".to_string()]
             } else {
                 continue;

@@ -25,7 +25,9 @@ pub struct WebSearchHit {
 const MAX_FETCH_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
-async fn verify_url_ssrf(raw_url: &str) -> Result<String> {
+async fn verify_url_ssrf(
+    raw_url: &str,
+) -> Result<(String, Option<(String, Vec<std::net::SocketAddr>)>)> {
     let normalized = mh_policy::validate_outbound_url(raw_url).map_err(|e| anyhow!(e))?;
     let parsed = reqwest::Url::parse(&normalized)
         .with_context(|| format!("invalid URL '{}'", normalized))?;
@@ -41,15 +43,20 @@ async fn verify_url_ssrf(raw_url: &str) -> Result<String> {
         if mh_policy::is_forbidden_ssrf_ip(ip) {
             return Err(anyhow!("SSRF protection blocked private/local IP {}", ip));
         }
-        return Ok(normalized);
+        return Ok((normalized, None));
     }
 
-    let addrs = tokio::net::lookup_host((trimmed_host, port))
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((trimmed_host, port))
         .await
-        .with_context(|| format!("DNS resolution failed for '{}'", trimmed_host))?;
-    let mut resolved_any = false;
-    for addr in addrs {
-        resolved_any = true;
+        .with_context(|| format!("DNS resolution failed for '{}'", trimmed_host))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(anyhow!(
+            "DNS resolution returned no addresses for '{}'",
+            trimmed_host
+        ));
+    }
+    for addr in &addrs {
         if mh_policy::is_forbidden_ssrf_ip(addr.ip()) {
             return Err(anyhow!(
                 "SSRF protection blocked host '{}' resolving to private/local IP {}",
@@ -58,25 +65,24 @@ async fn verify_url_ssrf(raw_url: &str) -> Result<String> {
             ));
         }
     }
-    if !resolved_any {
-        return Err(anyhow!("DNS resolution returned no addresses for '{}'", trimmed_host));
-    }
-    Ok(normalized)
+    Ok((normalized, Some((trimmed_host.to_string(), addrs))))
 }
 
-/// Fetch an external HTTP(S) web page with SSRF validation (initial URL + DNS + redirect hops),
+/// Fetch an external HTTP(S) web page with SSRF validation (initial URL + DNS pinning + redirect hops),
 /// HTML stripping, and clean whitespace normalization.
 pub async fn web_fetch(raw_url: &str, max_chars: usize) -> Result<String> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .user_agent("MinHarness/0.5 (Android Personal Terminal)")
-        .build()?;
-
-    let mut current_url = verify_url_ssrf(raw_url).await?;
+    let (mut current_url, mut pinned_dns) = verify_url_ssrf(raw_url).await?;
     let resp = {
         let mut hops = 0usize;
         loop {
+            let mut builder = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(20))
+                .user_agent("MinHarness/0.5 (Android Personal Terminal)");
+            if let Some((host, addrs)) = pinned_dns.take() {
+                builder = builder.resolve_to_addrs(&host, &addrs);
+            }
+            let client = builder.build()?;
             let r = client
                 .get(&current_url)
                 .header("Accept", "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5")
@@ -94,7 +100,9 @@ pub async fn web_fetch(raw_url: &str, max_chars: usize) -> Result<String> {
                     .ok_or_else(|| anyhow!("redirect missing Location header"))?;
                 let base = reqwest::Url::parse(&current_url)?;
                 let next = base.join(loc)?.to_string();
-                current_url = verify_url_ssrf(&next).await?;
+                let (next_url, next_dns) = verify_url_ssrf(&next).await?;
+                current_url = next_url;
+                pinned_dns = next_dns;
                 hops += 1;
                 continue;
             }
@@ -159,7 +167,7 @@ pub async fn web_search(query: &str, count: u32, cfg: &WebSearchConfig) -> Resul
     } else if provider == "brave" && !cfg.api_key.trim().is_empty() {
         search_brave(&client, q, limit, cfg.api_key.trim()).await?
     } else if provider == "searxng" && !cfg.endpoint.trim().is_empty() {
-        search_searxng(&client, q, limit, cfg.endpoint.trim()).await?
+        search_searxng(q, limit, cfg.endpoint.trim()).await?
     } else {
         search_duckduckgo(&client, q, limit).await?
     };
@@ -275,12 +283,52 @@ async fn search_brave(
 }
 
 async fn search_searxng(
-    client: &reqwest::Client,
     query: &str,
     limit: usize,
     endpoint: &str,
 ) -> Result<Vec<WebSearchHit>> {
-    let base = endpoint.trim_end_matches('/');
+    let trimmed = endpoint.trim();
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(anyhow!("SearXNG endpoint contains invalid characters"));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .with_context(|| format!("invalid SearXNG endpoint '{}'", trimmed))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(anyhow!(
+            "SearXNG endpoint must use http:// or https:// (got '{}')",
+            parsed.scheme()
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(anyhow!(
+            "SearXNG endpoint must not contain embedded credentials"
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("SearXNG endpoint is missing host"))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if matches!(host.as_str(), "localhost" | "ip6-localhost" | "ip6-loopback") {
+        return Err(anyhow!("SearXNG endpoint blocks loopback host '{}'", host));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if ip.is_loopback() || ip.is_unspecified() {
+            return Err(anyhow!(
+                "SearXNG endpoint blocks loopback/unspecified IP {}",
+                ip
+            ));
+        }
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .user_agent("Mozilla/5.0 (Linux; Android 15) MinHarness/0.5")
+        .build()?;
+
+    let base = trimmed.trim_end_matches('/');
     let search_url = if base.ends_with("/search") {
         base.to_string()
     } else {

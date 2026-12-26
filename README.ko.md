@@ -2,7 +2,7 @@
 
 # MinHarness
 
-[소스 버전 v0.5.3 · Android versionCode 8](docs/v0.5.3.md)
+[소스 버전 v0.5.4 · Android versionCode 9](docs/v0.5.4.md)
 
 루팅된 Android(Android 11–17 / KernelSU)를 위한 경량 Rust 기반 AI GUI 및 Root/KernelSU 자동화 하네스입니다. DeepSeek Harness(`dsh`)에서 영감을 받아 설계되었습니다.
 
@@ -16,6 +16,11 @@
 </div>
 
 ## 주요 기능
+
+- **개인 비용·토큰·효율 대시보드(`AnalyticsSheet` / Web / CLI)**. 일별 추세, 캐시 절약액, P95 지연, 월 예산, `USD`/`CNY` 전환 및 커스텀 단가(`local_fallback` 호출은 `$0.00` 집계).
+- **Skill 결정론적 스텝 매크로 및 LLM 자동 폴백**. 기록된 궤적에서 0 토큰으로 보안 감사된 GUI 매크로를 생성(`0` LLM 호출 완료, 요소 누락/정책 차단 시 LLM으로 즉시 폴백).
+- **암호화 크로스 네트워크 페어링·순수 네이티브 QR·오프라인 로컬 LLM 폴백**. `tokio-rustls` HTTPS/WSS, SHA-256 루프백 인증서 피닝, LAN/Tailscale/WireGuard Origin 허용 목록, 일회용 `#pair=` + `HttpOnly; SameSite=Strict; Secure` 쿠키, 권한 분리 및 SSE/WS 즉시 해지, 무의존성 QR(`QrCodeRenderer.java` / `qr-render.js`), `local_fallback`(`offline_only`/`privacy_force_local` fail-closed) 및 외부 `llama-server`/`.gguf` 관리(`LocalLlmSheet.java`).
+- **온디바이스 홈 화면 위젯 및 마이크로 도구 템플릿(`dev_builder/`)**. 무 Gradle `widget`(`AppWidgetProvider`) 및 `micro_tool` 템플릿 지원.
 
 - **이종 고속/저속 모델 라우팅(`planner_model` / `executor_model` / `vision_model`) & Set-of-Mark(SoM)**:
   - 경량 라우팅 상태 머신(`agent/router.rs`)이 초기 계획·복구는 `planner_model`, 일반 GUI 실행은 저지연 `executor_model`, 시각·폴백 단계는 `vision_model`로 자동 분배하며 `messages[0]` 불변 KV Prefix Cache 보호와 미설정 시 단일 모델 투명 폴백을 유지합니다(`ModelRoutingSheet`).

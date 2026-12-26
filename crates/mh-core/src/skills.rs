@@ -1,4 +1,5 @@
 use crate::events::HarnessEvent;
+use crate::skill_macro::{crystallize_macro_from_events, validate_and_audit_macro, SkillMacro};
 use crate::trajectory::TrajectoryStore;
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
@@ -118,6 +119,18 @@ pub struct SkillMeta {
     pub revisions: Vec<SkillRevision>,
     #[serde(default)]
     pub source_sessions: Vec<String>,
+    #[serde(default)]
+    pub has_macro: bool,
+    #[serde(default)]
+    pub macro_enabled: bool,
+    #[serde(default)]
+    pub macro_steps: usize,
+    #[serde(default)]
+    pub macro_replay_count: u32,
+    #[serde(default)]
+    pub macro_replay_success_count: u32,
+    #[serde(default)]
+    pub macro_fallback_count: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -267,15 +280,19 @@ impl SkillStore {
                         description: "无需电脑与 Gradle，直接使用手机端 aapt2 + ART (ecj/d8/apksigner) 创建、编写、编译、安装并真机自测纯原生 Java Android 应用".to_string(),
                         instructions: r#"## 执行流程
 1. 先调用 `dev_sdk_status` 确认本地编译 SDK（`aapt2`、`ecj-art.jar`、`d8-art.jar`、`apksigner-art.jar`、`android.jar`、`debug.keystore`）已就绪；若缺失且用户未提供本地压缩包或 GitHub 仓库，先询问或提示安装路径后再调用 `dev_install_sdk`。
-2. 调用 `dev_init_project(project_id, app_name, package_name)` 生成零依赖标准工程骨架（包含 `AndroidManifest.xml`、`res/` 与 `MainActivity.java`）。
+2. 调用 `dev_init_project(project_id, app_name, package_name, template=...)` 生成零依赖原生工程骨架，可选 `template`：
+   - `"app"`（默认）：标准 `MainActivity` 零依赖原生应用；
+   - `"lsposed"`：compileOnly Xposed API 82 模块（含 `assets/xposed_init` 与 `HookEntry.java`）；
+   - `"widget"`：桌面小组件模板（`AppWidgetProvider` + `res/xml/widget_info.xml` + `res/layout/widget_layout.xml` + `RemoteViews` + `FLAG_IMMUTABLE` + 配置 `Activity`）；
+   - `"micro_tool"`：个人快捷微应用模板（卡片式本机状态速览 + 后台线程 `HttpURLConnection` 探测 + 最近记录）。
 3. 使用 `dev_read_file`、`dev_write_file`、`dev_edit_file` 编写代码，严禁使用 `shell` 拼接代码文本。
-4. 仅使用标准 `android.jar` Java 8 原生 API（如 `Activity`、`LinearLayout`、`ScrollView`、`GradientDrawable`、`Canvas`、`SQLiteOpenHelper`、`Notification` 等），不要引入未预置的 AndroidX / Jetpack Compose / Material 依赖。
+4. 仅使用标准 `android.jar` Java 8 原生 API（如 `Activity`、`LinearLayout`、`ScrollView`、`GradientDrawable`、`Canvas`、`SQLiteOpenHelper`、`Notification`、`AppWidgetProvider`、`RemoteViews` 等），不要引入未预置的 AndroidX / Jetpack Compose / Material 依赖。
 5. 调用 `dev_build_apk(project_id, install=false)` 编译验证；若编译报错，按行号修改后重试，编译通过后再调用 `dev_build_apk(project_id, install=true)` 安装到本机。
 6. 安装后调用 `launch_app` 启动新应用，并用 `dev_read_logcat` 排查是否闪退；若开启视觉识图，可调用 `inspect_screen_visual` 验收界面排版。
 
 ## 避坑提示
 - 每次修改 Java 文件优先使用 `dev_edit_file` 做局部替换，保留完整包名和 `R` 引用。
-- 确保 `AndroidManifest.xml` 中主 `Activity` 带 `android:exported="true"`，兼容 Android 12–17。"#
+- 确保 `AndroidManifest.xml` 中主 `Activity` 与小组件 `AppWidgetProvider` `<receiver>` 均带 `android:exported="true"`，兼容 Android 12–17。"#
                             .to_string(),
                         triggers: vec![
                             "开发app".into(),
@@ -283,6 +300,9 @@ impl SkillStore {
                             "编写应用".into(),
                             "编译apk".into(),
                             "android app".into(),
+                            "桌面小组件".into(),
+                            "微应用".into(),
+                            "widget".into(),
                         ],
                         tags: vec!["dev".into(), "android".into(), "native".into()],
                         enabled: Some(true),
@@ -293,6 +313,52 @@ impl SkillStore {
                     .await;
             }
             let _ = fs::write(&marker_v2, b"v2\n").await;
+        }
+
+        let marker_v3 = self.root_dir.join(".seeded_v3");
+        if !marker_v3.exists() {
+            if self.get_skill("android-home-widget-dev").await.is_err() {
+                let _ = self
+                    .save_skill(SaveSkillInput {
+                        id: Some("android-home-widget-dev".to_string()),
+                        name: "桌面小组件与个人微应用工厂".to_string(),
+                        description: "使用纯原生 Android SDK Java 8 模板快速生成、编译并安装桌面小组件（AppWidgetProvider）与卡片式个人快捷微应用（micro_tool）".to_string(),
+                        instructions: r#"## 适用场景与模板选择
+1. 先调用 `dev_sdk_status` 确认本地编译 SDK 已就绪。
+2. 创建桌面小组件：调用 `dev_init_project(project_id, app_name, package_name, template="widget", description=...)`，生成：
+   - `AndroidManifest.xml`（含 `android:exported="true"` 的 `MainActivity` 与 `StatusWidgetProvider` `<receiver>`）
+   - `res/xml/widget_info.xml`（`appwidget-provider` 元数据，指向 `@layout/widget_layout`）
+   - `res/layout/widget_layout.xml`（仅使用 `RemoteViews` 兼容控件：`LinearLayout` / `TextView`）
+   - `StatusWidgetProvider.java`（继承 `AppWidgetProvider`，`PendingIntent.FLAG_IMMUTABLE`，显式广播刷新，保留 `super.onReceive`）
+   - `MainActivity.java`（卡片式配置页，支持保存刷新与 Android 8+ 一键固定到桌面）
+3. 创建个人微应用：调用 `dev_init_project(project_id, app_name, package_name, template="micro_tool", description=...)`，生成：
+   - `QuickToolRunner.java`（本机状态速览 + 独立线程 `HttpURLConnection` GET 探测）
+   - `MainActivity.java`（三张卡片 UI：本机状态、一键 HTTP 探测、最近执行记录 + 剪贴板复制）
+4. 按需使用 `dev_read_file` / `dev_edit_file` 定制文案、指标或接口地址，再调用 `dev_build_apk(project_id, install=false)` 验编，通过后 `install=true` 安装。
+
+## 关键避坑规则
+- 严格遵守 Java 8 语法与纯 `android.jar` API：禁止 Gradle、AndroidX、Compose、Material3 或 Java 9+ API。
+- 小组件 XML 与代码仅使用 `RemoteViews` 允许的标准视图类，禁止在 `widget_layout.xml` 中放入自定义 View 或 `Button`/`RecyclerView`。
+- 网络请求必须放在后台线程（如 `ExecutorService`），并在 `onDestroy()` 中释放线程。"#
+                            .to_string(),
+                        triggers: vec![
+                            "桌面小组件".into(),
+                            "小组件".into(),
+                            "widget".into(),
+                            "appwidget".into(),
+                            "微应用".into(),
+                            "快捷工具".into(),
+                            "micro_tool".into(),
+                        ],
+                        tags: vec!["dev".into(), "android".into(), "widget".into(), "micro_tool".into()],
+                        enabled: Some(true),
+                        change_note: Some("内置桌面小组件与个人微应用工厂 Skill".into()),
+                        source_session_id: None,
+                        bonus_xp: 10,
+                    })
+                    .await;
+            }
+            let _ = fs::write(&marker_v3, b"v3\n").await;
         }
         Ok(())
     }
@@ -441,6 +507,12 @@ impl SkillStore {
                     .into_iter()
                     .filter(|s| !s.is_empty())
                     .collect(),
+                has_macro: false,
+                macro_enabled: false,
+                macro_steps: 0,
+                macro_replay_count: 0,
+                macro_replay_success_count: 0,
+                macro_fallback_count: 0,
                 created_at: now,
                 updated_at: now,
             };
@@ -619,6 +691,19 @@ impl SkillStore {
 
     /// Score and match relevant enabled skills for a user task string.
     pub async fn match_skills_for_task(&self, task: &str, max_results: usize) -> Vec<SkillMeta> {
+        self.match_skills_with_scores(task, max_results)
+            .await
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect()
+    }
+
+    /// Return `(score, SkillMeta)` pairs for enabled skills matching a user task string.
+    pub async fn match_skills_with_scores(
+        &self,
+        task: &str,
+        max_results: usize,
+    ) -> Vec<(u32, SkillMeta)> {
         let Ok(skills) = self.list_skills().await else {
             return Vec::new();
         };
@@ -651,11 +736,181 @@ impl SkillStore {
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.xp.cmp(&a.1.xp)));
+        scored.truncate(max_results);
         scored
-            .into_iter()
-            .take(max_results)
-            .map(|(_, s)| s)
-            .collect()
+    }
+
+    pub async fn get_macro(&self, id: &str) -> Result<Option<SkillMacro>> {
+        let clean = sanitize_skill_id(id);
+        if clean.is_empty() {
+            return Err(anyhow!("invalid skill id '{}'", id));
+        }
+        let path = self.skill_dir(&clean).join("macro.json");
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path)
+            .await
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let macro_def: SkillMacro = serde_json::from_slice(&bytes)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        Ok(Some(macro_def))
+    }
+
+    pub async fn save_macro(&self, id: &str, macro_def: SkillMacro) -> Result<SkillMacro> {
+        validate_and_audit_macro(&macro_def)?;
+        let mut skill = self.get_skill(id).await?;
+        let dir = self.skill_dir(&skill.meta.id);
+        self.write_macro_file(&dir, &macro_def).await?;
+        skill.meta.has_macro = true;
+        skill.meta.macro_enabled = macro_def.enabled;
+        skill.meta.macro_steps = macro_def.steps.len();
+        skill.meta.macro_replay_count = macro_def.replay_count;
+        skill.meta.macro_replay_success_count = macro_def.replay_success_count;
+        skill.meta.macro_fallback_count = macro_def.fallback_count;
+        skill.meta.updated_at = Utc::now();
+        self.write_skill_files(&dir, &skill).await?;
+        Ok(macro_def)
+    }
+
+    pub async fn delete_macro(&self, id: &str) -> Result<bool> {
+        let mut skill = self.get_skill(id).await?;
+        let dir = self.skill_dir(&skill.meta.id);
+        let path = dir.join("macro.json");
+        let existed = path.exists();
+        if existed {
+            let _ = fs::remove_file(&path).await;
+        }
+        skill.meta.has_macro = false;
+        skill.meta.macro_enabled = false;
+        skill.meta.macro_steps = 0;
+        skill.meta.updated_at = Utc::now();
+        self.write_skill_files(&dir, &skill).await?;
+        Ok(existed)
+    }
+
+    pub async fn set_macro_enabled(&self, id: &str, enabled: bool) -> Result<SkillMacro> {
+        let mut macro_def = self
+            .get_macro(id)
+            .await?
+            .ok_or_else(|| anyhow!("skill '{}' has no crystallized macro", id))?;
+        macro_def.enabled = enabled;
+        self.save_macro(id, macro_def).await
+    }
+
+    pub async fn crystallize_macro_from_session(
+        &self,
+        id: &str,
+        traj_store: &TrajectoryStore,
+        session_id: Option<&str>,
+        allow_early: bool,
+    ) -> Result<SkillMacro> {
+        let mut skill = self.get_skill(id).await?;
+        if skill.meta.stage.level() < 3 && !allow_early {
+            return Err(anyhow!(
+                "skill '{}' is {} (requires Lv.3+ Proficient unless allow_early=true)",
+                skill.meta.id,
+                skill.meta.stage.label_zh()
+            ));
+        }
+
+        let target_sid = if let Some(explicit) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            explicit.to_string()
+        } else {
+            skill
+                .meta
+                .source_sessions
+                .iter()
+                .rev()
+                .find(|s| !s.trim().is_empty())
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow!(
+                        "skill '{}' has no recorded source_sessions; specify session_id explicitly",
+                        skill.meta.id
+                    )
+                })?
+        };
+
+        let events = traj_store.load_events(&target_sid).await?;
+        if events.is_empty() {
+            return Err(anyhow!("trajectory session '{}' has no events", target_sid));
+        }
+
+        let mut macro_def =
+            crystallize_macro_from_events(&events, Some(target_sid.clone()), &skill.meta.name)?;
+        let prev_ver = self
+            .get_macro(&skill.meta.id)
+            .await
+            .ok()
+            .flatten()
+            .map(|m| m.version)
+            .unwrap_or(0);
+        macro_def.version = prev_ver + 1;
+
+        let dir = self.skill_dir(&skill.meta.id);
+        self.write_macro_file(&dir, &macro_def).await?;
+
+        let now = Utc::now();
+        skill.meta.has_macro = true;
+        skill.meta.macro_enabled = macro_def.enabled;
+        skill.meta.macro_steps = macro_def.steps.len();
+        skill.meta.macro_replay_count = 0;
+        skill.meta.macro_replay_success_count = 0;
+        skill.meta.macro_fallback_count = 0;
+        skill.meta.xp = skill.meta.xp.saturating_add(15);
+        skill.meta.recompute_stage();
+        skill.meta.updated_at = now;
+        if !skill.meta.source_sessions.contains(&target_sid) {
+            skill.meta.source_sessions.push(target_sid.clone());
+        }
+        skill.meta.revisions.push(SkillRevision {
+            version: skill.meta.version,
+            ts: now,
+            note: format!(
+                "结晶确定性步骤宏 m{}（{} 步，auto_complete={}）",
+                macro_def.version,
+                macro_def.steps.len(),
+                macro_def.auto_complete
+            ),
+            source_session_id: Some(target_sid),
+        });
+        self.write_skill_files(&dir, &skill).await?;
+        Ok(macro_def)
+    }
+
+    pub async fn record_macro_outcome(&self, id: &str, succeeded: bool) -> Result<()> {
+        let mut skill = self.get_skill(id).await?;
+        let Some(mut macro_def) = self.get_macro(&skill.meta.id).await? else {
+            return Ok(());
+        };
+        macro_def.replay_count = macro_def.replay_count.saturating_add(1);
+        if succeeded {
+            macro_def.replay_success_count = macro_def.replay_success_count.saturating_add(1);
+        } else {
+            macro_def.fallback_count = macro_def.fallback_count.saturating_add(1);
+        }
+        let dir = self.skill_dir(&skill.meta.id);
+        self.write_macro_file(&dir, &macro_def).await?;
+        skill.meta.has_macro = true;
+        skill.meta.macro_enabled = macro_def.enabled;
+        skill.meta.macro_steps = macro_def.steps.len();
+        skill.meta.macro_replay_count = macro_def.replay_count;
+        skill.meta.macro_replay_success_count = macro_def.replay_success_count;
+        skill.meta.macro_fallback_count = macro_def.fallback_count;
+        skill.meta.updated_at = Utc::now();
+        self.write_skill_files(&dir, &skill).await?;
+        Ok(())
+    }
+
+    async fn write_macro_file(&self, dir: &Path, macro_def: &SkillMacro) -> Result<()> {
+        fs::create_dir_all(dir).await?;
+        let bytes = serde_json::to_vec_pretty(macro_def)?;
+        let tmp = dir.join("macro.json.tmp");
+        let path = dir.join("macro.json");
+        fs::write(&tmp, bytes).await?;
+        fs::rename(&tmp, &path).await?;
+        Ok(())
     }
 
     async fn write_skill_files(&self, dir: &Path, skill: &Skill) -> Result<()> {
@@ -1153,6 +1408,12 @@ async fn load_skill_from_dir(dir: &Path) -> Result<Skill> {
             lessons: Vec::new(),
             revisions: Vec::new(),
             source_sessions: Vec::new(),
+            has_macro: false,
+            macro_enabled: false,
+            macro_steps: 0,
+            macro_replay_count: 0,
+            macro_replay_success_count: 0,
+            macro_fallback_count: 0,
             created_at: now,
             updated_at: now,
         }
@@ -1419,6 +1680,27 @@ mod tests {
         .unwrap();
         assert_eq!(cultivated.meta.id, "jd-daily-checkin");
         assert_eq!(cultivated.meta.lessons.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn m4_seed_skills_include_widget_and_micro_tool_idempotently() {
+        let tmp = std::env::temp_dir().join(format!("mh-skills-m4-{}", Uuid::new_v4()));
+        let store = SkillStore::new(&tmp);
+        store.ensure_seed_skills().await.unwrap();
+        store.ensure_seed_skills().await.unwrap();
+
+        let native_dev = store.get_skill("android-native-app-dev").await.unwrap();
+        assert!(native_dev.instructions.contains("widget"));
+        assert!(native_dev.instructions.contains("micro_tool"));
+        assert!(native_dev.meta.triggers.iter().any(|t| t == "桌面小组件"));
+
+        let widget_dev = store.get_skill("android-home-widget-dev").await.unwrap();
+        assert!(widget_dev.instructions.contains("AppWidgetProvider"));
+        assert!(widget_dev.instructions.contains("micro_tool"));
+        assert!(widget_dev.instructions.contains("FLAG_IMMUTABLE"));
+        assert_eq!(widget_dev.meta.version, 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

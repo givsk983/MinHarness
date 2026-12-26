@@ -1,4 +1,4 @@
-use super::{ChannelConfig, short_id};
+use super::{short_id, ChannelConfig};
 use crate::web::{spawn_agent_task, StartTaskParams, WebState};
 use mh_core::{ApprovalOutcome, HarnessProfile};
 use mh_policy::PolicyMode;
@@ -28,8 +28,12 @@ pub struct InboundCallback {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboundCommand {
-    New { initial_task: Option<String> },
-    Stop { all: bool },
+    New {
+        initial_task: Option<String>,
+    },
+    Stop {
+        all: bool,
+    },
     Status,
     Approve {
         request_id: Option<String>,
@@ -58,7 +62,9 @@ pub struct InboundDispatchResult {
 /// Strict default-deny authorization against explicit allowlists.
 pub fn authorize_inbound(cfg: &ChannelConfig, chat_id: &str, user_id: &str) -> Result<(), String> {
     if cfg.allowed_chat_ids.is_empty() && cfg.allowed_user_ids.is_empty() {
-        return Err("default-deny: both allowed_chat_ids and allowed_user_ids are empty".to_string());
+        return Err(
+            "default-deny: both allowed_chat_ids and allowed_user_ids are empty".to_string(),
+        );
     }
     let clean_chat = chat_id.trim();
     let clean_user = user_id.trim();
@@ -389,9 +395,17 @@ pub async fn route_inbound_message(
                             let receipt_id = steer_id.clone();
                             tokio::spawn(async move {
                                 let applied = queued.report(&state, &task_id).await;
-                                state.channels.send_steer_outcome(
-                                    &channel_id, &chat_id, &user_id, &task_id, &receipt_id, applied,
-                                ).await;
+                                state
+                                    .channels
+                                    .send_steer_outcome(
+                                        &channel_id,
+                                        &chat_id,
+                                        &user_id,
+                                        &task_id,
+                                        &receipt_id,
+                                        applied,
+                                    )
+                                    .await;
                             });
                             InboundDispatchResult {
                                 ok: true,
@@ -402,7 +416,8 @@ pub async fn route_inbound_message(
                                 session_id: Some(sid.clone()),
                                 reply_text: Some(format!(
                                     "💬 插话已排队。会话 `{}`，插话 `{}`。",
-                                    short_id(sid), short_id(&steer_id),
+                                    short_id(sid),
+                                    short_id(&steer_id),
                                 )),
                             }
                         }
@@ -684,7 +699,10 @@ async fn build_status_text(state: &Arc<WebState>, bound_sid: Option<&str>) -> St
                 task.chars().take(80).collect::<String>()
             ));
         } else {
-            lines.push(format!("• 当前会话：`{}`（空闲，发消息可继续）", short_id(sid)));
+            lines.push(format!(
+                "• 当前会话：`{}`（空闲，发消息可继续）",
+                short_id(sid)
+            ));
         }
     } else {
         lines.push("• 当前会话：未绑定（发消息将创建新会话）".to_string());

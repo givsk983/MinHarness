@@ -25,26 +25,37 @@ public final class DaemonManager {
     private static final String PREFS_NAME = "minharness_prefs";
     private static final String KEY_BIND_HOST = "daemon_bind_host";
     private static final String KEY_PORT = "daemon_port";
+    private static final String KEY_TLS_ENABLED = "daemon_tls_enabled";
+    private static final String KEY_TLS_CERT_PATH = "daemon_tls_cert_path";
     private static final long MAX_LOG_BYTES = 2 * 1024 * 1024; // 2MB log rotation cap
 
     private static volatile String currentHost = DEFAULT_HOST;
     private static volatile int currentPort = DEFAULT_PORT;
+    private static volatile boolean currentTlsEnabled = false;
+    private static volatile String currentTlsCertPath = "";
     private static volatile boolean initialized = false;
     private static volatile Boolean mountMasterSupported = null;
 
     public static synchronized void init(Context ctx) {
         if (ctx == null) return;
         SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        if (sp.contains(KEY_PORT) || sp.contains(KEY_BIND_HOST)) {
+        if (sp.contains(KEY_PORT) || sp.contains(KEY_BIND_HOST) || sp.contains(KEY_TLS_ENABLED)) {
             String host = normalizeHost(sp.getString(KEY_BIND_HOST, DEFAULT_HOST));
             int port = sp.getInt(KEY_PORT, DEFAULT_PORT);
             if (port < MIN_PORT || port > MAX_PORT) port = DEFAULT_PORT;
             currentHost = host;
             currentPort = port;
+            if (sp.contains(KEY_TLS_ENABLED)) {
+                currentTlsEnabled = sp.getBoolean(KEY_TLS_ENABLED, false);
+                currentTlsCertPath = sp.getString(KEY_TLS_CERT_PATH, "").trim();
+            } else {
+                migrateTlsFromToml(ctx, sp);
+            }
             initialized = true;
+            HarnessApi.configureTlsPin(ctx.getApplicationContext());
             return;
         }
-        // Fallback: migrate existing bind = "host:port" from minharness.toml if present
+        // Fallback: migrate existing bind / tls_enabled / tls_cert_path from minharness.toml if present
         File cfg = getConfigFile(ctx);
         if (cfg.exists() && cfg.length() > 0 && cfg.length() < 256 * 1024) {
             try (FileInputStream fis = new FileInputStream(cfg)) {
@@ -66,11 +77,22 @@ public final class DaemonManager {
                             }
                         }
                     }
+                    Matcher tm = Pattern.compile("(?m)^\\s*tls_enabled\\s*=\\s*(true|false)").matcher(toml);
+                    if (tm.find()) {
+                        currentTlsEnabled = "true".equals(tm.group(1));
+                        sp.edit().putBoolean(KEY_TLS_ENABLED, currentTlsEnabled).apply();
+                    }
+                    Matcher cm = Pattern.compile("(?m)^\\s*tls_cert_path\\s*=\\s*\"([^\"]*)\"").matcher(toml);
+                    if (cm.find()) {
+                        currentTlsCertPath = cm.group(1).trim();
+                        sp.edit().putString(KEY_TLS_CERT_PATH, currentTlsCertPath).apply();
+                    }
                 }
             } catch (Exception ignored) {
             }
         }
         initialized = true;
+        HarnessApi.configureTlsPin(ctx.getApplicationContext());
     }
 
     private static String normalizeHost(String raw) {
@@ -107,9 +129,69 @@ public final class DaemonManager {
         return currentHost + ":" + currentPort;
     }
 
-    /** Always connect locally via loopback even when daemon binds 0.0.0.0 for LAN/ADB access. */
+    /** Always connect locally via loopback even when daemon binds 0.0.0.0 for LAN/Tailscale access. */
     public static String getClientBaseUrl() {
-        return "http://127.0.0.1:" + currentPort;
+        return (currentTlsEnabled ? "https://127.0.0.1:" : "http://127.0.0.1:") + currentPort;
+    }
+
+    public static boolean isTlsEnabled() {
+        return currentTlsEnabled;
+    }
+
+    public static String getTlsCertPath() {
+        return currentTlsCertPath;
+    }
+
+    public static synchronized void setTlsConfig(Context ctx, boolean enabled, String certPath) {
+        String cleanCert = certPath != null ? certPath.trim() : "";
+        currentTlsEnabled = enabled;
+        currentTlsCertPath = cleanCert;
+        if (ctx != null) {
+            SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            sp.edit()
+                .putBoolean(KEY_TLS_ENABLED, enabled)
+                .putString(KEY_TLS_CERT_PATH, cleanCert)
+                .apply();
+            HarnessApi.configureTlsPin(ctx.getApplicationContext());
+        }
+    }
+
+    private static void migrateTlsFromToml(Context ctx, SharedPreferences sp) {
+        File cfg = getConfigFile(ctx);
+        if (!cfg.exists() || cfg.length() == 0 || cfg.length() >= 256 * 1024) return;
+        try (FileInputStream fis = new FileInputStream(cfg)) {
+            byte[] data = new byte[(int) cfg.length()];
+            int n = fis.read(data);
+            if (n > 0) {
+                String toml = new String(data, 0, n, StandardCharsets.UTF_8);
+                Matcher tm = Pattern.compile("(?m)^\\s*tls_enabled\\s*=\\s*(true|false)").matcher(toml);
+                if (tm.find()) {
+                    currentTlsEnabled = "true".equals(tm.group(1));
+                    sp.edit().putBoolean(KEY_TLS_ENABLED, currentTlsEnabled).apply();
+                }
+                Matcher cm = Pattern.compile("(?m)^\\s*tls_cert_path\\s*=\\s*\"([^\"]*)\"").matcher(toml);
+                if (cm.find()) {
+                    currentTlsCertPath = cm.group(1).trim();
+                    sp.edit().putString(KEY_TLS_CERT_PATH, currentTlsCertPath).apply();
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    public static File getTlsActiveFingerprintFile(Context ctx) {
+        return new File(new File(getTrajectoriesDir(ctx), "tls"), "active.sha256");
+    }
+
+    public static File getTlsFingerprintFile(Context ctx) {
+        return new File(new File(getTrajectoriesDir(ctx), "tls"), "cert.sha256");
+    }
+
+    public static File getTlsCertFile(Context ctx) {
+        if (currentTlsCertPath != null && !currentTlsCertPath.isEmpty()) {
+            return new File(currentTlsCertPath);
+        }
+        return new File(new File(getTrajectoriesDir(ctx), "tls"), "cert.pem");
     }
 
     public static synchronized void setServerBind(Context ctx, String host, int port) throws Exception {
@@ -341,6 +423,7 @@ public final class DaemonManager {
         File traj = getTrajectoriesDir(ctx);
 
         stopOwned(ctx);
+        HarnessApi.invalidateTlsPin();
         String bindAddr = getBindAddr(ctx);
         try (java.net.ServerSocket probe = new java.net.ServerSocket()) {
             probe.setReuseAddress(true);
@@ -371,8 +454,10 @@ public final class DaemonManager {
             "echo $PID";
 
         String startedPid = execSu(cmd).trim();
+        HarnessApi.configureTlsPin(ctx.getApplicationContext());
 
         for (int i = 0; i < 25; i++) {
+            HarnessApi.configureTlsPin(ctx.getApplicationContext());
             if (HarnessApi.isAlive() && startedPid.equals(
                     String.valueOf(HarnessApi.getStatus().optInt("daemon_pid", -1)))) {
                 return "引擎已就绪 (PID " + startedPid + ")";

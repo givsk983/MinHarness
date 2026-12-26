@@ -124,8 +124,10 @@ impl HttpReq {
     }
 
     pub fn with_bearer(mut self, token: &str) -> Self {
-        self.headers
-            .push(("authorization".to_string(), format!("Bearer {}", token.trim())));
+        self.headers.push((
+            "authorization".to_string(),
+            format!("Bearer {}", token.trim()),
+        ));
         self
     }
 
@@ -209,8 +211,8 @@ impl ChannelTransport for ReqwestChannelTransport {
 
 /// Connect to a `ws://` or `wss://` endpoint without introducing extra TLS stacks.
 pub async fn connect_ws(url_str: &str) -> Result<WebSocketStream<WsStream>> {
-    let parsed = url::Url::parse(url_str)
-        .with_context(|| format!("invalid WebSocket URL '{}'", url_str))?;
+    let parsed =
+        url::Url::parse(url_str).with_context(|| format!("invalid WebSocket URL '{}'", url_str))?;
     let scheme = parsed.scheme();
     if scheme != "ws" && scheme != "wss" {
         return Err(anyhow!("unsupported WebSocket scheme '{}'", scheme));
@@ -239,13 +241,17 @@ pub async fn connect_ws(url_str: &str) -> Result<WebSocketStream<WsStream>> {
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(tls_cfg));
-        let clean_host = host.trim_start_matches('[').trim_end_matches(']').to_string();
+        let clean_host = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
         let server_name = ServerName::try_from(clean_host)
             .map_err(|_| anyhow!("invalid TLS server name '{}'", host))?;
-        let tls = tokio::time::timeout(Duration::from_secs(15), connector.connect(server_name, tcp))
-            .await
-            .map_err(|_| anyhow!("TLS handshake timeout for {}", host))?
-            .with_context(|| format!("TLS handshake failed for {}", host))?;
+        let tls =
+            tokio::time::timeout(Duration::from_secs(15), connector.connect(server_name, tcp))
+                .await
+                .map_err(|_| anyhow!("TLS handshake timeout for {}", host))?
+                .with_context(|| format!("TLS handshake failed for {}", host))?;
         WsStream::Tls(Box::new(tls))
     } else {
         WsStream::Plain(tcp)

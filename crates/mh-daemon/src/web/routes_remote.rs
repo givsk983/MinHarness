@@ -1,7 +1,8 @@
+use super::pairing::AuthPrincipal;
 use super::state::WebState;
 use axum::{
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
@@ -76,10 +77,7 @@ fn mask_token_preview(tok: &str) -> (bool, String) {
     (true, format!("{}***{}", prefix, suffix))
 }
 
-fn to_mcp_view(
-    s: McpServerConfig,
-    cache_meta: Option<(i64, u64, usize)>,
-) -> McpServerView {
+fn to_mcp_view(s: McpServerConfig, cache_meta: Option<(i64, u64, usize)>) -> McpServerView {
     let (has_token, token_preview) = mask_token_preview(&s.bearer_token);
     let group = effective_group_label(&s.group).to_string();
     McpServerView {
@@ -162,8 +160,12 @@ pub(super) async fn list_mcp_clients_handler(
 
 pub(super) async fn save_mcp_client_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Json(req): Json<SaveMcpClientReq>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     match st
         .mcp_clients
         .upsert_server(McpServerConfig {
@@ -194,8 +196,12 @@ pub(super) async fn save_mcp_client_handler(
 
 pub(super) async fn delete_mcp_client_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     match st.mcp_clients.delete_server(&id).await {
         Ok(deleted) => (
             StatusCode::OK,
@@ -335,8 +341,12 @@ pub(super) async fn list_ssh_hosts_handler(
 
 pub(super) async fn save_ssh_host_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Json(req): Json<SaveSshHostReq>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     if req
         .password
         .as_deref()
@@ -384,8 +394,12 @@ pub(super) async fn save_ssh_host_handler(
 
 pub(super) async fn delete_ssh_host_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     match st.ssh_hosts.delete_host(&id).await {
         Ok(deleted) => (
             StatusCode::OK,

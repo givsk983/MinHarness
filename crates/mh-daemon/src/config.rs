@@ -28,6 +28,10 @@ pub struct AppConfig {
     pub server: ServerConfigFile,
     #[serde(default)]
     pub dev: DevConfigFile,
+    #[serde(default)]
+    pub local_fallback: LocalFallbackConfigFile,
+    #[serde(default)]
+    pub local_llm: crate::local_llm::LocalLlmConfig,
 }
 
 impl Default for AppConfig {
@@ -40,6 +44,8 @@ impl Default for AppConfig {
             policy: PolicyConfigFile::default(),
             server: ServerConfigFile::default(),
             dev: DevConfigFile::default(),
+            local_fallback: LocalFallbackConfigFile::default(),
+            local_llm: crate::local_llm::LocalLlmConfig::default(),
         };
         cfg.model.active_provider = "deepseek".to_string();
         cfg
@@ -211,6 +217,28 @@ impl Default for PolicyConfigFile {
 pub struct ServerConfigFile {
     pub bind: String,
     pub auth_token: String,
+    /// Enable optional HTTPS/WSS via tokio-rustls (default false = pure local HTTP zero-config).
+    pub tls_enabled: bool,
+    /// Optional path to PEM certificate chain. Empty + tls_self_signed = auto-generate under <data_dir>/tls/.
+    pub tls_cert_path: String,
+    /// Optional path to PEM private key (PKCS#8 / SEC1 / PKCS#1).
+    pub tls_key_path: String,
+    /// When tls_enabled=true and cert/key paths are empty, auto-generate an offline P-256 self-signed cert.
+    pub tls_self_signed: bool,
+    /// Extra DNS names or IPs embedded as SANs in auto-generated self-signed certs (e.g. Tailscale MagicDNS).
+    pub tls_extra_sans: Vec<String>,
+    /// Explicit switch: allow RFC 1918 / ULA private LAN origins (default false = localhost only).
+    pub allow_lan_origins: bool,
+    /// Explicit switch: allow Tailscale (100.64.0.0/10, fd7a:115c:a1e0::/48, *.ts.net) origins (default false).
+    pub allow_tailscale_origins: bool,
+    /// Explicit switch: allow WireGuard/VPN origins matching `wireguard_cidrs` (default false).
+    pub allow_wireguard_origins: bool,
+    /// Explicit CIDRs trusted when `allow_wireguard_origins=true` (e.g. ["10.8.0.0/24"]).
+    pub wireguard_cidrs: Vec<String>,
+    /// Explicit exact Origin allowlist (canonical scheme://host[:port]).
+    pub allowed_origins: Vec<String>,
+    /// Legacy compatibility flag: allow master `auth_token` in URL `?token=` query strings (default false).
+    pub allow_legacy_query_token: bool,
 }
 
 impl Default for ServerConfigFile {
@@ -218,7 +246,27 @@ impl Default for ServerConfigFile {
         Self {
             bind: format!("{}:{}", DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT),
             auth_token: String::new(),
+            tls_enabled: false,
+            tls_cert_path: String::new(),
+            tls_key_path: String::new(),
+            tls_self_signed: true,
+            tls_extra_sans: Vec::new(),
+            allow_lan_origins: false,
+            allow_tailscale_origins: false,
+            allow_wireguard_origins: false,
+            wireguard_cidrs: Vec::new(),
+            allowed_origins: Vec::new(),
+            allow_legacy_query_token: false,
         }
+    }
+}
+
+fn parse_env_bool(name: &str) -> Option<bool> {
+    let raw = std::env::var(name).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -263,14 +311,17 @@ pub fn validate_server_bind(
         Some(raw) => {
             if let Ok(sa) = raw.parse::<SocketAddr>() {
                 (sa.ip().to_string(), sa.port())
-            } else if let Ok(ip) = raw.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+            } else if let Ok(ip) = raw
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+            {
                 (ip.to_string(), fallback_port)
             } else if let Some((h, p_str)) = raw.rsplit_once(':') {
                 let host_clean = h.trim().trim_start_matches('[').trim_end_matches(']');
-                let parsed_port: u16 = p_str
-                    .trim()
-                    .parse()
-                    .map_err(|_| anyhow!("invalid server port '{}' in bind '{}'", p_str.trim(), raw))?;
+                let parsed_port: u16 = p_str.trim().parse().map_err(|_| {
+                    anyhow!("invalid server port '{}' in bind '{}'", p_str.trim(), raw)
+                })?;
                 (host_clean.to_string(), parsed_port)
             } else {
                 return Err(anyhow!(
@@ -324,6 +375,39 @@ impl Default for DevConfigFile {
             projects_dir: d.projects_dir,
             build_timeout_secs: d.build_timeout_secs,
             sdk_github_repo: d.sdk_github_repo,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalFallbackConfigFile {
+    pub enabled: bool,
+    pub endpoint_url: String,
+    pub model: String,
+    pub api_key: String,
+    pub timeout_secs: u64,
+    pub probe_timeout_ms: u64,
+    pub health_cache_ttl_secs: u64,
+    pub failure_threshold: u32,
+    pub offline_only: bool,
+    pub privacy_force_local: bool,
+}
+
+impl Default for LocalFallbackConfigFile {
+    fn default() -> Self {
+        let d = mh_core::LocalFallbackConfig::default();
+        Self {
+            enabled: d.enabled,
+            endpoint_url: d.endpoint_url,
+            model: d.model,
+            api_key: d.api_key,
+            timeout_secs: d.timeout_secs,
+            probe_timeout_ms: d.probe_timeout_ms,
+            health_cache_ttl_secs: d.health_cache_ttl_secs,
+            failure_threshold: d.failure_threshold,
+            offline_only: d.offline_only,
+            privacy_force_local: d.privacy_force_local,
         }
     }
 }
@@ -476,8 +560,43 @@ impl AppConfig {
             ),
             _ => None,
         };
-        if env_bind.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() || env_port.is_some() {
-            cfg.server.bind = validate_server_bind(env_bind.as_deref(), env_port, &cfg.server.bind)?;
+        if env_bind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some()
+            || env_port.is_some()
+        {
+            cfg.server.bind =
+                validate_server_bind(env_bind.as_deref(), env_port, &cfg.server.bind)?;
+        }
+        if let Some(v) = parse_env_bool("MH_TLS_ENABLED") {
+            cfg.server.tls_enabled = v;
+        }
+        if let Ok(p) = std::env::var("MH_TLS_CERT") {
+            if !p.trim().is_empty() {
+                cfg.server.tls_cert_path = p.trim().to_string();
+            }
+        }
+        if let Ok(p) = std::env::var("MH_TLS_KEY") {
+            if !p.trim().is_empty() {
+                cfg.server.tls_key_path = p.trim().to_string();
+            }
+        }
+        if let Some(v) = parse_env_bool("MH_TLS_SELF_SIGNED") {
+            cfg.server.tls_self_signed = v;
+        }
+        if let Some(v) = parse_env_bool("MH_ALLOW_LAN_ORIGINS") {
+            cfg.server.allow_lan_origins = v;
+        }
+        if let Some(v) = parse_env_bool("MH_ALLOW_TAILSCALE_ORIGINS") {
+            cfg.server.allow_tailscale_origins = v;
+        }
+        if let Some(v) = parse_env_bool("MH_ALLOW_WIREGUARD_ORIGINS") {
+            cfg.server.allow_wireguard_origins = v;
+        }
+        if let Some(v) = parse_env_bool("MH_ALLOW_LEGACY_QUERY_TOKEN") {
+            cfg.server.allow_legacy_query_token = v;
         }
         if let Ok(sdk) = std::env::var("MH_SDK_DIR") {
             if !sdk.trim().is_empty() {
@@ -487,6 +606,65 @@ impl AppConfig {
         if let Ok(proj) = std::env::var("MH_PROJECTS_DIR") {
             if !proj.trim().is_empty() {
                 cfg.dev.projects_dir = proj.trim().to_string();
+            }
+        }
+        if let Some(v) = parse_env_bool("MH_LOCAL_FALLBACK_ENABLED") {
+            cfg.local_fallback.enabled = v;
+        }
+        if let Ok(u) = std::env::var("MH_LOCAL_FALLBACK_URL") {
+            if !u.trim().is_empty() {
+                cfg.local_fallback.endpoint_url = u.trim().to_string();
+            }
+        }
+        if let Ok(m) = std::env::var("MH_LOCAL_FALLBACK_MODEL") {
+            if !m.trim().is_empty() {
+                cfg.local_fallback.model = m.trim().to_string();
+            }
+        }
+        if let Ok(raw) = std::env::var("MH_LOCAL_FALLBACK_TIMEOUT_SECS") {
+            if let Ok(v) = raw.trim().parse::<u64>() {
+                cfg.local_fallback.timeout_secs = v.max(5);
+            }
+        }
+        if let Ok(raw) = std::env::var("MH_LOCAL_PROBE_TIMEOUT_MS") {
+            if let Ok(v) = raw.trim().parse::<u64>() {
+                cfg.local_fallback.probe_timeout_ms = v.clamp(50, 5_000);
+            }
+        }
+        if let Ok(raw) = std::env::var("MH_LOCAL_HEALTH_CACHE_TTL_SECS") {
+            if let Ok(v) = raw.trim().parse::<u64>() {
+                cfg.local_fallback.health_cache_ttl_secs = v.min(300);
+            }
+        }
+        if let Ok(raw) = std::env::var("MH_LOCAL_FAILURE_THRESHOLD") {
+            if let Ok(v) = raw.trim().parse::<u32>() {
+                cfg.local_fallback.failure_threshold = v.clamp(1, 20);
+            }
+        }
+        if let Some(v) = parse_env_bool("MH_OFFLINE_ONLY") {
+            cfg.local_fallback.offline_only = v;
+        }
+        if let Some(v) = parse_env_bool("MH_PRIVACY_FORCE_LOCAL") {
+            cfg.local_fallback.privacy_force_local = v;
+        }
+        if let Ok(b) = std::env::var("MH_LOCAL_LLM_BIN") {
+            if !b.trim().is_empty() {
+                cfg.local_llm.binary_path = b.trim().to_string();
+            }
+        }
+        if let Ok(d) = std::env::var("MH_LOCAL_LLM_MODELS_DIR") {
+            if !d.trim().is_empty() {
+                cfg.local_llm.models_dir = d.trim().to_string();
+            }
+        }
+        if let Ok(h) = std::env::var("MH_LOCAL_LLM_HOST") {
+            if !h.trim().is_empty() {
+                cfg.local_llm.host = h.trim().to_string();
+            }
+        }
+        if let Ok(raw) = std::env::var("MH_LOCAL_LLM_PORT") {
+            if let Ok(p) = raw.trim().parse::<u16>() {
+                cfg.local_llm.port = p;
             }
         }
 
@@ -647,9 +825,7 @@ impl AppConfig {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
-                    if provider_override.is_none()
-                        && !self.model.model.trim().is_empty()
-                    {
+                    if provider_override.is_none() && !self.model.model.trim().is_empty() {
                         Some(self.model.model.as_str())
                     } else {
                         None
@@ -767,6 +943,22 @@ impl AppConfig {
             executor_model: self.agent.executor_model.clone(),
             enable_som_overlay: self.agent.enable_som_overlay,
             approval_timeout_secs: 0,
+            local_fallback: self.to_local_fallback_config(),
+        }
+    }
+
+    pub fn to_local_fallback_config(&self) -> mh_core::LocalFallbackConfig {
+        mh_core::LocalFallbackConfig {
+            enabled: self.local_fallback.enabled,
+            endpoint_url: self.local_fallback.endpoint_url.trim().to_string(),
+            model: self.local_fallback.model.trim().to_string(),
+            api_key: self.local_fallback.api_key.trim().to_string(),
+            timeout_secs: self.local_fallback.timeout_secs.max(5),
+            probe_timeout_ms: self.local_fallback.probe_timeout_ms.clamp(50, 5_000),
+            health_cache_ttl_secs: self.local_fallback.health_cache_ttl_secs.min(300),
+            failure_threshold: self.local_fallback.failure_threshold.clamp(1, 20),
+            offline_only: self.local_fallback.offline_only,
+            privacy_force_local: self.local_fallback.privacy_force_local,
         }
     }
 

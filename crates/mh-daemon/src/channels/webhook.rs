@@ -27,7 +27,10 @@ pub fn validate_webhook_outbound_url(raw_url: &str, allow_private: bool) -> Resu
     let parsed = url::Url::parse(trimmed).map_err(|e| format!("invalid webhook URL: {}", e))?;
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
-        return Err(format!("webhook URL must be http:// or https:// (got '{}')", scheme));
+        return Err(format!(
+            "webhook URL must be http:// or https:// (got '{}')",
+            scheme
+        ));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("webhook URL must not contain embedded credentials".to_string());
@@ -35,16 +38,25 @@ pub fn validate_webhook_outbound_url(raw_url: &str, allow_private: bool) -> Resu
     let host = parsed
         .host_str()
         .ok_or_else(|| "webhook URL missing host".to_string())?;
-    let host_clean = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let host_clean = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
 
     #[cfg(not(test))]
     {
-        if host_clean == "localhost" || host_clean == "ip6-localhost" || host_clean == "ip6-loopback" {
+        if host_clean == "localhost"
+            || host_clean == "ip6-localhost"
+            || host_clean == "ip6-loopback"
+        {
             return Err(format!("webhook outbound blocked loopback host '{}'", host));
         }
         if let Ok(ip) = host_clean.parse::<IpAddr>() {
             if ip.is_loopback() || ip.is_unspecified() {
-                return Err(format!("webhook outbound blocked loopback/unspecified IP '{}'", ip));
+                return Err(format!(
+                    "webhook outbound blocked loopback/unspecified IP '{}'",
+                    ip
+                ));
             }
         }
     }
@@ -112,7 +124,10 @@ pub fn authenticate_inbound_request(
 }
 
 fn extract_bearer_or_token(headers: &HeaderMap) -> Option<&str> {
-    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
         if let Some(tok) = auth
             .strip_prefix("Bearer ")
             .or_else(|| auth.strip_prefix("bearer "))
@@ -172,7 +187,12 @@ pub fn parse_webhook_inbound(raw_body: &[u8]) -> Result<WebhookInboundPayload, S
         return Err("webhook payload requires non-empty chat_id and user_id".to_string());
     }
 
-    if let Some(action_raw) = parsed.action.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(action_raw) = parsed
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let req_id = parsed
             .request_id
             .as_deref()
@@ -227,13 +247,18 @@ impl WebhookAdapter {
         if raw_url.is_empty() {
             return Ok(());
         }
-        let valid_url = validate_webhook_outbound_url(raw_url, self.cfg.webhook_allow_private_outbound)
-            .map_err(|e| anyhow!(e))?;
+        let valid_url =
+            validate_webhook_outbound_url(raw_url, self.cfg.webhook_allow_private_outbound)
+                .map_err(|e| anyhow!(e))?;
         let payload = serde_json::to_vec(&body)?;
         let ts = chrono::Utc::now().timestamp();
 
-        let mut req = HttpReq::post_raw(valid_url, "application/json; charset=utf-8", payload.clone())
-            .with_timeout(20);
+        let mut req = HttpReq::post_raw(
+            valid_url,
+            "application/json; charset=utf-8",
+            payload.clone(),
+        )
+        .with_timeout(20);
         if !self.cfg.webhook_outbound_bearer_token.trim().is_empty() {
             req = req.with_bearer(self.cfg.webhook_outbound_bearer_token.trim());
         }
@@ -270,8 +295,8 @@ impl ChannelAdapter for WebhookAdapter {
         if out_url.is_empty() {
             let has_in_auth = !self.cfg.webhook_hmac_secret.trim().is_empty()
                 || !self.cfg.webhook_inbound_bearer_token.trim().is_empty();
-            let has_allow = !self.cfg.allowed_chat_ids.is_empty()
-                || !self.cfg.allowed_user_ids.is_empty();
+            let has_allow =
+                !self.cfg.allowed_chat_ids.is_empty() || !self.cfg.allowed_user_ids.is_empty();
             if has_in_auth && has_allow {
                 return ChannelTestReport {
                     ok: true,

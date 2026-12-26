@@ -130,6 +130,9 @@ pub(crate) const FORBIDDEN_SHELL_PATTERNS: &[&str] = &[
     "mke2fs",
     "blkdiscard",
     "sgdisk",
+    ".auth_token",
+    "tls/key.pem",
+    "minharness.toml",
 ];
 
 /// Obfuscated or privilege-bypassing shell constructs blocked in raw `shell` tool.

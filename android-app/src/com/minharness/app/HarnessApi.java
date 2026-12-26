@@ -1,11 +1,14 @@
 package com.minharness.app;
 
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -13,8 +16,17 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.cert.CertificateException;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 
 public final class HarnessApi {
     /**
@@ -24,6 +36,11 @@ public final class HarnessApi {
      */
     public static final int SSE_READ_TIMEOUT_MS = 28_000;
     private static volatile String authToken = "";
+    private static volatile File tlsCertFile = null;
+    private static volatile File tlsFingerprintFile = null;
+    private static volatile File tlsActiveFingerprintFile = null;
+    private static volatile byte[] pinnedLeafSha256 = null;
+    private static volatile SSLSocketFactory pinnedSocketFactory = null;
 
     public interface EventCallback {
         void onConnectionState(boolean connected);
@@ -32,6 +49,141 @@ public final class HarnessApi {
 
     public static void setAuthToken(String token) {
         authToken = token != null ? token.trim() : "";
+    }
+
+    /**
+     * Clear any cached TLS certificate pin so the next HTTPS request reloads the active file.
+     */
+    public static synchronized void invalidateTlsPin() {
+        pinnedLeafSha256 = null;
+        pinnedSocketFactory = null;
+    }
+
+    /**
+     * Configure strict SHA-256 certificate pinning for local loopback HTTPS connections.
+     * Never installs a global trust-all manager; fails closed if pin is missing or mismatched.
+     */
+    public static synchronized void configureTlsPin(Context ctx) {
+        if (ctx == null) return;
+        tlsActiveFingerprintFile = DaemonManager.getTlsActiveFingerprintFile(ctx);
+        tlsFingerprintFile = DaemonManager.getTlsFingerprintFile(ctx);
+        tlsCertFile = DaemonManager.getTlsCertFile(ctx);
+        pinnedLeafSha256 = null;
+        pinnedSocketFactory = null;
+        reloadTlsPinLocked();
+    }
+
+    private static synchronized SSLSocketFactory getLoopbackPinnedFactory() throws Exception {
+        reloadTlsPinLocked();
+        if (pinnedSocketFactory == null || pinnedLeafSha256 == null) {
+            throw new CertificateException("local TLS certificate SHA-256 pin unavailable");
+        }
+        return pinnedSocketFactory;
+    }
+
+    private static byte[] readFingerprintHexFile(File f) {
+        if (f == null || !f.exists()) return null;
+        try (FileInputStream fis = new FileInputStream(f)) {
+            String hex = new String(readAllBytes(fis), StandardCharsets.UTF_8)
+                .replace(":", "")
+                .replaceAll("\\s+", "");
+            return decodeHex32(hex);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static byte[] readCertSha256File(File f) {
+        if (f == null || !f.exists()) return null;
+        try (FileInputStream fis = new FileInputStream(f)) {
+            CertificateFactory cf = CertificateFactory.getInstance("X.509");
+            X509Certificate cert = (X509Certificate) cf.generateCertificate(fis);
+            return MessageDigest.getInstance("SHA-256").digest(cert.getEncoded());
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static void reloadTlsPinLocked() {
+        byte[] expected = readFingerprintHexFile(tlsActiveFingerprintFile);
+        if (expected == null) {
+            expected = readFingerprintHexFile(tlsFingerprintFile);
+        }
+        if (expected == null) {
+            expected = readCertSha256File(tlsCertFile);
+        }
+        if (expected == null || expected.length != 32) {
+            pinnedLeafSha256 = null;
+            pinnedSocketFactory = null;
+            return;
+        }
+        if (pinnedLeafSha256 != null && pinnedSocketFactory != null
+            && MessageDigest.isEqual(expected, pinnedLeafSha256)) {
+            return;
+        }
+        final byte[] pin = expected;
+        try {
+            SSLContext sc = SSLContext.getInstance("TLS");
+            sc.init(null, new TrustManager[]{new X509TrustManager() {
+                @Override
+                public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                    throw new CertificateException("client certs unsupported");
+                }
+
+                @Override
+                public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                    if (chain == null || chain.length == 0) {
+                        throw new CertificateException("empty server certificate chain");
+                    }
+                    try {
+                        byte[] actual = MessageDigest.getInstance("SHA-256").digest(chain[0].getEncoded());
+                        if (!MessageDigest.isEqual(pin, actual)) {
+                            throw new CertificateException("local daemon TLS certificate fingerprint mismatch");
+                        }
+                    } catch (CertificateException ce) {
+                        throw ce;
+                    } catch (Exception e) {
+                        throw new CertificateException("failed to verify certificate fingerprint", e);
+                    }
+                }
+
+                @Override
+                public X509Certificate[] getAcceptedIssuers() {
+                    return new X509Certificate[0];
+                }
+            }}, null);
+            pinnedLeafSha256 = pin;
+            pinnedSocketFactory = sc.getSocketFactory();
+        } catch (Exception ignored) {
+            pinnedLeafSha256 = null;
+            pinnedSocketFactory = null;
+        }
+    }
+
+    private static byte[] decodeHex32(String hex) {
+        if (hex == null || hex.length() != 64) return null;
+        byte[] out = new byte[32];
+        for (int i = 0; i < 32; i++) {
+            int hi = Character.digit(hex.charAt(i * 2), 16);
+            int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
+            if (hi < 0 || lo < 0) return null;
+            out[i] = (byte) ((hi << 4) | lo);
+        }
+        return out;
+    }
+
+    private static HttpURLConnection openConn(String fullUrl) throws Exception {
+        URL parsedUrl = new URL(fullUrl);
+        HttpURLConnection conn = (HttpURLConnection) parsedUrl.openConnection();
+        conn.setInstanceFollowRedirects(false);
+        if (conn instanceof HttpsURLConnection
+            && "https".equalsIgnoreCase(parsedUrl.getProtocol())
+            && "127.0.0.1".equals(parsedUrl.getHost())) {
+            HttpsURLConnection https = (HttpsURLConnection) conn;
+            https.setSSLSocketFactory(getLoopbackPinnedFactory());
+            https.setHostnameVerifier((hostname, session) -> "127.0.0.1".equals(hostname));
+        }
+        return conn;
     }
 
     private static void attachAuth(HttpURLConnection conn) {
@@ -60,6 +212,80 @@ public final class HarnessApi {
 
     public static JSONObject getVirtualDisplay() throws Exception {
         return getJson("/api/vdisplay", 4000);
+    }
+
+    public static JSONObject createPairingCode(int ttlSecs, int sessionTtlSecs, String label) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("ttl_secs", ttlSecs);
+        body.put("session_ttl_secs", sessionTtlSecs);
+        if (label != null && !label.trim().isEmpty()) {
+            body.put("label", label.trim());
+        }
+        return postJson("/api/pair/create", body, 5000);
+    }
+
+    public static JSONObject listPairedSessions() throws Exception {
+        return getJson("/api/pair/sessions", 5000);
+    }
+
+    public static JSONObject revokePairedSession(String sessionId) throws Exception {
+        String enc = URLEncoder.encode(sessionId == null ? "" : sessionId.trim(), "UTF-8");
+        return deleteJson("/api/pair/sessions/" + enc, 5000);
+    }
+
+    public static JSONObject revokeAllPairedSessions() throws Exception {
+        return postJson("/api/pair/sessions/revoke-all", new JSONObject(), 5000);
+    }
+
+    public static JSONObject regenerateTlsCert() throws Exception {
+        return postJson("/api/tls/regenerate", new JSONObject(), 10000);
+    }
+
+    public static JSONObject getAnalyticsSummary(String range, int tzOffsetMins) throws Exception {
+        String r = (range == null || range.trim().isEmpty()) ? "30d" : range.trim();
+        String path = "/api/analytics/summary?range=" + URLEncoder.encode(r, "UTF-8")
+            + "&tz_offset_mins=" + tzOffsetMins;
+        return getJson(path, 8000);
+    }
+
+    public static JSONObject getAnalyticsPricing() throws Exception {
+        return getJson("/api/analytics/pricing", 5000);
+    }
+
+    public static JSONObject saveAnalyticsPricing(JSONObject body) throws Exception {
+        return postJson("/api/analytics/pricing", body != null ? body : new JSONObject(), 6000);
+    }
+
+    public static JSONObject deleteAnalyticsRate(String pattern) throws Exception {
+        String enc = URLEncoder.encode(pattern == null ? "" : pattern.trim(), "UTF-8");
+        return deleteJson("/api/analytics/pricing/rates/" + enc, 5000);
+    }
+
+    public static JSONObject getSkillMacro(String skillId) throws Exception {
+        String enc = URLEncoder.encode(skillId == null ? "" : skillId.trim(), "UTF-8");
+        return getJson("/api/skills/" + enc + "/macro", 5000);
+    }
+
+    public static JSONObject crystallizeSkillMacro(String skillId, String sessionId, boolean allowEarly) throws Exception {
+        String enc = URLEncoder.encode(skillId == null ? "" : skillId.trim(), "UTF-8");
+        JSONObject body = new JSONObject();
+        if (sessionId != null && !sessionId.trim().isEmpty()) {
+            body.put("session_id", sessionId.trim());
+        }
+        body.put("allow_early", allowEarly);
+        return postJson("/api/skills/" + enc + "/macro/crystallize", body, 8000);
+    }
+
+    public static JSONObject toggleSkillMacro(String skillId, boolean enabled) throws Exception {
+        String enc = URLEncoder.encode(skillId == null ? "" : skillId.trim(), "UTF-8");
+        JSONObject body = new JSONObject();
+        body.put("enabled", enabled);
+        return postJson("/api/skills/" + enc + "/macro/toggle", body, 5000);
+    }
+
+    public static JSONObject deleteSkillMacro(String skillId) throws Exception {
+        String enc = URLEncoder.encode(skillId == null ? "" : skillId.trim(), "UTF-8");
+        return deleteJson("/api/skills/" + enc + "/macro", 5000);
     }
 
     public static JSONObject listSchedulerJobs() throws Exception {
@@ -154,7 +380,7 @@ public final class HarnessApi {
             if (sinceSeq > 0) {
                 url.append("&since_seq=").append(sinceSeq);
             }
-            conn = (HttpURLConnection) new URL(url.toString()).openConnection();
+            conn = openConn(url.toString());
             attachAuth(conn);
             conn.setConnectTimeout(2000);
             conn.setReadTimeout(3500);
@@ -252,7 +478,7 @@ public final class HarnessApi {
     public static Bitmap fetchVirtualDisplayScreenshot() {
         HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(DaemonManager.getClientBaseUrl() + "/api/vdisplay/screenshot").openConnection();
+            conn = openConn(DaemonManager.getClientBaseUrl() + "/api/vdisplay/screenshot");
             attachAuth(conn);
             conn.setConnectTimeout(3000);
             conn.setReadTimeout(6000);
@@ -345,7 +571,7 @@ public final class HarnessApi {
         HttpURLConnection conn = null;
         try {
             String l = URLEncoder.encode(lens != null ? lens : "back", "UTF-8");
-            conn = (HttpURLConnection) new URL(DaemonManager.getClientBaseUrl() + "/api/kvm/camera?lens=" + l + "&quality=82").openConnection();
+            conn = openConn(DaemonManager.getClientBaseUrl() + "/api/kvm/camera?lens=" + l + "&quality=82");
             attachAuth(conn);
             conn.setConnectTimeout(4000);
             conn.setReadTimeout(12000);
@@ -939,7 +1165,7 @@ public final class HarnessApi {
         try {
             String path = "/api/sessions/" + URLEncoder.encode(sessionId, "UTF-8")
                 + "/screenshots/" + URLEncoder.encode(file, "UTF-8");
-            conn = (HttpURLConnection) new URL(DaemonManager.getClientBaseUrl() + path).openConnection();
+            conn = openConn(DaemonManager.getClientBaseUrl() + path);
             attachAuth(conn);
             conn.setConnectTimeout(3000);
             conn.setReadTimeout(8000);
@@ -973,7 +1199,7 @@ public final class HarnessApi {
         while (running.get()) {
             HttpURLConnection conn = null;
             try {
-                conn = (HttpURLConnection) new URL(DaemonManager.getClientBaseUrl() + "/api/events").openConnection();
+                conn = openConn(DaemonManager.getClientBaseUrl() + "/api/events");
                 if (activeConnRef != null) {
                     activeConnRef.set(conn);
                 }
@@ -1030,8 +1256,53 @@ public final class HarnessApi {
         }
     }
 
+    public static JSONObject getLocalLlmStatus() throws Exception {
+        return getJson("/api/local-llm/status", 5000);
+    }
+
+    public static JSONObject listLocalLlmModels() throws Exception {
+        return getJson("/api/local-llm/models", 5000);
+    }
+
+    public static JSONObject probeLocalLlm(boolean force) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("force", force);
+        return postJson("/api/local-llm/probe", body, 6000);
+    }
+
+    public static JSONObject saveLocalLlmConfig(JSONObject payload) throws Exception {
+        return postJson("/api/local-llm/config", payload != null ? payload : new JSONObject(), 6000);
+    }
+
+    public static JSONObject startLocalLlm(String modelOrNull) throws Exception {
+        JSONObject body = new JSONObject();
+        if (modelOrNull != null && !modelOrNull.trim().isEmpty()) {
+            body.put("model", modelOrNull.trim());
+        }
+        return postJson("/api/local-llm/start", body, 10000);
+    }
+
+    public static JSONObject stopLocalLlm() throws Exception {
+        return postJson("/api/local-llm/stop", new JSONObject(), 8000);
+    }
+
+    public static JSONObject deleteLocalLlmModel(String relativePath) throws Exception {
+        String[] parts = relativePath.split("/");
+        StringBuilder enc = new StringBuilder();
+        for (int i = 0; i < parts.length; i++) {
+            if (i > 0) enc.append('/');
+            enc.append(URLEncoder.encode(parts[i], "UTF-8").replace("+", "%20"));
+        }
+        return deleteJson("/api/local-llm/models/" + enc, 6000);
+    }
+
+    public static JSONObject getLocalLlmLogs(int bytes) throws Exception {
+        int clamped = Math.max(512, Math.min(32768, bytes));
+        return getJson("/api/local-llm/logs?bytes=" + clamped, 5000);
+    }
+
     private static JSONObject getJson(String path, int timeoutMs) throws Exception {
-        HttpURLConnection conn = (HttpURLConnection) new URL(DaemonManager.getClientBaseUrl() + path).openConnection();
+        HttpURLConnection conn = openConn(DaemonManager.getClientBaseUrl() + path);
         attachAuth(conn);
         conn.setConnectTimeout(timeoutMs);
         conn.setReadTimeout(timeoutMs);
@@ -1044,7 +1315,7 @@ public final class HarnessApi {
     }
 
     private static JSONObject deleteJson(String path, int timeoutMs) throws Exception {
-        HttpURLConnection conn = (HttpURLConnection) new URL(DaemonManager.getClientBaseUrl() + path).openConnection();
+        HttpURLConnection conn = openConn(DaemonManager.getClientBaseUrl() + path);
         attachAuth(conn);
         conn.setConnectTimeout(timeoutMs);
         conn.setReadTimeout(timeoutMs);
@@ -1057,7 +1328,7 @@ public final class HarnessApi {
     }
 
     private static JSONObject postJson(String path, JSONObject body, int timeoutMs) throws Exception {
-        HttpURLConnection conn = (HttpURLConnection) new URL(DaemonManager.getClientBaseUrl() + path).openConnection();
+        HttpURLConnection conn = openConn(DaemonManager.getClientBaseUrl() + path);
         attachAuth(conn);
         conn.setConnectTimeout(timeoutMs);
         conn.setReadTimeout(timeoutMs);

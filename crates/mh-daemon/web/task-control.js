@@ -4,6 +4,7 @@ let viewingReplayId = null;
 let selectedTask = sessionStorage.getItem('mh_target');
 let liveTasks = [];
 let statusTicket = 0;
+let activeStatusFetch = null;
 let finishedTask = null;
 let requireChoice = false;
 let launchEvents = null;
@@ -81,6 +82,7 @@ function restoreTasks(status) {
 
 function disconnectTasks() {
   ++statusTicket;
+  activeStatusFetch = null;
   liveTasks = [];
   clearLiveDetails();
   drawControls();
@@ -89,23 +91,36 @@ function disconnectTasks() {
 
 async function fetchStatus(updateSettings = true) {
   const ticket = ++statusTicket;
-  try {
-    const s = await apiFetch('/api/status').then(x => x.json());
-    if (ticket !== statusTicket) return;
-    if (!Array.isArray(s.running_tasks)) return disconnectTasks();
-    if (updateSettings) {
-      if (s.active_provider) {
-        activeProviderId = s.active_provider;
-        const sel = document.getElementById('provider-select');
-        if (sel && sel.options.length > 0) sel.value = s.active_provider;
+  const run = (async () => {
+    try {
+      const s = await apiFetch('/api/status').then(x => x.json());
+      if (ticket !== statusTicket) return;
+      if (!Array.isArray(s.running_tasks)) return disconnectTasks();
+      if (updateSettings) {
+        if (s.active_provider) {
+          activeProviderId = s.active_provider;
+          const sel = document.getElementById('provider-select');
+          if (sel && sel.options.length > 0) sel.value = s.active_provider;
+        }
+        if (s.model) document.getElementById('model-input').value = s.model;
+        if (s.reasoning_effort) document.getElementById('effort-select').value = s.reasoning_effort;
+        if (s.mode) document.getElementById('mode-select').value = s.mode;
       }
-      if (s.model) document.getElementById('model-input').value = s.model;
-      if (s.reasoning_effort) document.getElementById('effort-select').value = s.reasoning_effort;
-      if (s.mode) document.getElementById('mode-select').value = s.mode;
+      restoreTasks(s);
+    } catch {
+      if (ticket === statusTicket) disconnectTasks();
+    } finally {
+      if (activeStatusFetch && activeStatusFetch.ticket === ticket) {
+        activeStatusFetch = null;
+      }
     }
-    restoreTasks(s);
-  } catch {
-    if (ticket === statusTicket) disconnectTasks();
+  })();
+  activeStatusFetch = { ticket, promise: run };
+  let cur = run;
+  await cur;
+  while (activeStatusFetch && activeStatusFetch.ticket === statusTicket && activeStatusFetch.promise !== cur) {
+    cur = activeStatusFetch.promise;
+    await cur;
   }
 }
 
@@ -213,17 +228,49 @@ function onTaskEvent(ev) {
   }
 }
 
-function connectWs() {
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const tokQ = authToken ? '?token=' + encodeURIComponent(authToken) : '';
-  const ws = new WebSocket(proto + '//' + location.host + '/ws' + tokQ);
+let activeWs = null;
+let wsReconnectTimer = null;
+
+function disconnectWs() {
+  if (wsReconnectTimer) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+  const old = activeWs;
+  activeWs = null;
+  if (old) {
+    try { old.close(); } catch {}
+  }
   const pill = control('ws-pill');
-  ws.onopen = () => { pill.textContent = 'WS 已连接'; pill.className = 'pill ok'; fetchStatus(); };
+  if (pill) {
+    pill.textContent = 'WS 未连接';
+    pill.className = 'pill';
+  }
+}
+
+function connectWs() {
+  disconnectWs();
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  // Same-origin HttpOnly `mh_session` cookie authenticates WebSocket with zero token in URL.
+  const ws = new WebSocket(proto + '//' + location.host + '/ws');
+  activeWs = ws;
+  const pill = control('ws-pill');
+  ws.onopen = () => {
+    if (activeWs !== ws) return;
+    pill.textContent = 'WS 已连接';
+    pill.className = 'pill ok';
+    fetchStatus();
+  };
   ws.onclose = () => {
+    if (activeWs !== ws) return;
+    activeWs = null;
     disconnectTasks();
     pill.textContent = 'WS 重连中...';
     pill.className = 'pill warn';
-    setTimeout(connectWs, 2000);
+    if (window.mhAuthed) wsReconnectTimer = setTimeout(connectWs, 2000);
   };
-  ws.onmessage = m => onTaskEvent(JSON.parse(m.data));
+  ws.onmessage = m => {
+    if (activeWs !== ws) return;
+    onTaskEvent(JSON.parse(m.data));
+  };
 }

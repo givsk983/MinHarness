@@ -1,7 +1,8 @@
+use super::pairing::AuthPrincipal;
 use super::state::WebState;
 use axum::{
     body::Bytes,
-    extract::{Path, State},
+    extract::{Extension, Path, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
@@ -18,7 +19,14 @@ use std::path::Path as StdPath;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub(super) async fn mcp_info_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
+pub(super) async fn mcp_info_handler(
+    State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
+) -> impl IntoResponse {
+    let is_master = matches!(
+        principal.as_ref().map(|e| &e.0),
+        Some(AuthPrincipal::Master)
+    );
     let cfg = st.cfg.read().await;
     let running_bind = st.running_bind.clone();
     let (host, port) = crate::config::parse_bind_host_port(&running_bind);
@@ -29,14 +37,20 @@ pub(super) async fn mcp_info_handler(State(st): State<Arc<WebState>>) -> impl In
     } else {
         host
     };
-    let endpoint = format!("http://{}:{}/mcp", connect_host, port);
+    let scheme = if st.tls_enabled { "https" } else { "http" };
+    let endpoint = format!("{}://{}:{}/mcp", scheme, connect_host, port);
     let tools_count = crate::mcp::mcp_tool_definitions().len();
+    let displayed_token = if is_master {
+        st.auth_token.as_str()
+    } else {
+        "<MASTER_AUTH_TOKEN>"
+    };
     let snippet = serde_json::json!({
         "mcpServers": {
             "minharness-android": {
                 "url": endpoint,
                 "headers": {
-                    "Authorization": format!("Bearer {}", st.auth_token)
+                    "Authorization": format!("Bearer {}", displayed_token)
                 }
             }
         }
@@ -48,7 +62,9 @@ pub(super) async fn mcp_info_handler(State(st): State<Arc<WebState>>) -> impl In
         "bind": running_bind,
         "port": port,
         "configured_bind": cfg.server.bind,
-        "auth_token": st.auth_token,
+        "tls_enabled": st.tls_enabled,
+        "auth_token": if is_master { st.auth_token.as_str() } else { "" },
+        "auth_token_redacted": !is_master,
         "tools_count": tools_count,
         "adb_forward_cmd": format!("adb forward tcp:{} tcp:{}", port, port),
         "stdio_cmd": "minharness --transport adb mcp",
@@ -95,6 +111,8 @@ struct StatusResp {
     server_port: u16,
     configured_bind: String,
     configured_port: u16,
+    tls_enabled: bool,
+    tls_fingerprint_sha256: Option<String>,
     mcp_endpoint: String,
     kvm_active: bool,
     kvm_profile_summary: String,
@@ -167,7 +185,9 @@ pub(super) async fn status_handler(State(st): State<Arc<WebState>>) -> impl Into
     } else {
         host
     };
-    let mcp_endpoint = format!("http://{}:{}/mcp", connect_host, running_port);
+    let scheme = if st.tls_enabled { "https" } else { "http" };
+    let mcp_endpoint = format!("{}://{}:{}/mcp", scheme, connect_host, running_port);
+    let tls_fingerprint_sha256 = st.tls_fingerprint_sha256.read().await.clone();
 
     Json(StatusResp {
         running,
@@ -203,6 +223,8 @@ pub(super) async fn status_handler(State(st): State<Arc<WebState>>) -> impl Into
         server_port: running_port,
         configured_bind: cfg.server.bind.clone(),
         configured_port,
+        tls_enabled: st.tls_enabled,
+        tls_fingerprint_sha256,
         mcp_endpoint,
         kvm_active,
         kvm_profile_summary,
@@ -256,6 +278,30 @@ struct ConfigView {
     server_port: u16,
     running_bind: String,
     running_port: u16,
+    tls_enabled: bool,
+    tls_running: bool,
+    tls_cert_path: String,
+    tls_key_path: String,
+    tls_self_signed: bool,
+    tls_extra_sans: Vec<String>,
+    tls_fingerprint_sha256: Option<String>,
+    tls_cert_expires_at: Option<String>,
+    allow_lan_origins: bool,
+    allow_tailscale_origins: bool,
+    allow_wireguard_origins: bool,
+    wireguard_cidrs: Vec<String>,
+    allowed_origins: Vec<String>,
+    allow_legacy_query_token: bool,
+    local_fallback_enabled: bool,
+    local_fallback_url: String,
+    local_fallback_model: String,
+    has_local_fallback_api_key: bool,
+    local_fallback_timeout_secs: u64,
+    local_probe_timeout_ms: u64,
+    local_health_cache_ttl_secs: u64,
+    local_failure_threshold: u32,
+    offline_only: bool,
+    privacy_force_local: bool,
 }
 
 pub(super) async fn get_config_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
@@ -264,20 +310,20 @@ pub(super) async fn get_config_handler(State(st): State<Arc<WebState>>) -> impl 
     let has_cred = active_p
         .map(|p| p.has_credentials())
         .unwrap_or_else(|| !cfg.model.api_key.trim().is_empty());
-    let preview = active_p
-        .map(|p| p.masked_key_preview())
-        .unwrap_or_else(|| {
-            let k = cfg.model.api_key.trim();
-            if k.len() > 10 {
-                format!("{}...{}", &k[..6], &k[k.len() - 4..])
-            } else if !k.is_empty() {
-                "***".to_string()
-            } else {
-                String::new()
-            }
-        });
+    let preview = active_p.map(|p| p.masked_key_preview()).unwrap_or_else(|| {
+        let k = cfg.model.api_key.trim();
+        if k.len() > 10 {
+            format!("{}...{}", &k[..6], &k[k.len() - 4..])
+        } else if !k.is_empty() {
+            "***".to_string()
+        } else {
+            String::new()
+        }
+    });
     let (_, server_port) = crate::config::parse_bind_host_port(&cfg.server.bind);
     let (_, running_port) = crate::config::parse_bind_host_port(&st.running_bind);
+    let tls_fingerprint_sha256 = st.tls_fingerprint_sha256.read().await.clone();
+    let tls_cert_expires_at = st.tls_expires_at.read().await.clone();
 
     Json(serde_json::json!({
         "ok": true,
@@ -324,6 +370,30 @@ pub(super) async fn get_config_handler(State(st): State<Arc<WebState>>) -> impl 
             server_port,
             running_bind: st.running_bind.clone(),
             running_port,
+            tls_enabled: cfg.server.tls_enabled,
+            tls_running: st.tls_enabled,
+            tls_cert_path: cfg.server.tls_cert_path.clone(),
+            tls_key_path: cfg.server.tls_key_path.clone(),
+            tls_self_signed: cfg.server.tls_self_signed,
+            tls_extra_sans: cfg.server.tls_extra_sans.clone(),
+            tls_fingerprint_sha256,
+            tls_cert_expires_at,
+            allow_lan_origins: cfg.server.allow_lan_origins,
+            allow_tailscale_origins: cfg.server.allow_tailscale_origins,
+            allow_wireguard_origins: cfg.server.allow_wireguard_origins,
+            wireguard_cidrs: cfg.server.wireguard_cidrs.clone(),
+            allowed_origins: cfg.server.allowed_origins.clone(),
+            allow_legacy_query_token: cfg.server.allow_legacy_query_token,
+            local_fallback_enabled: cfg.local_fallback.enabled,
+            local_fallback_url: cfg.local_fallback.endpoint_url.clone(),
+            local_fallback_model: cfg.local_fallback.model.clone(),
+            has_local_fallback_api_key: !cfg.local_fallback.api_key.trim().is_empty(),
+            local_fallback_timeout_secs: cfg.local_fallback.timeout_secs,
+            local_probe_timeout_ms: cfg.local_fallback.probe_timeout_ms,
+            local_health_cache_ttl_secs: cfg.local_fallback.health_cache_ttl_secs,
+            local_failure_threshold: cfg.local_fallback.failure_threshold,
+            offline_only: cfg.local_fallback.offline_only,
+            privacy_force_local: cfg.local_fallback.privacy_force_local,
         }
     }))
 }
@@ -367,13 +437,230 @@ pub(super) struct UpdateConfigReq {
     dev_projects_dir: Option<String>,
     server_bind: Option<String>,
     server_port: Option<u16>,
+    tls_enabled: Option<bool>,
+    tls_cert_path: Option<String>,
+    tls_key_path: Option<String>,
+    tls_self_signed: Option<bool>,
+    tls_extra_sans: Option<Vec<String>>,
+    allow_lan_origins: Option<bool>,
+    allow_tailscale_origins: Option<bool>,
+    allow_wireguard_origins: Option<bool>,
+    wireguard_cidrs: Option<Vec<String>>,
+    allowed_origins: Option<Vec<String>>,
+    allow_legacy_query_token: Option<bool>,
+    local_fallback_enabled: Option<bool>,
+    local_fallback_url: Option<String>,
+    local_fallback_model: Option<String>,
+    local_fallback_api_key: Option<String>,
+    local_fallback_timeout_secs: Option<u64>,
+    local_probe_timeout_ms: Option<u64>,
+    local_health_cache_ttl_secs: Option<u64>,
+    local_failure_threshold: Option<u32>,
+    offline_only: Option<bool>,
+    privacy_force_local: Option<bool>,
+}
+
+fn urls_same_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (url::Url::parse(a.trim()), url::Url::parse(b.trim())) else {
+        return false;
+    };
+    if ua.scheme() != ub.scheme() || ua.port_or_known_default() != ub.port_or_known_default() {
+        return false;
+    }
+    match (ua.host_str(), ub.host_str()) {
+        (Some(ha), Some(hb)) => ha.eq_ignore_ascii_case(hb),
+        _ => false,
+    }
 }
 
 pub(super) async fn update_config_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Json(req): Json<UpdateConfigReq>,
 ) -> impl IntoResponse {
+    let touches_server_security = req.server_bind.is_some()
+        || req.server_port.is_some()
+        || req.tls_enabled.is_some()
+        || req.tls_cert_path.is_some()
+        || req.tls_key_path.is_some()
+        || req.tls_self_signed.is_some()
+        || req.tls_extra_sans.is_some()
+        || req.allow_lan_origins.is_some()
+        || req.allow_tailscale_origins.is_some()
+        || req.allow_wireguard_origins.is_some()
+        || req.wireguard_cidrs.is_some()
+        || req.allowed_origins.is_some()
+        || req.allow_legacy_query_token.is_some()
+        || req.mode.is_some()
+        || req.include_shell_tool.is_some()
+        || req.enable_volume_killswitch.is_some()
+        || req.full_auto_protect_payments.is_some()
+        || req.privacy_blocked_packages.is_some()
+        || req.redact_pii_before_llm.is_some()
+        || req.enable_dev_tools.is_some()
+        || req.dev_sdk_dir.is_some()
+        || req.dev_projects_dir.is_some()
+        || req.github_proxy.is_some()
+        || req.web_search_provider.is_some()
+        || req.web_search_api_key.is_some()
+        || req.web_search_endpoint.is_some()
+        || req.base_url.is_some()
+        || req.api_key.is_some()
+        || req.local_fallback_enabled.is_some()
+        || req.local_fallback_url.is_some()
+        || req.local_fallback_model.is_some()
+        || req.local_fallback_api_key.is_some()
+        || req.local_fallback_timeout_secs.is_some()
+        || req.local_probe_timeout_ms.is_some()
+        || req.local_health_cache_ttl_secs.is_some()
+        || req.local_failure_threshold.is_some()
+        || req.offline_only.is_some()
+        || req.privacy_force_local.is_some();
+    if touches_server_security {
+        if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+            return resp;
+        }
+    }
     let mut cfg = st.cfg.write().await;
+
+    // Pre-validate candidate server bind / TLS / origin settings BEFORE mutating in-memory config.
+    let cand_bind = if req
+        .server_bind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+        || req.server_port.is_some()
+    {
+        match crate::config::validate_server_bind(
+            req.server_bind.as_deref(),
+            req.server_port,
+            &cfg.server.bind,
+        ) {
+            Ok(normalized) => Some(normalized),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let old_cert = cfg.server.tls_cert_path.clone();
+    let old_key = cfg.server.tls_key_path.clone();
+    let old_ss = cfg.server.tls_self_signed;
+    let old_sans = cfg.server.tls_extra_sans.clone();
+
+    let cand_tls_enabled = req.tls_enabled.unwrap_or(cfg.server.tls_enabled);
+    let cand_cert = req
+        .tls_cert_path
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| cfg.server.tls_cert_path.clone());
+    let cand_key = req
+        .tls_key_path
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| cfg.server.tls_key_path.clone());
+    let cand_self_signed = req.tls_self_signed.unwrap_or(cfg.server.tls_self_signed);
+    let cand_extra_sans = match req.tls_extra_sans {
+        Some(sans) => match super::tls::validate_tls_extra_sans(&sans) {
+            Ok(norm) => norm,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": err })),
+                );
+            }
+        },
+        None => cfg.server.tls_extra_sans.clone(),
+    };
+    let cand_wg_cidrs = match req.wireguard_cidrs {
+        Some(cidrs) => match super::origin::validate_wireguard_cidrs(&cidrs) {
+            Ok(norm) => Some(norm),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": err })),
+                );
+            }
+        },
+        None => None,
+    };
+    let cand_allowed_origins = match req.allowed_origins {
+        Some(origins) => match super::origin::validate_allowed_origins(&origins) {
+            Ok(norm) => Some(norm),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": err })),
+                );
+            }
+        },
+        None => None,
+    };
+
+    if let Some(ref raw_url) = req.local_fallback_url {
+        let trimmed = raw_url.trim();
+        if !trimmed.is_empty() && !mh_model::is_strict_loopback_url(trimmed) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "local_fallback_url must be a strict loopback URL (127.0.0.1 / [::1] / localhost)"
+                })),
+            );
+        }
+        let has_saved_key = !cfg.local_fallback.api_key.trim().is_empty();
+        if has_saved_key
+            && !trimmed.is_empty()
+            && !cfg.local_fallback.endpoint_url.trim().is_empty()
+            && !urls_same_origin(&cfg.local_fallback.endpoint_url, trimmed)
+            && req.local_fallback_api_key.is_none()
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "changing local_fallback_url requires re-entering or clearing local_fallback_api_key to prevent credential leakage"
+                })),
+            );
+        }
+    }
+
+    if cand_tls_enabled {
+        if !cand_cert.is_empty() || !cand_key.is_empty() {
+            if cand_cert.is_empty() || cand_key.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "TLS requires both tls_cert_path and tls_key_path when either is set"
+                    })),
+                );
+            }
+            if let Err(err) = super::tls::validate_custom_tls_files(&cand_cert, &cand_key) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("invalid custom TLS certificate/key: {}", err)
+                    })),
+                );
+            }
+        } else if !cand_self_signed {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "tls_enabled=true requires tls_cert_path/tls_key_path or tls_self_signed=true"
+                })),
+            );
+        }
+    }
     if let Some(pid) = req.active_provider.filter(|s| !s.trim().is_empty()) {
         let _ = cfg.select_provider(&pid, req.model.as_deref());
     }
@@ -510,31 +797,88 @@ pub(super) async fn update_config_handler(
     if let Some(proj) = req.dev_projects_dir.filter(|s| !s.trim().is_empty()) {
         cfg.dev.projects_dir = proj.trim().to_string();
     }
-    if req
-        .server_bind
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some()
-        || req.server_port.is_some()
-    {
-        match crate::config::validate_server_bind(
-            req.server_bind.as_deref(),
-            req.server_port,
-            &cfg.server.bind,
-        ) {
-            Ok(normalized) => cfg.server.bind = normalized,
-            Err(err) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
-                );
-            }
-        }
+    if let Some(normalized) = cand_bind {
+        cfg.server.bind = normalized;
+    }
+
+    cfg.server.tls_enabled = cand_tls_enabled;
+    cfg.server.tls_cert_path = cand_cert;
+    cfg.server.tls_key_path = cand_key;
+    cfg.server.tls_self_signed = cand_self_signed;
+    cfg.server.tls_extra_sans = cand_extra_sans;
+    if let Some(v) = req.allow_lan_origins {
+        cfg.server.allow_lan_origins = v;
+    }
+    if let Some(v) = req.allow_tailscale_origins {
+        cfg.server.allow_tailscale_origins = v;
+    }
+    if let Some(v) = req.allow_wireguard_origins {
+        cfg.server.allow_wireguard_origins = v;
+    }
+    if let Some(norm) = cand_wg_cidrs {
+        cfg.server.wireguard_cidrs = norm;
+    }
+    if let Some(norm) = cand_allowed_origins {
+        cfg.server.allowed_origins = norm;
+    }
+    if let Some(v) = req.allow_legacy_query_token {
+        cfg.server.allow_legacy_query_token = v;
+    }
+
+    let mut local_fallback_changed = false;
+    if let Some(v) = req.local_fallback_enabled {
+        cfg.local_fallback.enabled = v;
+        local_fallback_changed = true;
+    }
+    if let Some(raw_url) = req.local_fallback_url {
+        cfg.local_fallback.endpoint_url = raw_url.trim().to_string();
+        local_fallback_changed = true;
+    }
+    if let Some(m) = req.local_fallback_model {
+        cfg.local_fallback.model = m.trim().to_string();
+        local_fallback_changed = true;
+    }
+    if let Some(k) = req.local_fallback_api_key {
+        cfg.local_fallback.api_key = k.trim().to_string();
+        local_fallback_changed = true;
+    }
+    if let Some(v) = req.local_fallback_timeout_secs {
+        cfg.local_fallback.timeout_secs = v.max(5);
+        local_fallback_changed = true;
+    }
+    if let Some(v) = req.local_probe_timeout_ms {
+        cfg.local_fallback.probe_timeout_ms = v.clamp(50, 5_000);
+        local_fallback_changed = true;
+    }
+    if let Some(v) = req.local_health_cache_ttl_secs {
+        cfg.local_fallback.health_cache_ttl_secs = v.min(300);
+        local_fallback_changed = true;
+    }
+    if let Some(v) = req.local_failure_threshold {
+        cfg.local_fallback.failure_threshold = v.clamp(1, 20);
+        local_fallback_changed = true;
+    }
+    if let Some(v) = req.offline_only {
+        cfg.local_fallback.offline_only = v;
+        local_fallback_changed = true;
+    }
+    if let Some(v) = req.privacy_force_local {
+        cfg.local_fallback.privacy_force_local = v;
+        local_fallback_changed = true;
+    }
+    if local_fallback_changed {
+        st.local_health_cache.invalidate().await;
+        st.cloud_health_tracker.reset();
     }
 
     let (_, server_port) = crate::config::parse_bind_host_port(&cfg.server.bind);
-    let restart_required = cfg.server.bind != st.running_bind;
+    let tls_config_changed = cfg.server.tls_enabled != st.tls_enabled
+        || (cfg.server.tls_enabled
+            && (old_cert != cfg.server.tls_cert_path
+                || old_key != cfg.server.tls_key_path
+                || old_ss != cfg.server.tls_self_signed
+                || old_sans != cfg.server.tls_extra_sans));
+    let restart_required = cfg.server.bind != st.running_bind || tls_config_changed;
     match st.persist_config(&cfg).await {
         Ok(()) => (
             StatusCode::OK,
@@ -543,6 +887,8 @@ pub(super) async fn update_config_handler(
                 "server_bind": cfg.server.bind,
                 "server_port": server_port,
                 "running_bind": st.running_bind,
+                "tls_enabled": cfg.server.tls_enabled,
+                "tls_running": st.tls_enabled,
                 "restart_required": restart_required
             })),
         ),
@@ -648,8 +994,12 @@ pub(super) struct UpsertProviderReq {
 
 pub(super) async fn upsert_provider_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Json(req): Json<UpsertProviderReq>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     let clean_id: String = req
         .id
         .trim()
@@ -661,7 +1011,9 @@ pub(super) async fn upsert_provider_handler(
     if clean_id.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": "provider id is required (ASCII letters/digits/-/_)" })),
+            Json(
+                serde_json::json!({ "ok": false, "error": "provider id is required (ASCII letters/digits/-/_)" }),
+            ),
         );
     }
     let name = req.name.trim().to_string();
@@ -670,7 +1022,9 @@ pub(super) async fn upsert_provider_handler(
     if name.is_empty() || base_url.is_empty() || default_model.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": "name, base_url, and default_model are required" })),
+            Json(
+                serde_json::json!({ "ok": false, "error": "name, base_url, and default_model are required" }),
+            ),
         );
     }
 
@@ -707,6 +1061,22 @@ pub(super) async fn upsert_provider_handler(
     };
 
     if let Some(existing) = cfg.providers.iter_mut().find(|p| p.id == clean_id) {
+        let has_saved_cred =
+            !existing.api_key.trim().is_empty() || !existing.refresh_token.trim().is_empty();
+        let supplied_new_key = req
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if has_saved_cred && !urls_same_origin(&existing.base_url, &base_url) && !supplied_new_key {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "changing provider base_url requires re-entering api_key to prevent credential leakage"
+                })),
+            );
+        }
         existing.name = name;
         if let Some(k) = req.kind.as_deref() {
             existing.kind = ProviderKind::parse(k);
@@ -818,13 +1188,19 @@ pub(super) async fn upsert_provider_handler(
 
 pub(super) async fn delete_provider_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     let mut cfg = st.cfg.write().await;
     if cfg.providers.len() <= 1 {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": "cannot delete the last remaining provider" })),
+            Json(
+                serde_json::json!({ "ok": false, "error": "cannot delete the last remaining provider" }),
+            ),
         );
     }
     let before = cfg.providers.len();
@@ -858,8 +1234,12 @@ pub(super) struct SwitchProviderReq {
 
 pub(super) async fn switch_provider_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Json(req): Json<SwitchProviderReq>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     let mut cfg = st.cfg.write().await;
     if let Err(err) = cfg.select_provider(&req.provider_id, req.model.as_deref()) {
         return (
@@ -901,8 +1281,12 @@ pub(super) struct ImportCodexReq {
 
 pub(super) async fn import_codex_auth_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Json(req): Json<ImportCodexReq>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     let (imported, path_opt) = if let Some(raw) = req.raw_json.filter(|s| !s.trim().is_empty()) {
         match parse_codex_auth_json(&raw) {
             Ok(imp) => (imp, None),
@@ -1025,6 +1409,7 @@ struct FetchModelsReq {
 
 pub(super) async fn fetch_provider_models_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> impl IntoResponse {
@@ -1033,6 +1418,32 @@ pub(super) async fn fetch_provider_models_handler(
     } else {
         serde_json::from_slice(&body).unwrap_or_default()
     };
+
+    let has_sensitive_override = req
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        || req
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        || req
+            .auth_file
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        || req
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+    if has_sensitive_override {
+        if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+            return resp;
+        }
+    }
 
     let existing = {
         let cfg = st.cfg.read().await;
@@ -1079,25 +1490,31 @@ pub(super) async fn fetch_provider_models_handler(
         }
     };
 
-    if let Some(k) = req
+    let supplied_new_key = req
         .api_key
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if k != profile.api_key {
-            profile.api_key = k.to_string();
-            has_unsaved_override = true;
-        }
-    }
+        .filter(|s| !s.is_empty());
     if let Some(u) = req
         .base_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if !urls_same_origin(&profile.base_url, u) && supplied_new_key.is_none() {
+            // Never send stored credentials to a different origin.
+            profile.api_key.clear();
+            profile.refresh_token.clear();
+            profile.auth_file.clear();
+        }
         if u != profile.base_url {
             profile.base_url = u.to_string();
+            has_unsaved_override = true;
+        }
+    }
+    if let Some(k) = supplied_new_key {
+        if k != profile.api_key {
+            profile.api_key = k.to_string();
             has_unsaved_override = true;
         }
     }
@@ -1154,8 +1571,12 @@ pub(super) async fn fetch_provider_models_handler(
 
 pub(super) async fn reset_provider_models_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     let Some(preset) = default_provider_profiles()
         .into_iter()
         .find(|p| p.id.eq_ignore_ascii_case(id.trim()))

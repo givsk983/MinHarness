@@ -1,3 +1,4 @@
+use super::pairing::AuthPrincipal;
 use super::state::WebState;
 use crate::channels::{
     router::{route_inbound_callback, route_inbound_message, InboundCallback, InboundMessage},
@@ -6,7 +7,7 @@ use crate::channels::{
 };
 use axum::{
     body::Bytes,
-    extract::{Path, State},
+    extract::{Extension, Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
@@ -28,8 +29,12 @@ pub(super) async fn list_channels_handler(State(st): State<Arc<WebState>>) -> im
 
 pub(super) async fn save_channel_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Json(req): Json<ChannelConfig>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     match st.channels.upsert_channel(st.clone(), req).await {
         Ok(view) => (
             StatusCode::OK,
@@ -44,8 +49,12 @@ pub(super) async fn save_channel_handler(
 
 pub(super) async fn delete_channel_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     match st.channels.delete_channel(&id).await {
         Ok(deleted) => (
             StatusCode::OK,
@@ -60,8 +69,12 @@ pub(super) async fn delete_channel_handler(
 
 pub(super) async fn start_channel_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     match st.channels.start_channel(st.clone(), &id).await {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))),
         Err(err) => (
@@ -73,8 +86,12 @@ pub(super) async fn start_channel_handler(
 
 pub(super) async fn stop_channel_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     match st.channels.stop_channel(&id).await {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))),
         Err(err) => (

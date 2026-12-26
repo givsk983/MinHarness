@@ -1,10 +1,10 @@
 use super::router::{
     route_inbound_callback, route_inbound_message, InboundCallback, InboundMessage,
 };
-use super::ws_client::{
-    build_multipart_image_body, split_text_chunks, ChannelTransport, HttpReq,
+use super::ws_client::{build_multipart_image_body, split_text_chunks, ChannelTransport, HttpReq};
+use super::{
+    ApprovalPrompt, ChannelAdapter, ChannelConfig, ChannelKind, ChannelTestReport, OutboundPhoto,
 };
-use super::{ApprovalPrompt, ChannelAdapter, ChannelConfig, ChannelKind, ChannelTestReport, OutboundPhoto};
 use crate::web::WebState;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -170,7 +170,8 @@ fn decode_header(buf: &[u8]) -> Result<Pbbp2Header> {
                 h.key = String::from_utf8_lossy(read_length_delimited(buf, &mut pos)?).into_owned()
             }
             (2, 2) => {
-                h.value = String::from_utf8_lossy(read_length_delimited(buf, &mut pos)?).into_owned()
+                h.value =
+                    String::from_utf8_lossy(read_length_delimited(buf, &mut pos)?).into_owned()
             }
             _ => skip_unknown_field(buf, &mut pos, wt)?,
         }
@@ -190,7 +191,9 @@ pub fn decode_pbbp2_frame(buf: &[u8]) -> Result<Pbbp2Frame> {
             (2, 0) => frame.log_id = decode_varint(buf, &mut pos)?,
             (3, 0) => frame.service = decode_varint(buf, &mut pos)? as i32,
             (4, 0) => frame.method = decode_varint(buf, &mut pos)? as i32,
-            (5, 2) => frame.headers.push(decode_header(read_length_delimited(buf, &mut pos)?)?),
+            (5, 2) => frame
+                .headers
+                .push(decode_header(read_length_delimited(buf, &mut pos)?)?),
             (6, 2) => {
                 frame.payload_encoding =
                     String::from_utf8_lossy(read_length_delimited(buf, &mut pos)?).into_owned()
@@ -342,7 +345,11 @@ impl FeishuAdapter {
                 .get("msg")
                 .and_then(Value::as_str)
                 .unwrap_or("token request rejected");
-            return Err(anyhow!("Feishu auth failed (HTTP {}): {}", resp.status, msg));
+            return Err(anyhow!(
+                "Feishu auth failed (HTTP {}): {}",
+                resp.status,
+                msg
+            ));
         }
         let tok = val
             .get("tenant_access_token")
@@ -481,7 +488,8 @@ impl ChannelAdapter for FeishuAdapter {
     }
 
     async fn test_connection(&self) -> ChannelTestReport {
-        if self.cfg.feishu_app_id.trim().is_empty() || self.cfg.feishu_app_secret.trim().is_empty() {
+        if self.cfg.feishu_app_id.trim().is_empty() || self.cfg.feishu_app_secret.trim().is_empty()
+        {
             return ChannelTestReport {
                 ok: false,
                 channel_id: self.cfg.id.clone(),
@@ -528,7 +536,12 @@ impl ChannelAdapter for FeishuAdapter {
         let image_key = self.upload_image(&photo).await?;
         self.send_im_message(chat_id, "image", json!({ "image_key": image_key }))
             .await?;
-        if let Some(cap) = photo.caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(cap) = photo
+            .caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let _ = self.send_text(chat_id, cap).await;
         }
         Ok(())
@@ -815,7 +828,10 @@ impl FeishuAdapter {
     }
 }
 
-pub fn parse_feishu_event_message(channel_id: &str, val: &Value) -> Option<(String, InboundMessage)> {
+pub fn parse_feishu_event_message(
+    channel_id: &str,
+    val: &Value,
+) -> Option<(String, InboundMessage)> {
     let event_type = val
         .pointer("/header/event_type")
         .and_then(Value::as_str)
@@ -868,7 +884,10 @@ pub fn parse_feishu_event_message(channel_id: &str, val: &Value) -> Option<(Stri
         .and_then(Value::as_str)
         .unwrap_or("");
     let content_json: Value = serde_json::from_str(content_raw).ok()?;
-    let raw_text = content_json.get("text").and_then(Value::as_str).unwrap_or("");
+    let raw_text = content_json
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let text = strip_feishu_mentions(raw_text);
     if text.is_empty() {
         return None;
@@ -926,10 +945,7 @@ pub fn parse_feishu_card_callback(channel_id: &str, val: &Value) -> Option<Inbou
         channel_id: channel_id.to_string(),
         chat_id,
         user_id,
-        callback_id: val
-            .get("token")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        callback_id: val.get("token").and_then(Value::as_str).map(str::to_string),
         request_id,
         approved,
         allow_session_scope,
@@ -943,10 +959,7 @@ pub fn strip_feishu_mentions(raw: &str) -> String {
     while let Some(idx) = rest.find("@_user_") {
         out.push_str(&rest[..idx]);
         let after = &rest[idx + 7..];
-        let digits = after
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
+        let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits > 0 {
             rest = after[digits..].trim_start_matches(' ');
         } else {

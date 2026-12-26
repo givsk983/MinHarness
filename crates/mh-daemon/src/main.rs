@@ -1,5 +1,6 @@
 mod channels;
 mod config;
+mod local_llm;
 mod mcp;
 mod scheduler_runner;
 mod web;
@@ -138,6 +139,21 @@ enum Commands {
         /// Path to a 0600 file containing the shared auth bearer token (recommended on Android)
         #[arg(long)]
         auth_token_file: Option<PathBuf>,
+        /// Enable optional tokio-rustls HTTPS/WSS listener
+        #[arg(long)]
+        tls: bool,
+        /// Path to PEM certificate chain (used when --tls or tls_enabled=true)
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        /// Path to PEM private key (used when --tls or tls_enabled=true)
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+        /// Auto-generate offline P-256 self-signed cert when cert/key paths are omitted
+        #[arg(long)]
+        tls_self_signed: bool,
+        /// Legacy compatibility: allow master auth_token in URL ?token= query strings
+        #[arg(long)]
+        allow_legacy_query_token: bool,
     },
     /// List recorded trajectory sessions, fork checkpoints, or compact history
     Sessions {
@@ -149,6 +165,76 @@ enum Commands {
     },
     /// Audit / evaluate metrics for a recorded trajectory session
     Eval { session_id: String },
+    /// Show aggregated personal cost, token, cache hit, and efficiency analytics
+    Analytics {
+        /// Time window: today | 7d | 30d | all
+        #[arg(long, default_value = "30d")]
+        range: String,
+        /// Output raw JSON report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage external local inference engine (llama-server) and .gguf model directory
+    LocalLlm {
+        #[command(subcommand)]
+        action: LocalLlmCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum LocalLlmCommands {
+    /// Show external local engine status, binary detection, and loopback endpoint
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List validated .gguf models in the configured local models directory
+    Models {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Probe the configured loopback OpenAI-compatible /models endpoint
+    Probe {
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start external llama-server directly (no shell interpolation, loopback by default)
+    Start {
+        /// Model filename or relative .gguf path inside models_dir
+        #[arg(long)]
+        model: Option<String>,
+        /// Override external llama-server binary path
+        #[arg(long)]
+        bin: Option<PathBuf>,
+        /// Override .gguf models directory
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+        /// Override bind host (default 127.0.0.1)
+        #[arg(long)]
+        host: Option<String>,
+        /// Override TCP port (1024..=65535)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Override context size
+        #[arg(long)]
+        ctx_size: Option<u32>,
+        /// Override CPU thread count
+        #[arg(long)]
+        threads: Option<u32>,
+        /// Override GPU offloaded layers
+        #[arg(long)]
+        gpu_layers: Option<u32>,
+        /// Explicitly allow binding to a non-loopback address
+        #[arg(long)]
+        allow_non_loopback: bool,
+        /// Optional seconds to wait for /models health probe after launch
+        #[arg(long, default_value_t = 0)]
+        wait_secs: u64,
+    },
+    /// Stop the managed local inference engine gracefully
+    Stop,
 }
 
 #[derive(Subcommand)]
@@ -294,6 +380,16 @@ enum SkillCommands {
     },
     /// Delete a skill
     Delete { skill_id: String },
+    /// Show the crystallized deterministic macro for a skill
+    Macro { skill_id: String },
+    /// Crystallize a deterministic macro from a recorded trajectory session
+    Crystallize {
+        skill_id: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        allow_early: bool,
+    },
 }
 
 fn resolve_or_create_auth_token(token_file: Option<&Path>, cfg: &AppConfig) -> Result<String> {
@@ -306,7 +402,11 @@ fn resolve_or_create_auth_token(token_file: Option<&Path>, cfg: &AppConfig) -> R
         }
     }
     if !cfg.server.auth_token.trim().is_empty() {
-        return Ok(cfg.server.auth_token.trim().to_string());
+        let trimmed = cfg.server.auth_token.trim();
+        if trimmed.len() < 16 {
+            anyhow::bail!("configured server.auth_token must be at least 16 characters long");
+        }
+        return Ok(trimmed.to_string());
     }
 
     let fallback_path = Path::new(&cfg.agent.data_dir).join(".auth_token");
@@ -569,7 +669,11 @@ async fn main() -> Result<()> {
             } => {
                 let model = build_provider(cfg.to_model_config())?;
                 let cultivated = if let Some(sid) = from_session {
-                    println!("Cultivating skill from trajectory '{}' using {}...", sid, model.model_name());
+                    println!(
+                        "Cultivating skill from trajectory '{}' using {}...",
+                        sid,
+                        model.model_name()
+                    );
                     SkillCultivator::cultivate_from_session(
                         model,
                         &store,
@@ -581,7 +685,10 @@ async fn main() -> Result<()> {
                     )
                     .await?
                 } else if let Some(g) = goal {
-                    println!("Cultivating skill from goal using {}...", model.model_name());
+                    println!(
+                        "Cultivating skill from goal using {}...",
+                        model.model_name()
+                    );
                     SkillCultivator::cultivate_from_goal(
                         model,
                         &skills,
@@ -605,7 +712,11 @@ async fn main() -> Result<()> {
             SkillCommands::Toggle { skill_id, state } => {
                 let enabled = state == "on";
                 let s = skills.set_enabled(&skill_id, enabled).await?;
-                println!("Skill '{}' is now {}", s.meta.id, if enabled { "ENABLED" } else { "DISABLED" });
+                println!(
+                    "Skill '{}' is now {}",
+                    s.meta.id,
+                    if enabled { "ENABLED" } else { "DISABLED" }
+                );
             }
             SkillCommands::Delete { skill_id } => {
                 let deleted = skills.delete_skill(&skill_id).await?;
@@ -616,6 +727,31 @@ async fn main() -> Result<()> {
                     } else {
                         format!("Skill '{}' not found", skill_id)
                     }
+                );
+            }
+            SkillCommands::Macro { skill_id } => match skills.get_macro(&skill_id).await? {
+                Some(m) => println!("{}", serde_json::to_string_pretty(&m)?),
+                None => println!("Skill '{}' has no crystallized macro yet.", skill_id),
+            },
+            SkillCommands::Crystallize {
+                skill_id,
+                session,
+                allow_early,
+            } => {
+                let m = skills
+                    .crystallize_macro_from_session(
+                        &skill_id,
+                        &store,
+                        session.as_deref(),
+                        allow_early,
+                    )
+                    .await?;
+                println!(
+                    "Crystallized macro m{} for '{}' ({} steps, auto_complete={})",
+                    m.version,
+                    skill_id,
+                    m.steps.len(),
+                    m.auto_complete
                 );
             }
         },
@@ -857,12 +993,15 @@ async fn main() -> Result<()> {
                         );
                     }
                     SessionCommands::Compact { session_id } => {
-                        let model_opt = if cfg.active_provider().is_some_and(|p| p.has_credentials()) {
-                            build_provider(cfg.to_model_config()).ok()
-                        } else {
-                            None
-                        };
-                        match compact_session_state(&store, model_opt.as_deref(), &session_id).await? {
+                        let model_opt =
+                            if cfg.active_provider().is_some_and(|p| p.has_credentials()) {
+                                build_provider(cfg.to_model_config()).ok()
+                            } else {
+                                None
+                            };
+                        match compact_session_state(&store, model_opt.as_deref(), &session_id)
+                            .await?
+                        {
                             Some(outcome) => {
                                 println!(
                                     "Compacted session {} ({}, id={}, compacted={} messages, saved {} chars)",
@@ -920,6 +1059,129 @@ async fn main() -> Result<()> {
         Commands::Eval { session_id } => {
             let audit = store.audit_session(&session_id).await?;
             println!("{}", serde_json::to_string_pretty(&audit)?);
+        }
+        Commands::Analytics { range, json } => {
+            let window = mh_core::AnalyticsWindow::parse(Some(&range));
+            let pricing = mh_core::PricingStore::new(store.root_dir().join("pricing.json")).load();
+            let sched_store =
+                mh_scheduler::SchedulerStore::new(store.root_dir().join("scheduler.db"));
+            let sched_runs: Vec<mh_core::SchedulerUsageInput> = sched_store
+                .list_runs(None, 500)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| mh_core::SchedulerUsageInput {
+                    session_id: r.session_id,
+                    trigger_source: r.trigger_source,
+                    status: r.status,
+                    started_at: r.started_at,
+                    tokens_used: r.tokens_used,
+                })
+                .collect();
+            let tz_mins = chrono::Local::now().offset().local_minus_utc() / 60;
+            let report = mh_core::compute_analytics_report(
+                &store,
+                &pricing,
+                window,
+                Some(tz_mins),
+                &sched_runs,
+                chrono::Utc::now(),
+            )
+            .await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "report": report,
+                        "pricing": pricing,
+                    }))?
+                );
+            } else {
+                let is_cny = pricing.currency.eq_ignore_ascii_case("CNY");
+                let fx = if is_cny { pricing.usd_to_cny } else { 1.0 };
+                let sym = if is_cny { "¥" } else { "$" };
+                let o = &report.overview;
+                println!("=== MinHarness Cost & Efficiency ({}) ===", report.window);
+                println!(
+                    "Cost: {}{:.4}  |  Cache Saved: {}{:.4}  |  MTD: {}{:.4}",
+                    sym,
+                    o.estimated_cost_usd * fx,
+                    sym,
+                    o.cache_saved_usd * fx,
+                    sym,
+                    o.month_to_date_cost_usd * fx
+                );
+                println!(
+                    "Sessions: {} ({:.1}% completed, {} zero-observe)  |  Steps: {}  |  Calls: {}",
+                    o.total_sessions,
+                    o.completion_percent,
+                    o.zero_observe_sessions,
+                    o.total_steps,
+                    o.total_model_calls
+                );
+                println!(
+                    "Tokens: {} (prompt {}, cache_hit {} / {:.1}%, completion {})",
+                    o.total_tokens,
+                    o.total_prompt_tokens,
+                    o.total_cache_hit_tokens,
+                    o.cache_hit_percent,
+                    o.total_completion_tokens
+                );
+                println!(
+                    "Latency: avg {}ms / p95 {}ms  |  Actions: {}/{} ({:.1}% ok)  |  Obs: {} (avg {}ms)",
+                    o.avg_model_latency_ms,
+                    o.p95_model_latency_ms,
+                    o.actions_ok,
+                    o.actions_total,
+                    o.action_success_percent,
+                    o.observations,
+                    o.avg_capture_ms
+                );
+                if !report.by_role.is_empty() {
+                    println!("\n-- By Role --");
+                    for r in &report.by_role {
+                        println!(
+                            "  {:10} | calls {:4} ({:5.1}%) | avg {:5}ms | tokens {:8} | {}{:.4}",
+                            r.role,
+                            r.model_calls,
+                            r.call_share_percent,
+                            r.avg_latency_ms,
+                            r.total_tokens,
+                            sym,
+                            r.estimated_cost_usd * fx
+                        );
+                    }
+                }
+                if !report.by_model.is_empty() {
+                    println!("\n-- By Model --");
+                    for m in &report.by_model {
+                        println!(
+                            "  {:24} | {:10} | calls {:4} | cache {:5.1}% | avg {:5}ms | {}{:.4}",
+                            m.model,
+                            m.rate_source,
+                            m.model_calls,
+                            m.cache_hit_percent,
+                            m.avg_latency_ms,
+                            sym,
+                            m.estimated_cost_usd * fx
+                        );
+                    }
+                }
+                if !report.top_sessions.is_empty() {
+                    println!("\n-- Top Sessions --");
+                    for s in report.top_sessions.iter().take(5) {
+                        println!(
+                            "  {} | {}{:.4} | {:8} tok | {:>12} | {}",
+                            s.session_id,
+                            sym,
+                            s.estimated_cost_usd * fx,
+                            s.total_tokens,
+                            s.status,
+                            s.task
+                        );
+                    }
+                }
+            }
         }
         Commands::Run {
             task,
@@ -1092,13 +1354,14 @@ async fn main() -> Result<()> {
                                     step, tc.function.name, tc.function.arguments
                                 );
                             }
-                            let role_tag = match (model_role, model.as_deref().filter(|s| !s.is_empty())) {
-                                (Some(r), Some(m)) if r != mh_core::ModelRole::Primary => {
-                                    format!(" [{}:{}]", r.as_str(), m)
-                                }
-                                (_, Some(m)) => format!(" [{}]", m),
-                                _ => String::new(),
-                            };
+                            let role_tag =
+                                match (model_role, model.as_deref().filter(|s| !s.is_empty())) {
+                                    (Some(r), Some(m)) if r != mh_core::ModelRole::Primary => {
+                                        format!(" [{}:{}]", r.as_str(), m)
+                                    }
+                                    (_, Some(m)) => format!(" [{}]", m),
+                                    _ => String::new(),
+                                };
                             println!(
                                 "[Step {}] Model{} {}ms | tokens: prompt={} (cache_hit={}), completion={}",
                                 step,
@@ -1140,7 +1403,10 @@ async fn main() -> Result<()> {
                             let has_scope = scope_key.is_some();
                             tokio::task::spawn_blocking(move || {
                                 if !options_owned.is_empty() {
-                                    print!("Pick option [1-{}] or reply text [N]: ", options_owned.len());
+                                    print!(
+                                        "Pick option [1-{}] or reply text [N]: ",
+                                        options_owned.len()
+                                    );
                                 } else if has_scope {
                                     print!(
                                         "Approve? [y / a(allow same category this session) / N] (optional note after space): "
@@ -1153,7 +1419,9 @@ async fn main() -> Result<()> {
                                 let _ = io::stdin().read_line(&mut line);
                                 let trimmed = line.trim();
                                 let lower = trimmed.to_ascii_lowercase();
-                                let (approved, allow_session_scope, note) = if !options_owned.is_empty() {
+                                let (approved, allow_session_scope, note) = if !options_owned
+                                    .is_empty()
+                                {
                                     let first_tok = trimmed.split_whitespace().next().unwrap_or("");
                                     if let Ok(idx) = first_tok.parse::<usize>() {
                                         if idx >= 1 && idx <= options_owned.len() {
@@ -1168,10 +1436,7 @@ async fn main() -> Result<()> {
                                         } else {
                                             (false, false, None)
                                         }
-                                    } else if !trimmed.is_empty()
-                                        && lower != "n"
-                                        && lower != "no"
-                                    {
+                                    } else if !trimmed.is_empty() && lower != "n" && lower != "no" {
                                         (true, false, Some(trimmed.to_string()))
                                     } else {
                                         (false, false, None)
@@ -1228,7 +1493,10 @@ async fn main() -> Result<()> {
                             } else {
                                 format!(" -> {}", output_preview.trim())
                             };
-                            println!("[Job {}] {} '{}' {:?}{}", job_id, kind, label, status, preview);
+                            println!(
+                                "[Job {}] {} '{}' {:?}{}",
+                                job_id, kind, label, status, preview
+                            );
                         }
                         HarnessEvent::SubagentEvent {
                             step,
@@ -1308,21 +1576,13 @@ async fn main() -> Result<()> {
                 }
             });
 
-            let runner = AgentRunner::new(
-                agent_cfg,
-                device,
-                model,
-                policy,
-                store,
-                approvals,
-                tx,
-            )
-            .with_skills(skills)
-            .with_memory(memory_store)
-            .with_jobs(jobs)
-            .with_mcp_clients(mcp_clients)
-            .with_ssh_hosts(ssh_hosts)
-            .with_model_factory(model_factory);
+            let runner = AgentRunner::new(agent_cfg, device, model, policy, store, approvals, tx)
+                .with_skills(skills)
+                .with_memory(memory_store)
+                .with_jobs(jobs)
+                .with_mcp_clients(mcp_clients)
+                .with_ssh_hosts(ssh_hosts)
+                .with_model_factory(model_factory);
             let res = runner
                 .run_with_options(
                     &task,
@@ -1356,43 +1616,297 @@ async fn main() -> Result<()> {
                 .await?;
             println!("{}", report);
         }
+        Commands::LocalLlm { action } => {
+            let mgr = local_llm::LocalLlmManager::new(store.root_dir());
+            let cache = mh_core::LocalHealthCache::new();
+            let fb = cfg.to_local_fallback_config();
+            match action {
+                LocalLlmCommands::Status { json } => {
+                    let st = mgr
+                        .status(&cfg.local_llm, store.root_dir(), &fb, &cache, false)
+                        .await;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&st)?);
+                    } else {
+                        println!(
+                            "Status: {} | PID: {} | Endpoint: {} | Model: {}",
+                            if st.running { "RUNNING" } else { "STOPPED" },
+                            st.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+                            st.endpoint_url,
+                            st.active_model
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    let s = st.config.selected_model.as_str();
+                                    (!s.is_empty()).then_some(s)
+                                })
+                                .unwrap_or("-")
+                        );
+                        println!(
+                            "Binary: {} ({})",
+                            if st.binary_path.is_empty() {
+                                "(not found)"
+                            } else {
+                                &st.binary_path
+                            },
+                            if st.binary_detected {
+                                "READY"
+                            } else {
+                                "MISSING"
+                            }
+                        );
+                        if let Some(ref e) = st.binary_error {
+                            println!("Binary Note: {}", e);
+                        }
+                        println!(
+                            "Models Dir: {} ({} .gguf files)",
+                            st.models_dir, st.models_count
+                        );
+                        if let Some(ref e) = st.last_error {
+                            println!("Last Error: {}", e);
+                        }
+                    }
+                }
+                LocalLlmCommands::Models { json } => {
+                    let scan = mgr.list_models(&cfg.local_llm, store.root_dir()).await;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&scan)?);
+                    } else {
+                        println!(
+                            "Models Dir: {} (exists={}, skipped_invalid={})",
+                            scan.models_dir, scan.exists, scan.skipped_invalid
+                        );
+                        if scan.models.is_empty() {
+                            println!("  (no valid .gguf models found)");
+                        } else {
+                            for m in scan.models {
+                                println!(
+                                    "  {} {:36} | {:8.1} MiB | magic={}",
+                                    if m.active { "*" } else { " " },
+                                    m.relative_path,
+                                    m.size_bytes as f64 / (1024.0 * 1024.0),
+                                    if m.gguf_magic_ok { "GGUF" } else { "INVALID" }
+                                );
+                            }
+                        }
+                    }
+                }
+                LocalLlmCommands::Probe { force, json } => {
+                    let health = mgr.probe(&cfg.local_llm, &fb, &cache, force).await;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&health)?);
+                    } else {
+                        println!(
+                            "Endpoint: {} | Healthy: {} | Latency: {}ms | Models: {}",
+                            health.endpoint_url,
+                            health.healthy,
+                            health.latency_ms,
+                            if health.models.is_empty() {
+                                "-".to_string()
+                            } else {
+                                health.models.join(", ")
+                            }
+                        );
+                        if let Some(ref err) = health.error {
+                            println!("Error: {}", err);
+                        }
+                    }
+                }
+                LocalLlmCommands::Start {
+                    model,
+                    bin,
+                    models_dir,
+                    host,
+                    port,
+                    ctx_size,
+                    threads,
+                    gpu_layers,
+                    allow_non_loopback,
+                    wait_secs,
+                } => {
+                    let mut run_cfg = cfg.local_llm.clone();
+                    if let Some(b) = bin {
+                        run_cfg.binary_path = b.display().to_string();
+                    }
+                    if let Some(d) = models_dir {
+                        run_cfg.models_dir = d.display().to_string();
+                    }
+                    if let Some(h) = host {
+                        run_cfg.host = h;
+                    }
+                    if let Some(p) = port {
+                        run_cfg.port = p;
+                    }
+                    if let Some(c) = ctx_size {
+                        run_cfg.ctx_size = c;
+                    }
+                    if let Some(t) = threads {
+                        run_cfg.threads = t;
+                    }
+                    if let Some(g) = gpu_layers {
+                        run_cfg.gpu_layers = g;
+                    }
+                    if allow_non_loopback {
+                        run_cfg.allow_non_loopback = true;
+                    }
+                    let st = mgr
+                        .start(&run_cfg, store.root_dir(), model.as_deref(), true)
+                        .await?;
+                    println!(
+                        "Started local LLM engine (pid={}) -> {} (model={})",
+                        st.pid.unwrap_or(0),
+                        st.endpoint_url,
+                        st.active_model.as_deref().unwrap_or("-")
+                    );
+                    if wait_secs > 0 {
+                        let deadline = tokio::time::Instant::now()
+                            + std::time::Duration::from_secs(wait_secs.min(60));
+                        let mut ok = false;
+                        while tokio::time::Instant::now() < deadline {
+                            let h = mgr.probe(&run_cfg, &fb, &cache, true).await;
+                            if h.healthy {
+                                println!(
+                                    "Health probe OK ({}ms, models={})",
+                                    h.latency_ms,
+                                    h.models.join(", ")
+                                );
+                                ok = true;
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        }
+                        if !ok {
+                            println!("Health probe did not report ready within {}s", wait_secs);
+                        }
+                    }
+                }
+                LocalLlmCommands::Stop => {
+                    let (stopped, pid, code) = mgr.stop().await?;
+                    if stopped {
+                        println!(
+                            "Stopped local LLM engine (pid={:?}, exit_code={:?})",
+                            pid, code
+                        );
+                    } else {
+                        println!("Local LLM engine is not running.");
+                    }
+                }
+            }
+        }
         Commands::Serve {
             bind,
             port,
             auth_token_file,
+            tls,
+            tls_cert,
+            tls_key,
+            tls_self_signed,
+            allow_legacy_query_token,
         } => {
-            let bind_str = config::validate_server_bind(
-                bind.as_deref(),
-                port,
-                &cfg.server.bind,
-            )?;
+            let bind_str = config::validate_server_bind(bind.as_deref(), port, &cfg.server.bind)?;
             let addr: SocketAddr = bind_str
                 .parse()
                 .with_context(|| format!("invalid bind address '{}'", bind_str))?;
             cfg.server.bind = addr.to_string();
+            if tls {
+                cfg.server.tls_enabled = true;
+            }
+            if let Some(p) = tls_cert {
+                cfg.server.tls_cert_path = p.display().to_string();
+            }
+            if let Some(p) = tls_key {
+                cfg.server.tls_key_path = p.display().to_string();
+            }
+            if tls_self_signed {
+                cfg.server.tls_self_signed = true;
+            }
+            if allow_legacy_query_token {
+                cfg.server.allow_legacy_query_token = true;
+            }
+
+            let tls_runtime = if cfg.server.tls_enabled {
+                let rt = web::tls::load_or_generate_tls(&cfg.server, store.root_dir(), addr.ip())
+                    .context("TLS initialization failed (refusing insecure HTTP fallback)")?;
+                Some(rt)
+            } else {
+                None
+            };
 
             let auth_token = resolve_or_create_auth_token(auth_token_file.as_deref(), &cfg)?;
-            let state = web::WebState::new(cfg, cfg_path, auth_token.clone(), device, store, skills);
+            let state = web::WebState::new(cfg, cfg_path, auth_token, device, store, skills);
+            if let Some(ref rt) = tls_runtime {
+                state
+                    .set_tls_metadata(rt.fingerprint_sha256.clone(), rt.expires_at.clone())
+                    .await;
+            }
             let sched_cancel = CancellationToken::new();
             scheduler_runner::spawn_scheduler_loops(state.clone(), sched_cancel.clone());
             state
                 .channels
                 .start_all(state.clone(), sched_cancel.clone())
                 .await;
-            let app = web::router(state);
+            let app = web::router(state.clone());
 
-            info!("MinHarness Web UI listening on http://{}", addr);
-            println!(
-                "MinHarness Web UI ready -> http://{}/?token={}",
-                addr, auth_token
+            let scheme = if tls_runtime.is_some() {
+                "https"
+            } else {
+                "http"
+            };
+            let display_host = if addr.ip().is_unspecified() {
+                if addr.is_ipv6() {
+                    format!("[::1]:{}", addr.port())
+                } else {
+                    format!("127.0.0.1:{}", addr.port())
+                }
+            } else {
+                addr.to_string()
+            };
+            info!(
+                scheme = %scheme,
+                addr = %addr,
+                tls = tls_runtime.is_some(),
+                "MinHarness Web UI listening on {}://{}",
+                scheme,
+                addr
             );
+            println!("MinHarness Web UI ready -> {}://{}/", scheme, display_host);
+            if let Some(ref rt) = tls_runtime {
+                println!(
+                    "TLS cert ({}): {} [SHA-256 {}]",
+                    if rt.self_signed {
+                        "self-signed"
+                    } else {
+                        "custom PEM"
+                    },
+                    rt.cert_path.display(),
+                    rt.fingerprint_sha256
+                );
+            }
+            if let Ok(startup_pair) = state.pairing.create_code(
+                300,
+                web::pairing::DEFAULT_SESSION_TTL_SECS,
+                Some("Startup CLI"),
+            ) {
+                println!(
+                    "One-time pairing code (expires in {}s): {}",
+                    startup_pair.ttl_secs, startup_pair.code
+                );
+                println!(
+                    "Quick pair link (fragment stays client-side): {}://{}/#pair={}",
+                    scheme, display_host, startup_pair.code
+                );
+            }
 
             let listener = tokio::net::TcpListener::bind(addr)
                 .await
                 .with_context(|| format!("failed to bind {}", addr))?;
-            if let Err(err) = axum::serve(listener, app).await {
+            let serve_res = match tls_runtime {
+                Some(rt) => web::tls::serve_https(listener, app, rt).await,
+                None => web::tls::serve_http(listener, app).await,
+            };
+            if let Err(err) = serve_res {
                 error!(error = %err, "web server exited with error");
-                return Err(err.into());
+                return Err(err);
             }
         }
     }

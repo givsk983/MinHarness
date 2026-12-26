@@ -628,7 +628,7 @@ final class AssistantTurnView {
         }
 
         approvalText.setText("第 " + step + " 步：" + pendingFullReason);
-        String detail = MainActivity.formatApprovalActionPreview(actionObj);
+        String detail = ChatActionFormatter.formatApprovalActionPreview(actionObj);
         pendingFullActionDetail = detail;
         if (!detail.isEmpty()) {
             approvalActionDetail.setText(detail);

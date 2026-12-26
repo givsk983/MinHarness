@@ -59,6 +59,10 @@ impl Receiver {
         }
     }
 
+    pub(super) fn has_pending(&self) -> bool {
+        self.len() > 0
+    }
+
     pub fn close(&mut self) {
         match self {
             Self::Plain(rx) => rx.close(),

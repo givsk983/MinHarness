@@ -1,6 +1,7 @@
+use super::pairing::AuthPrincipal;
 use super::state::WebState;
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::{header, HeaderName, HeaderValue, StatusCode},
     response::IntoResponse,
     Json,
@@ -27,7 +28,9 @@ pub(super) async fn dev_status_handler(State(st): State<Arc<WebState>>) -> impl 
         Ok(val) => (StatusCode::OK, Json(val)),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "ok": false, "ready": false, "xposed_ready": false, "error": err.to_string() })),
+            Json(
+                serde_json::json!({ "ok": false, "ready": false, "xposed_ready": false, "error": err.to_string() }),
+            ),
         ),
     }
 }
@@ -268,8 +271,12 @@ fn default_true_bool() -> bool {
 
 pub(super) async fn kvm_gadget_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Json(req): Json<KvmGadgetReq>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     match st
         .device
         .kvm_control_gadget(
@@ -306,8 +313,12 @@ pub(super) struct KvmIsoReq {
 
 pub(super) async fn kvm_iso_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Json(req): Json<KvmIsoReq>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     match st
         .device
         .kvm_control_iso(
@@ -352,8 +363,12 @@ pub(super) struct KvmHidReq {
 
 pub(super) async fn kvm_hid_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Json(req): Json<KvmHidReq>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     let action = match req.kind.trim().to_ascii_lowercase().as_str() {
         "key" => GuiAction::KvmHidKey {
             keys: req.keys.unwrap_or_default(),
@@ -380,7 +395,9 @@ pub(super) async fn kvm_hid_handler(
         other => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "ok": false, "error": format!("unknown hid kind '{}'", other) })),
+                Json(
+                    serde_json::json!({ "ok": false, "error": format!("unknown hid kind '{}'", other) }),
+                ),
             );
         }
     };
@@ -500,8 +517,12 @@ pub(super) struct PilotRulesReq {
 
 pub(super) async fn pilot_manage_rules_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Json(req): Json<PilotRulesReq>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     match st
         .device
         .pilot_rules_manage(
@@ -533,8 +554,12 @@ pub(super) struct PilotScriptsManageReq {
 
 pub(super) async fn pilot_manage_scripts_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Json(req): Json<PilotScriptsManageReq>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     match st
         .device
         .pilot_scripts_manage(
@@ -562,8 +587,12 @@ pub(super) struct PilotCleanupReq {
 
 pub(super) async fn pilot_cleanup_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Json(req): Json<PilotCleanupReq>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     match st
         .device
         .pilot_cleanup_package(&req.package_name, req.force_stop)
@@ -589,8 +618,12 @@ pub(super) struct PilotScriptReq {
 
 pub(super) async fn pilot_deploy_script_handler(
     State(st): State<Arc<WebState>>,
+    principal: Option<Extension<AuthPrincipal>>,
     Json(req): Json<PilotScriptReq>,
 ) -> impl IntoResponse {
+    if let Err(resp) = super::require_master(principal.as_ref().map(|e| &e.0)) {
+        return resp;
+    }
     match st
         .device
         .pilot_deploy_script(

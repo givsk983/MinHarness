@@ -464,33 +464,58 @@ impl AgentRunner {
                                         .unwrap_or_default(),
                                     )
                                 } else {
-                                    match run_llm_memory_consolidation(
-                                        self.model.as_ref(),
-                                        mem_store,
-                                        &candidates,
-                                        session_id,
-                                        *dry_run,
-                                    )
-                                    .await
-                                    {
-                                        Ok(cons) => (
-                                            true,
-                                            serde_json::to_string_pretty(&serde_json::json!({
-                                                "mode": "llm",
-                                                "dry_run": dry_run,
-                                                "maintenance": maint,
-                                                "consolidation": cons
-                                            }))
-                                            .unwrap_or_default(),
-                                        ),
-                                        Err(err) => (
-                                            false,
-                                            format!(
-                                                "Local maintenance ok ({}), but LLM consolidation failed: {}",
-                                                serde_json::to_string(&maint).unwrap_or_default(),
-                                                err
-                                            ),
-                                        ),
+                                    let force_local = self.cfg.local_fallback.offline_only
+                                        || ctx.offline_only
+                                        || self.cfg.local_fallback.privacy_force_local
+                                        || ctx.privacy_force_local;
+                                    let cons_model: std::result::Result<
+                                        std::sync::Arc<dyn ModelProvider>,
+                                        String,
+                                    > = if force_local && !self.model.is_local_endpoint() {
+                                        self.resolve_verified_local_fallback(false)
+                                            .await
+                                            .map(|(p, _)| p)
+                                            .map_err(|e| {
+                                                format!(
+                                                    "LLM consolidation blocked by offline_only / privacy_force_local: {}",
+                                                    e
+                                                )
+                                            })
+                                    } else {
+                                        Ok(self.model.clone())
+                                    };
+                                    match cons_model {
+                                        Err(block_msg) => (false, block_msg),
+                                        Ok(model_for_cons) => {
+                                            match run_llm_memory_consolidation(
+                                                model_for_cons.as_ref(),
+                                                mem_store,
+                                                &candidates,
+                                                session_id,
+                                                *dry_run,
+                                            )
+                                            .await
+                                            {
+                                                Ok(cons) => (
+                                                    true,
+                                                    serde_json::to_string_pretty(&serde_json::json!({
+                                                        "mode": "llm",
+                                                        "dry_run": dry_run,
+                                                        "maintenance": maint,
+                                                        "consolidation": cons
+                                                    }))
+                                                    .unwrap_or_default(),
+                                                ),
+                                                Err(err) => (
+                                                    false,
+                                                    format!(
+                                                        "Local maintenance ok ({}), but LLM consolidation failed: {}",
+                                                        serde_json::to_string(&maint).unwrap_or_default(),
+                                                        err
+                                                    ),
+                                                ),
+                                            }
+                                        }
                                     }
                                 }
                             } else {

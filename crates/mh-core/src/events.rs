@@ -158,6 +158,25 @@ pub enum HarnessEvent {
         version: u32,
         action: String, // "created" | "evolved" | "lesson_added"
     },
+    MacroStarted {
+        skill_id: String,
+        skill_name: String,
+        total_steps: usize,
+        auto_complete: bool,
+    },
+    MacroCompleted {
+        skill_id: String,
+        executed_steps: usize,
+        total_steps: usize,
+        auto_completed: bool,
+        duration_ms: u64,
+    },
+    MacroFallback {
+        skill_id: String,
+        failed_step: usize,
+        total_steps: usize,
+        reason: String,
+    },
     TodoUpdated {
         step: u32,
         items: Vec<TodoItem>,

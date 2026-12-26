@@ -14,8 +14,10 @@ use tower::ServiceExt;
 
 struct DummyDevice;
 
-mod scheduler_m4;
 mod client_m6;
+mod local_llm_m2;
+mod scheduler_m4;
+mod security_m5;
 
 #[tokio::test]
 async fn s03_api_logs_and_running_status() {
@@ -48,28 +50,39 @@ async fn s03_api_logs_and_running_status() {
             Request::post("/api/tasks")
                 .header(header::AUTHORIZATION, "Bearer test_token")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"task":"goal sk-S03logkey","virtual_display":true}"#))
+                .body(Body::from(
+                    r#"{"task":"goal sk-S03logkey","virtual_display":true}"#,
+                ))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
-        .await.unwrap().unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     let status = app
         .oneshot(
             Request::get("/api/status")
                 .header(header::AUTHORIZATION, "Bearer test_token")
-                .body(Body::empty()).unwrap(),
-        ).await.unwrap();
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(status.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(status.into_body(), 1 << 20).await.unwrap();
+    let body = axum::body::to_bytes(status.into_body(), 1 << 20)
+        .await
+        .unwrap();
     drop(lock);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while state.running_tasks_count().await > 0 {
             tokio::task::yield_now().await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     drop(_guard);
     let logs = std::fs::read_to_string(log).unwrap();
     let status = std::str::from_utf8(&body).unwrap();
@@ -216,7 +229,12 @@ async fn enforces_bearer_token_and_provider_and_skill_endpoints() {
     // 1. /api/health is public
     let r_health = app
         .clone()
-        .oneshot(Request::builder().uri("/api/health").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/api/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(r_health.status(), StatusCode::OK);
@@ -224,7 +242,12 @@ async fn enforces_bearer_token_and_provider_and_skill_endpoints() {
     // 2. /api/status without token -> 401 Unauthorized
     let r_unauth = app
         .clone()
-        .oneshot(Request::builder().uri("/api/status").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/api/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
@@ -247,7 +270,10 @@ async fn enforces_bearer_token_and_provider_and_skill_endpoints() {
         .unwrap();
     let status_json: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
     assert!(status_json["daemon_pid"].as_u64().unwrap_or(0) > 0);
-    assert!(!status_json["daemon_binary"].as_str().unwrap_or("").is_empty());
+    assert!(!status_json["daemon_binary"]
+        .as_str()
+        .unwrap_or("")
+        .is_empty());
     assert!(status_json.get("last_session_id").is_some());
 
     // 3. /api/providers with Bearer token -> 200 OK
@@ -368,10 +394,7 @@ fn reconcile_upgrades_legacy_presets_while_preserving_custom_models() {
 
     let gemini_p = cfg.providers.iter().find(|p| p.id == "gemini").unwrap();
     assert_eq!(gemini_p.default_model, "my-custom-gemini");
-    assert_eq!(
-        gemini_p.models,
-        vec!["my-custom-gemini", "gemini-2.5-pro"]
-    );
+    assert_eq!(gemini_p.models, vec!["my-custom-gemini", "gemini-2.5-pro"]);
 }
 
 #[tokio::test]
@@ -1332,11 +1355,20 @@ async fn m1_web_concurrency_lanes_steer_scoped_stop_and_config() {
         .await
         .unwrap();
     assert_eq!(r_steer.status(), StatusCode::ACCEPTED);
-    let body = axum::body::to_bytes(r_steer.into_body(), 1024).await.unwrap();
+    let body = axum::body::to_bytes(r_steer.into_body(), 1024)
+        .await
+        .unwrap();
     let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(response["status"], "queued");
     let steer_id = response["steer_id"].as_str().unwrap();
-    assert_eq!(gui_steer_rx.recv().await.as_ref().map(|input| input.text.as_str()), Some("先等一下再确认"));
+    assert_eq!(
+        gui_steer_rx
+            .recv()
+            .await
+            .as_ref()
+            .map(|input| input.text.as_str()),
+        Some("先等一下再确认")
+    );
     let undelivered = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
             let event = steer_events.recv().await.unwrap();
@@ -1344,7 +1376,9 @@ async fn m1_web_concurrency_lanes_steer_scoped_stop_and_config() {
                 break (event.session_id, steer_id);
             }
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(undelivered, ("sess_gui_1".into(), steer_id.into()));
 
     // 5. Status reports running_count=2 and both sessions
@@ -1389,7 +1423,9 @@ async fn m1_web_concurrency_lanes_steer_scoped_stop_and_config() {
         .await
         .unwrap();
     let cs_json: serde_json::Value = serde_json::from_slice(&cs_bytes).unwrap();
-    assert!(cs_json["session_id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(cs_json["session_id"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
 
     assert!(chat_steer_rx.try_recv().is_err());
     let stop_request = |body: &'static str| {
@@ -1415,7 +1451,10 @@ async fn m1_web_concurrency_lanes_steer_scoped_stop_and_config() {
         r#"{"all":true,"all":true}"#,
     ] {
         let response = stop_request(invalid).await.unwrap();
-        assert!(!gui_cancel.is_cancelled() && !chat_cancel.is_cancelled(), "{invalid:?}");
+        assert!(
+            !gui_cancel.is_cancelled() && !chat_cancel.is_cancelled(),
+            "{invalid:?}"
+        );
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
     let stale = stop_request(r#"{"session_id":"expired"}"#).await.unwrap();
@@ -1453,7 +1492,9 @@ async fn m1_web_concurrency_lanes_steer_scoped_stop_and_config() {
         .await
         .unwrap();
     assert_eq!(r_late_steer.status(), StatusCode::GONE);
-    let body = axum::body::to_bytes(r_late_steer.into_body(), 1024).await.unwrap();
+    let body = axum::body::to_bytes(r_late_steer.into_body(), 1024)
+        .await
+        .unwrap();
     let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(response["status"], "undelivered");
     assert!(gui_steer_rx.try_recv().is_err());
@@ -1542,7 +1583,9 @@ async fn m2_observe_endpoint_blocks_privacy_blacklisted_package() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(r.into_body(), 1024 * 64).await.unwrap();
+    let bytes = axum::body::to_bytes(r.into_body(), 1024 * 64)
+        .await
+        .unwrap();
     let j: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(j["privacy_blocked"], true);
     assert!(j["screenshot_b64"].is_null());
@@ -1602,10 +1645,16 @@ async fn m2_config_persists_privacy_and_web_search_without_leaking_key() {
     assert!(!text.contains("tvly-secret-key"));
     let j: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(j["config"]["redact_pii_before_llm"], true);
-    assert_eq!(j["config"]["privacy_blocked_packages"], serde_json::json!(["com.custom.vault"]));
+    assert_eq!(
+        j["config"]["privacy_blocked_packages"],
+        serde_json::json!(["com.custom.vault"])
+    );
     assert_eq!(j["config"]["web_search_provider"], "tavily");
     assert_eq!(j["config"]["has_web_search_api_key"], true);
-    assert_eq!(j["config"]["web_search_endpoint"], "https://search.example.com");
+    assert_eq!(
+        j["config"]["web_search_endpoint"],
+        "https://search.example.com"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -1648,19 +1697,28 @@ async fn m3_tasks_endpoint_accepts_multimodal_attachments() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::ACCEPTED);
-    let bytes = axum::body::to_bytes(r.into_body(), 1024 * 64).await.unwrap();
+    let bytes = axum::body::to_bytes(r.into_body(), 1024 * 64)
+        .await
+        .unwrap();
     let j: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let sid = j["session_id"].as_str().unwrap().to_string();
 
     // Wait briefly for the spawned task to write the attachment before hitting dummy URL
     for _ in 0..20 {
-        if store.session_dir(&sid).join("attachments/0_shot.png").exists() {
+        if store
+            .session_dir(&sid)
+            .join("attachments/0_shot.png")
+            .exists()
+        {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     assert!(
-        store.session_dir(&sid).join("attachments/0_shot.png").exists(),
+        store
+            .session_dir(&sid)
+            .join("attachments/0_shot.png")
+            .exists(),
         "expected attachment saved under session dir"
     );
 
@@ -1717,7 +1775,9 @@ async fn m3_config_persists_vision_model() {
         .await
         .unwrap();
     assert_eq!(r_get.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(r_get.into_body(), 1024 * 64).await.unwrap();
+    let bytes = axum::body::to_bytes(r_get.into_body(), 1024 * 64)
+        .await
+        .unwrap();
     let j: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(j["config"]["vision_model"], "openai:gpt-5.4");
 
@@ -1766,7 +1826,9 @@ async fn m1_config_persists_model_routing_and_som_overlay() {
         .await
         .unwrap();
     assert_eq!(r_get.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(r_get.into_body(), 1024 * 64).await.unwrap();
+    let bytes = axum::body::to_bytes(r_get.into_body(), 1024 * 64)
+        .await
+        .unwrap();
     let j: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(j["config"]["planner_model"], "deepseek:deepseek-v4-pro");
     assert_eq!(j["config"]["executor_model"], "deepseek:deepseek-flash");
@@ -1791,7 +1853,9 @@ async fn m1_config_persists_model_routing_and_som_overlay() {
         .await
         .unwrap();
     assert_eq!(r_obs.status(), StatusCode::OK);
-    let obs_bytes = axum::body::to_bytes(r_obs.into_body(), 1024 * 64).await.unwrap();
+    let obs_bytes = axum::body::to_bytes(r_obs.into_body(), 1024 * 64)
+        .await
+        .unwrap();
     let obs_json: serde_json::Value = serde_json::from_slice(&obs_bytes).unwrap();
     assert_eq!(obs_json["ok"], true);
     assert_eq!(obs_json["som_annotated"], false);
@@ -1813,7 +1877,8 @@ fn m3_start_task_req_parses_observe_mode_and_attachments() {
     let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
     assert_eq!(parsed["observe_mode"], "lazy");
     assert_eq!(parsed["attachments"][0]["name"], "log.txt");
-    let att: mh_core::TaskAttachment = serde_json::from_value(parsed["attachments"][0].clone()).unwrap();
+    let att: mh_core::TaskAttachment =
+        serde_json::from_value(parsed["attachments"][0].clone()).unwrap();
     assert_eq!(att.name, "log.txt");
     assert_eq!(att.text_content.as_deref(), Some("hello"));
 }
@@ -2065,7 +2130,9 @@ async fn m6_config_persists_privacy_and_personal_data_switches() {
         .await
         .unwrap();
     assert_eq!(get_r.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(get_r.into_body(), 1024 * 64).await.unwrap();
+    let bytes = axum::body::to_bytes(get_r.into_body(), 1024 * 64)
+        .await
+        .unwrap();
     let j: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(j["config"]["full_auto_protect_payments"], false);
     assert_eq!(j["config"]["redact_pii_before_llm"], true);
@@ -2098,7 +2165,11 @@ async fn m6_scheduler_routes_require_bearer_auth() {
     for (method, uri, body) in [
         ("GET", "/api/scheduler/jobs", ""),
         ("POST", "/api/scheduler/tick", ""),
-        ("POST", "/api/sentinel/event", r#"{"kind":"battery","level":10,"charging":false}"#),
+        (
+            "POST",
+            "/api/sentinel/event",
+            r#"{"kind":"battery","level":10,"charging":false}"#,
+        ),
     ] {
         let req = Request::builder()
             .method(method)
@@ -2470,9 +2541,14 @@ async fn vdisplay_screenshot_preview_query_params_and_states() {
     assert_eq!(r_frame.headers().get("x-vdisplay-state").unwrap(), "frame");
     assert_eq!(r_frame.headers().get("x-vdisplay-frame-seq").unwrap(), "7");
     assert_eq!(r_frame.headers().get("x-vdisplay-id").unwrap(), "2");
-    assert_eq!(r_frame.headers().get("x-vdisplay-size").unwrap(), "1080x2400");
+    assert_eq!(
+        r_frame.headers().get("x-vdisplay-size").unwrap(),
+        "1080x2400"
+    );
     assert_eq!(*last_opts.read().await, Some((58, 480, None)));
-    let bytes = axum::body::to_bytes(r_frame.into_body(), 1024).await.unwrap();
+    let bytes = axum::body::to_bytes(r_frame.into_body(), 1024)
+        .await
+        .unwrap();
     assert_eq!(bytes.as_ref(), &[0xFF, 0xD8, 0xFF, 0xD9]);
 
     // 2. Unchanged frame on matching since_seq -> 304 Not Modified
@@ -2516,7 +2592,10 @@ async fn vdisplay_screenshot_preview_query_params_and_states() {
         r_wait.headers().get("x-vdisplay-state").unwrap(),
         "waiting_frame"
     );
-    assert_eq!(r_wait.headers().get("x-vdisplay-size").unwrap(), "1080x2400");
+    assert_eq!(
+        r_wait.headers().get("x-vdisplay-size").unwrap(),
+        "1080x2400"
+    );
 
     // 4. Inactive -> 404 with x-vdisplay-state: inactive
     *mode.write().await = MockVDisplayMode::Inactive;
@@ -2531,7 +2610,576 @@ async fn vdisplay_screenshot_preview_query_params_and_states() {
         .await
         .unwrap();
     assert_eq!(r_inact.status(), StatusCode::NOT_FOUND);
-    assert_eq!(r_inact.headers().get("x-vdisplay-state").unwrap(), "inactive");
+    assert_eq!(
+        r_inact.headers().get("x-vdisplay-state").unwrap(),
+        "inactive"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn analytics_api_auth_aggregation_pricing_and_delete() {
+    let tmp = std::env::temp_dir().join(format!("mh_web_analytics_{}", uuid::Uuid::new_v4()));
+    let store = TrajectoryStore::new(&tmp);
+    let now = chrono::Utc::now();
+    let sid = "analytics_demo_1";
+    store
+        .init_session(&mh_core::SessionMeta {
+            session_id: sid.into(),
+            task: "打开设置并查看版本".into(),
+            model: "deepseek-flash".into(),
+            status: mh_core::SessionStatus::Completed,
+            summary: "ok".into(),
+            created_at: now,
+            updated_at: now,
+            turns: 1,
+            total_steps: 2,
+            total_prompt_tokens: 0,
+            total_cache_hit_tokens: 0,
+            total_completion_tokens: 0,
+            profile: HarnessProfile::Full,
+            parent_session_id: None,
+            forked_from_step: None,
+            role_call_counts: std::collections::BTreeMap::new(),
+            model_call_counts: std::collections::BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+
+    let ev1 = mh_core::TimestampedEvent {
+        ts: now,
+        session_id: sid.into(),
+        event: mh_core::HarnessEvent::ModelResponded {
+            step: 1,
+            content: None,
+            reasoning: None,
+            tool_calls: vec![],
+            usage: mh_model::TokenUsage {
+                prompt_tokens: 1_000_000,
+                completion_tokens: 0,
+                total_tokens: 1_000_000,
+                prompt_cache_hit_tokens: 500_000,
+                prompt_cache_miss_tokens: 500_000,
+            },
+            latency_ms: 800,
+            model: Some("deepseek-flash".into()),
+            model_role: Some(mh_core::ModelRole::Executor),
+            route_reason: None,
+        },
+    };
+    let ev2 = mh_core::TimestampedEvent {
+        ts: now,
+        session_id: sid.into(),
+        event: mh_core::HarnessEvent::StepObserved {
+            step: 1,
+            foreground_package: "com.android.settings".into(),
+            foreground_activity: ".Settings".into(),
+            node_count: 12,
+            state_hash: "abc".into(),
+            capture_ms: 150,
+            ui_text: "settings".into(),
+            screenshot_file: None,
+        },
+    };
+    let ev3 = mh_core::TimestampedEvent {
+        ts: now,
+        session_id: sid.into(),
+        event: mh_core::HarnessEvent::ActionExecuted {
+            step: 1,
+            action: GuiAction::Wait { seconds: 1.0 },
+            ok: true,
+            output: "ok".into(),
+            duration_ms: 100,
+        },
+    };
+    store.append_event(&ev1).await.unwrap();
+    store.append_event(&ev2).await.unwrap();
+    store.append_event(&ev3).await.unwrap();
+
+    let state = WebState::new(
+        AppConfig::default(),
+        tmp.join("minharness.toml"),
+        "tok_analytics_123".into(),
+        Arc::new(DummyDevice),
+        store,
+        SkillStore::new(tmp.join("skills")),
+    );
+    let app = router(state);
+
+    // 1. Unauthorized without token
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::get("/api/analytics/summary")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Summary with builtin rate: miss=0.5M*0.28 + hit=0.5M*0.028 = 0.14 + 0.014 = 0.154
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/analytics/summary?range=7d&tz_offset_mins=0")
+                .header(header::AUTHORIZATION, "Bearer tok_analytics_123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["ok"], true);
+    let cost = body["report"]["overview"]["estimated_cost_usd"]
+        .as_f64()
+        .unwrap();
+    assert!((cost - 0.154).abs() < 1e-6, "unexpected cost {}", cost);
+    assert_eq!(body["report"]["by_role"][0]["role"], "executor");
+    assert_eq!(body["report"]["by_model"][0]["rate_source"], "builtin");
+    assert_eq!(body["report"]["overview"]["actions_ok"], 1);
+
+    // 3. Reject negative rate with 400
+    let bad = app
+        .clone()
+        .oneshot(
+            Request::post("/api/analytics/pricing")
+                .header(header::AUTHORIZATION, "Bearer tok_analytics_123")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"upsert_rate":{"pattern":"deepseek-flash","input_per_1m":-1.0,"cache_hit_per_1m":0.0,"output_per_1m":0.0}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Upsert custom rate + currency/budget immediately affects summary
+    let upd = app
+        .clone()
+        .oneshot(
+            Request::post("/api/analytics/pricing")
+                .header(header::AUTHORIZATION, "Bearer tok_analytics_123")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"currency":"CNY","usd_to_cny":7.2,"monthly_budget_usd":10.0,"upsert_rate":{"pattern":"deepseek-flash","input_per_1m":1.0,"cache_hit_per_1m":0.2,"output_per_1m":2.0}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upd.status(), StatusCode::OK);
+
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::get("/api/analytics/summary?range=7d&tz_offset_mins=0")
+                .header(header::AUTHORIZATION, "Bearer tok_analytics_123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body2: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp2.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    // Custom rate: 0.5M*1.0 + 0.5M*0.2 = 0.6
+    let cost2 = body2["report"]["overview"]["estimated_cost_usd"]
+        .as_f64()
+        .unwrap();
+    assert!((cost2 - 0.6).abs() < 1e-6, "unexpected cost2 {}", cost2);
+    assert_eq!(body2["report"]["by_model"][0]["rate_source"], "custom");
+    assert_eq!(body2["pricing"]["currency"], "CNY");
+
+    // 5. Delete custom rate restores builtin rate
+    let del = app
+        .clone()
+        .oneshot(
+            Request::delete("/api/analytics/pricing/rates/deepseek-flash")
+                .header(header::AUTHORIZATION, "Bearer tok_analytics_123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+
+    let resp3 = app
+        .oneshot(
+            Request::get("/api/analytics/summary?range=7d&tz_offset_mins=0")
+                .header(header::AUTHORIZATION, "Bearer tok_analytics_123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body3: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp3.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let cost3 = body3["report"]["overview"]["estimated_cost_usd"]
+        .as_f64()
+        .unwrap();
+    assert!((cost3 - 0.154).abs() < 1e-6, "unexpected cost3 {}", cost3);
+    assert_eq!(body3["report"]["by_model"][0]["rate_source"], "builtin");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn skill_macro_api_crystallize_gate_toggle_audit_and_delete() {
+    let tmp = std::env::temp_dir().join(format!("mh_web_macro_{}", uuid::Uuid::new_v4()));
+    let store = TrajectoryStore::new(&tmp);
+    let skills = SkillStore::new(tmp.join("skills"));
+    skills
+        .save_skill(mh_core::SaveSkillInput {
+            id: Some("open-wifi".into()),
+            name: "打开设置".into(),
+            description: "desc".into(),
+            instructions: "launch settings".into(),
+            triggers: vec!["打开设置".into()],
+            tags: vec!["test".into()],
+            enabled: Some(true),
+            change_note: None,
+            source_session_id: Some("sess_m1".into()),
+            bonus_xp: 0,
+        })
+        .await
+        .unwrap();
+
+    store
+        .append_event(&mh_core::TimestampedEvent {
+            ts: chrono::Utc::now(),
+            session_id: "sess_m1".into(),
+            event: mh_core::HarnessEvent::ActionExecuted {
+                step: 1,
+                action: GuiAction::LaunchApp {
+                    query: "设置".into(),
+                },
+                ok: true,
+                output: "ok".into(),
+                duration_ms: 50,
+            },
+        })
+        .await
+        .unwrap();
+
+    let state = WebState::new(
+        AppConfig::default(),
+        tmp.join("minharness.toml"),
+        "tok_macro_123".into(),
+        Arc::new(DummyDevice),
+        store,
+        skills,
+    );
+    let app = router(state);
+
+    // 1. Lv.1 skill rejects crystallize without allow_early
+    let r_gate = app
+        .clone()
+        .oneshot(
+            Request::post("/api/skills/open-wifi/macro/crystallize")
+                .header(header::AUTHORIZATION, "Bearer tok_macro_123")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_gate.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Succeeds with allow_early: true
+    let r_ok = app
+        .clone()
+        .oneshot(
+            Request::post("/api/skills/open-wifi/macro/crystallize")
+                .header(header::AUTHORIZATION, "Bearer tok_macro_123")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"allow_early":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::OK);
+    let ok_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r_ok.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ok_json["macro"]["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(ok_json["macro"]["auto_complete"], true);
+
+    // 3. Toggle disabled and read back
+    let r_tog = app
+        .clone()
+        .oneshot(
+            Request::post("/api/skills/open-wifi/macro/toggle")
+                .header(header::AUTHORIZATION, "Bearer tok_macro_123")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"enabled":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_tog.status(), StatusCode::OK);
+    let r_get = app
+        .clone()
+        .oneshot(
+            Request::get("/api/skills/open-wifi/macro")
+                .header(header::AUTHORIZATION, "Bearer tok_macro_123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let get_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(r_get.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(get_json["macro"]["enabled"], false);
+
+    // 4. Reject secret inside POST /api/skills/:id/macro
+    let r_bad = app
+        .clone()
+        .oneshot(
+            Request::post("/api/skills/open-wifi/macro")
+                .header(header::AUTHORIZATION, "Bearer tok_macro_123")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"steps":[{"label":"bad","action":{"op":"type_text","text":"sk-1234567890abcdef12345678"}}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Delete macro cleanly
+    let r_del = app
+        .oneshot(
+            Request::delete("/api/skills/open-wifi/macro")
+                .header(header::AUTHORIZATION, "Bearer tok_macro_123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_del.status(), StatusCode::OK);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn v055_m1_local_fallback_config_validation_master_gate_and_persistence() {
+    let tmp = std::env::temp_dir().join(format!("mh_v055_m1_cfg_{}", uuid::Uuid::new_v4()));
+    let mut cfg = AppConfig::default();
+    cfg.agent.data_dir = tmp.to_string_lossy().into_owned();
+    let cfg_path = tmp.join("minharness.toml");
+    let store = TrajectoryStore::new(&tmp);
+    let skills = SkillStore::new(tmp.join("skills"));
+    let state = WebState::new(
+        cfg,
+        cfg_path.clone(),
+        "tok_v055_master".into(),
+        Arc::new(DummyDevice),
+        store,
+        skills,
+    );
+    let app = router(state.clone());
+
+    // 1. Reject non-loopback local_fallback_url atomically (400 Bad Request, state untouched)
+    let r_bad = app
+        .clone()
+        .oneshot(
+            Request::post("/api/config")
+                .header(header::AUTHORIZATION, "Bearer tok_v055_master")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"offline_only":true,"local_fallback_url":"http://192.168.1.99:8080/v1"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
+    assert!(!state.cfg.read().await.local_fallback.offline_only);
+
+    // 2. Save valid loopback local_fallback config (with api_key masked on GET)
+    state
+        .cloud_health_tracker
+        .record_failure(2, "simulated outage");
+    state
+        .cloud_health_tracker
+        .record_failure(2, "simulated outage #2");
+    assert_eq!(state.cloud_health_tracker.consecutive_failures(), 2);
+
+    let r_ok = app
+        .clone()
+        .oneshot(
+            Request::post("/api/config")
+                .header(header::AUTHORIZATION, "Bearer tok_v055_master")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"local_fallback_enabled":true,"local_fallback_url":"http://127.0.0.1:8088/v1","local_fallback_model":"qwen2.5-3b-instruct","local_fallback_api_key":"local-secret-123","local_fallback_timeout_secs":90,"local_probe_timeout_ms":300,"local_health_cache_ttl_secs":20,"local_failure_threshold":3,"offline_only":false,"privacy_force_local":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::OK);
+    // Updating local_fallback config resets stale cloud circuit state
+    assert_eq!(state.cloud_health_tracker.consecutive_failures(), 0);
+
+    let r_get = app
+        .clone()
+        .oneshot(
+            Request::get("/api/config")
+                .header(header::AUTHORIZATION, "Bearer tok_v055_master")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_get.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(r_get.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let body_text = String::from_utf8_lossy(&body_bytes);
+    assert!(
+        !body_text.contains("local-secret-123"),
+        "raw local_fallback_api_key must not be exposed"
+    );
+    let j: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(j["config"]["local_fallback_enabled"], true);
+    assert_eq!(
+        j["config"]["local_fallback_url"],
+        "http://127.0.0.1:8088/v1"
+    );
+    assert_eq!(j["config"]["local_fallback_model"], "qwen2.5-3b-instruct");
+    assert_eq!(j["config"]["has_local_fallback_api_key"], true);
+    assert_eq!(j["config"]["local_fallback_timeout_secs"], 90);
+    assert_eq!(j["config"]["local_probe_timeout_ms"], 300);
+    assert_eq!(j["config"]["local_health_cache_ttl_secs"], 20);
+    assert_eq!(j["config"]["local_failure_threshold"], 3);
+    assert_eq!(j["config"]["offline_only"], false);
+    assert_eq!(j["config"]["privacy_force_local"], true);
+
+    let reloaded = AppConfig::load(Some(&cfg_path)).unwrap();
+    assert!(reloaded.local_fallback.enabled);
+    assert!(reloaded.local_fallback.privacy_force_local);
+    assert_eq!(reloaded.local_fallback.failure_threshold, 3);
+    assert_eq!(
+        reloaded.to_agent_config().local_fallback.model,
+        "qwen2.5-3b-instruct"
+    );
+
+    // 3. Paired (non-master) session cannot weaken privacy_force_local or redirect local_fallback_url
+    let pair_code = state
+        .pairing
+        .create_code(120, 3600, Some("test-tablet"))
+        .unwrap()
+        .code;
+    let r_pair = app
+        .clone()
+        .oneshot(
+            Request::post("/api/pair/redeem")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "code": pair_code, "label": "test-tablet" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_pair.status(), StatusCode::OK);
+    let cookie_hdr = r_pair
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let r_forbid = app
+        .clone()
+        .oneshot(
+            Request::post("/api/config")
+                .header(header::COOKIE, &cookie_hdr)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"privacy_force_local":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_forbid.status(), StatusCode::FORBIDDEN);
+    assert!(state.cfg.read().await.local_fallback.privacy_force_local);
+
+    // 4. Changing local_fallback_url to another origin without supplying/clearing api_key -> 400
+    let r_rekey = app
+        .clone()
+        .oneshot(
+            Request::post("/api/config")
+                .header(header::AUTHORIZATION, "Bearer tok_v055_master")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"local_fallback_url":"http://127.0.0.1:9999/v1"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_rekey.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        state.cfg.read().await.local_fallback.endpoint_url,
+        "http://127.0.0.1:8088/v1"
+    );
+
+    // 5. Paired session cannot switch active provider or reset built-in model lists
+    let r_sw = app
+        .clone()
+        .oneshot(
+            Request::post("/api/providers/active")
+                .header(header::COOKIE, &cookie_hdr)
+                .header(header::ORIGIN, "http://127.0.0.1:18080")
+                .header(header::HOST, "127.0.0.1:18080")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"provider_id":"openai","model":"gpt-4o"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_sw.status(), StatusCode::FORBIDDEN);
+
+    let r_rst = app
+        .oneshot(
+            Request::post("/api/providers/openai/reset-models")
+                .header(header::COOKIE, &cookie_hdr)
+                .header(header::ORIGIN, "http://127.0.0.1:18080")
+                .header(header::HOST, "127.0.0.1:18080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_rst.status(), StatusCode::FORBIDDEN);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -1,5 +1,6 @@
 use crate::types::{
-    is_local_url, parse_retry_after_ms, pooled_http_client, run_with_retry,
+    is_local_url, is_strict_loopback_url, loopback_http_client, parse_retry_after_ms,
+    pooled_http_client, run_with_retry,
     sanitize_tool_call_history, truncate_error, AttemptError, ChatMessage, DeltaSink, FunctionCall,
     ModelConfig, ModelProvider, ModelResponse, ProviderDialect, ProviderKind, RetrySink,
     StreamDelta, ThinkingLevel, TokenUsage, ToolCall, ToolDefinition,
@@ -29,7 +30,11 @@ impl OpenAiCompatProvider {
         };
 
         let dialect = ProviderDialect::resolve(&cfg.provider_dialect, &cfg.base_url, &cfg.model);
-        let http = pooled_http_client(cfg.timeout_secs)?;
+        let http = if is_strict_loopback_url(&endpoint) {
+            loopback_http_client(cfg.timeout_secs)?
+        } else {
+            pooled_http_client(cfg.timeout_secs)?
+        };
 
         Ok(Self {
             cfg,
@@ -547,6 +552,10 @@ impl ModelProvider for OpenAiCompatProvider {
 
     fn provider_kind(&self) -> ProviderKind {
         ProviderKind::OpenAiChat
+    }
+
+    fn is_local_endpoint(&self) -> bool {
+        is_strict_loopback_url(&self.endpoint)
     }
 
     async fn chat(

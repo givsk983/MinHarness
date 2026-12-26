@@ -203,7 +203,11 @@ impl AgentRunner {
                                 Some(sm)
                             }
                         });
-                    let child_model: Arc<dyn ModelProvider> = match requested_model {
+                    let force_local = self.cfg.local_fallback.offline_only
+                        || ctx.offline_only
+                        || self.cfg.local_fallback.privacy_force_local
+                        || ctx.privacy_force_local;
+                    let candidate_child_model: Arc<dyn ModelProvider> = match requested_model {
                         Some(m_name) if m_name != self.model.model_name() => {
                             if let Some(ref factory) = self.model_factory {
                                 factory(m_name).unwrap_or_else(|_| self.model.clone())
@@ -213,6 +217,38 @@ impl AgentRunner {
                         }
                         _ => self.model.clone(),
                     };
+                    let child_model: Arc<dyn ModelProvider> =
+                        if force_local && !candidate_child_model.is_local_endpoint() {
+                            match self.resolve_verified_local_fallback(false).await {
+                                Ok((lp, _)) => lp,
+                                Err(err) => {
+                                    let msg = format!(
+                                        "Subagent delegation blocked by offline_only / privacy_force_local: {}",
+                                        err
+                                    );
+                                    self.emit(
+                                        session_id,
+                                        HarnessEvent::ActionExecuted {
+                                            step,
+                                            action: action.clone(),
+                                            ok: false,
+                                            output: msg.clone(),
+                                            duration_ms: 0,
+                                        },
+                                    )
+                                    .await;
+                                    push_tool_result(
+                                        ctx.messages,
+                                        &mut scratch.responded_tool_ids,
+                                        &tc.id,
+                                        msg,
+                                    );
+                                    return ActionDispatchStep::Handled;
+                                }
+                            }
+                        } else {
+                            candidate_child_model
+                        };
 
                     self.emit(
                         session_id,
@@ -263,6 +299,8 @@ impl AgentRunner {
                         child_tx,
                     )
                     .with_jobs(self.jobs.clone())
+                    .with_local_health_cache(self.local_health.clone())
+                    .with_cloud_health_tracker(self.cloud_health.clone())
                     .with_resource_locks(child_locks);
                     if let Some(ref sk) = self.skills {
                         child_runner = child_runner.with_skills(sk.clone());
@@ -282,6 +320,9 @@ impl AgentRunner {
                         RunOptions {
                             virtual_display: *virtual_display,
                             profile: Some(child_profile),
+                            offline_only: ctx.offline_only || self.cfg.local_fallback.offline_only,
+                            privacy_force_local: ctx.privacy_force_local
+                                || self.cfg.local_fallback.privacy_force_local,
                             ..Default::default()
                         },
                         ctx.cancel.child_token(),

@@ -1462,3 +1462,35 @@ fn m2_ssh_policy_audits_destructive_gates_writes_and_allows_readonly_scopes() {
         }
     ));
 }
+
+#[test]
+fn shell_blocks_minharness_secret_files_in_all_modes() {
+    let snap = UiSnapshot::empty_unavailable("test");
+    for mode in [
+        PolicyMode::ObserveOnly,
+        PolicyMode::SafeGui,
+        PolicyMode::FullAuto,
+    ] {
+        let engine = PolicyEngine::new(PolicyConfig {
+            mode,
+            ..Default::default()
+        });
+        for cmd in [
+            "cat /data/user/0/com.minharness.app/files/.auth_token",
+            "cat /data/adb/minharness/trajectories/tls/key.pem",
+            "cat /data/user/0/com.minharness.app/files/minharness.toml",
+        ] {
+            let act = GuiAction::Shell {
+                command: cmd.into(),
+                as_root: true,
+                purpose: None,
+            };
+            assert!(
+                matches!(engine.evaluate(&act, &snap), PolicyDecision::Deny { .. }),
+                "expected Deny for '{}' in {:?}",
+                cmd,
+                mode
+            );
+        }
+    }
+}

@@ -3,7 +3,9 @@ use super::router::{authorize_inbound, route_inbound_message, InboundMessage};
 use super::ws_client::{
     html_escape, percent_encode_path_segment, split_text_chunks, ChannelTransport, HttpReq,
 };
-use super::{ApprovalPrompt, ChannelAdapter, ChannelConfig, ChannelKind, ChannelTestReport, OutboundPhoto};
+use super::{
+    ApprovalPrompt, ChannelAdapter, ChannelConfig, ChannelKind, ChannelTestReport, OutboundPhoto,
+};
 use crate::web::WebState;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -46,7 +48,11 @@ impl MatrixAdapter {
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("whoami rejected");
-            return Err(anyhow!("Matrix whoami failed (HTTP {}): {}", resp.status, err));
+            return Err(anyhow!(
+                "Matrix whoami failed (HTTP {}): {}",
+                resp.status,
+                err
+            ));
         }
         val.get("user_id")
             .and_then(Value::as_str)
@@ -81,7 +87,11 @@ impl MatrixAdapter {
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("sync error");
-            return Err(anyhow!("Matrix /sync failed (HTTP {}): {}", resp.status, err));
+            return Err(anyhow!(
+                "Matrix /sync failed (HTTP {}): {}",
+                resp.status,
+                err
+            ));
         }
         Ok(val)
     }
@@ -229,7 +239,12 @@ impl ChannelAdapter for MatrixAdapter {
             }),
         )
         .await?;
-        if let Some(cap) = photo.caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(cap) = photo
+            .caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let _ = self.send_text(chat_id, cap).await;
         }
         Ok(())
@@ -258,29 +273,41 @@ impl ChannelAdapter for MatrixAdapter {
 
     async fn run_inbound_loop(&self, state: Arc<WebState>, cancel: CancellationToken) {
         let bot_user_id = OnceCell::new();
-        state.channels.run_polling(
-            &self.cfg.id, ChannelKind::Matrix, &cancel,
-            |cursor| self.fetch_inbound(&bot_user_id, cursor),
-            |message| self.handle_inbound(&state, message),
-        ).await;
+        state
+            .channels
+            .run_polling(
+                &self.cfg.id,
+                ChannelKind::Matrix,
+                &cancel,
+                |cursor| self.fetch_inbound(&bot_user_id, cursor),
+                |message| self.handle_inbound(&state, message),
+            )
+            .await;
     }
 }
 
 impl MatrixAdapter {
     async fn fetch_inbound(
-        &self, bot_user_id: &OnceCell<String>, cursor: Option<String>,
+        &self,
+        bot_user_id: &OnceCell<String>,
+        cursor: Option<String>,
     ) -> Result<(Option<String>, Vec<Incoming<InboundMessage>>)> {
-        let bot_user_id = bot_user_id.get_or_try_init(|| async {
-            if self.cfg.matrix_user_id.trim().is_empty() {
-                self.whoami().await
-            } else {
-                Ok(self.cfg.matrix_user_id.trim().to_owned())
-            }
-        }).await?;
+        let bot_user_id = bot_user_id
+            .get_or_try_init(|| async {
+                if self.cfg.matrix_user_id.trim().is_empty() {
+                    self.whoami().await
+                } else {
+                    Ok(self.cfg.matrix_user_id.trim().to_owned())
+                }
+            })
+            .await?;
         let timeout = if cursor.is_some() { 25_000 } else { 0 };
         let sync = self.sync(cursor.as_deref(), timeout).await?;
-        let next = sync.get("next_batch").and_then(Value::as_str)
-            .filter(|s| !s.is_empty()).context("Matrix sync lacks next_batch")?;
+        let next = sync
+            .get("next_batch")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .context("Matrix sync lacks next_batch")?;
         let mut incoming = Vec::new();
         // The first sync establishes the starting cursor and skips historical events.
         if cursor.is_some() {
@@ -288,13 +315,22 @@ impl MatrixAdapter {
                 if authorize_inbound(&self.cfg, &msg.chat_id, &msg.user_id).is_err() {
                     continue;
                 }
-                let id = msg.message_id.as_ref().filter(|id| !id.is_empty())
-                    .context("Matrix message lacks event_id")?.clone();
+                let id = msg
+                    .message_id
+                    .as_ref()
+                    .filter(|id| !id.is_empty())
+                    .context("Matrix message lacks event_id")?
+                    .clone();
                 let persist = mh_policy::redact_record_text(&msg.text) == msg.text;
-                incoming.push(Incoming { id, payload: msg, persist });
+                incoming.push(Incoming {
+                    id,
+                    payload: msg,
+                    persist,
+                });
             }
         }
-        let next = (cursor.as_deref() != Some(next) || !incoming.is_empty()).then(|| next.to_owned());
+        let next =
+            (cursor.as_deref() != Some(next) || !incoming.is_empty()).then(|| next.to_owned());
         Ok((next, incoming))
     }
 

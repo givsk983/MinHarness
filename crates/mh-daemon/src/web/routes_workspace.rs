@@ -8,7 +8,7 @@ use axum::{
 };
 use mh_core::{
     compact_session_state, events::HarnessEvent, MemoryCategory, SaveMemoryInput, SaveSkillInput,
-    SkillCultivator, SkillMeta, TrajectoryStore,
+    SkillCultivator, SkillMacro, SkillMeta, TrajectoryStore,
 };
 use mh_model::build_provider;
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,8 @@ pub(super) async fn get_skill_handler(
                 .export_skill_md(&skill.meta.id)
                 .await
                 .unwrap_or_default();
+            let macro_def = st.skills.get_macro(&skill.meta.id).await.ok().flatten();
+            let can_crystallize = skill.meta.stage.level() >= 3;
             let view = to_skill_meta_view(skill.meta);
             (
                 StatusCode::OK,
@@ -71,7 +73,9 @@ pub(super) async fn get_skill_handler(
                     "ok": true,
                     "skill": view,
                     "instructions": skill.instructions,
-                    "skill_md": md
+                    "skill_md": md,
+                    "macro": macro_def,
+                    "can_crystallize": can_crystallize
                 })),
             )
         }
@@ -265,6 +269,142 @@ pub(super) async fn import_skill_md_handler(
 }
 
 #[derive(Deserialize)]
+pub(super) struct CrystallizeMacroReq {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    allow_early: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ToggleMacroReq {
+    enabled: bool,
+}
+
+pub(super) async fn get_skill_macro_handler(
+    State(st): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match st.skills.get_skill(&id).await {
+        Ok(skill) => {
+            let macro_def = st.skills.get_macro(&skill.meta.id).await.ok().flatten();
+            let sessions = st
+                .store
+                .list_sessions()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .take(10)
+                .map(|s| {
+                    serde_json::json!({
+                        "session_id": s.session_id,
+                        "task": s.task,
+                        "status": s.status,
+                        "total_steps": s.total_steps
+                    })
+                })
+                .collect::<Vec<_>>();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "skill": to_skill_meta_view(skill.meta),
+                    "macro": macro_def,
+                    "recent_sessions": sessions
+                })),
+            )
+        }
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+pub(super) async fn save_skill_macro_handler(
+    State(st): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    Json(macro_def): Json<SkillMacro>,
+) -> impl IntoResponse {
+    match st.skills.save_macro(&id, macro_def).await {
+        Ok(saved) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "macro": saved })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+pub(super) async fn delete_skill_macro_handler(
+    State(st): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match st.skills.delete_macro(&id).await {
+        Ok(deleted) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "deleted": deleted })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+pub(super) async fn crystallize_skill_macro_handler(
+    State(st): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    Json(req): Json<CrystallizeMacroReq>,
+) -> impl IntoResponse {
+    match st
+        .skills
+        .crystallize_macro_from_session(&id, &st.store, req.session_id.as_deref(), req.allow_early)
+        .await
+    {
+        Ok(macro_def) => {
+            let ev = TrajectoryStore::make_event(
+                "skill_workshop",
+                HarnessEvent::SkillCultivated {
+                    skill_id: id.clone(),
+                    skill_name: id.clone(),
+                    version: macro_def.version,
+                    action: "macro_crystallized".to_string(),
+                },
+            );
+            let _ = st.events_tx.send(ev);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "macro": macro_def })),
+            )
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+pub(super) async fn toggle_skill_macro_handler(
+    State(st): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    Json(req): Json<ToggleMacroReq>,
+) -> impl IntoResponse {
+    match st.skills.set_macro_enabled(&id, req.enabled).await {
+        Ok(macro_def) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "macro": macro_def })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
 pub(super) struct CultivateSkillReq {
     session_id: Option<String>,
     target_skill_id: Option<String>,
@@ -281,11 +421,7 @@ pub(super) async fn cultivate_skill_handler(
 ) -> impl IntoResponse {
     let model_cfg = {
         let cfg = st.cfg.read().await;
-        cfg.resolve_model_config(
-            req.provider_id.as_deref(),
-            req.model.as_deref(),
-            None,
-        )
+        cfg.resolve_model_config(req.provider_id.as_deref(), req.model.as_deref(), None)
     };
     let model = match build_provider(model_cfg) {
         Ok(m) => m,
@@ -327,7 +463,9 @@ pub(super) async fn cultivate_skill_handler(
     } else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": "please provide session_id or goal/feedback" })),
+            Json(
+                serde_json::json!({ "ok": false, "error": "please provide session_id or goal/feedback" }),
+            ),
         );
     };
 
@@ -565,7 +703,9 @@ pub(super) async fn delete_memory_handler(
     }
 }
 
-pub(super) async fn maintain_memories_handler(State(st): State<Arc<WebState>>) -> impl IntoResponse {
+pub(super) async fn maintain_memories_handler(
+    State(st): State<Arc<WebState>>,
+) -> impl IntoResponse {
     match st.memory.maintain(None, false).await {
         Ok(report) => (
             StatusCode::OK,
@@ -612,7 +752,9 @@ pub(super) async fn fork_session_handler(
             Err(err) => {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "ok": false, "error": format!("invalid JSON: {}", err) })),
+                    Json(
+                        serde_json::json!({ "ok": false, "error": format!("invalid JSON: {}", err) }),
+                    ),
                 );
             }
         }

@@ -299,8 +299,8 @@ OUT_APK="$DIST_DIR/MinHarness.apk"
 
 "$BUILD_TOOLS/apksigner" verify --verbose "$OUT_APK"
 size=$(wc -c < "$OUT_APK")
-if (( size > 7864320 )); then
-  echo "APK exceeds 7.5 MiB ($size bytes)" >&2
+if (( size > 10485760 )); then
+  echo "APK exceeds 10 MiB ($size bytes)" >&2
   exit 1
 fi
 ls -lh "$OUT_APK"

@@ -818,18 +818,18 @@ pub fn build_tools_with_flags(flags: ToolBuildFlags) -> Vec<ToolDefinition> {
         ));
         tools.push(tool(
             "dev_init_project",
-            "Initialize a new zero-Gradle pure-native Android Java project (standard 'app' or compileOnly Xposed API 82 'lsposed' module) under the dev workspace.",
+            "Initialize a new zero-Gradle pure-native Android Java project ('app', compileOnly Xposed API 82 'lsposed' module, home-screen 'widget', or card-based 'micro_tool') under the dev workspace.",
             json!({
                 "type": "object",
                 "properties": {
                     "project_id": { "type": "string", "description": "Short ASCII project directory slug (2..48 chars, [a-zA-Z0-9_-], e.g. 'pomodoro_app')." },
-                    "app_name": { "type": "string", "description": "Display name of the Android app or LSPosed module." },
+                    "app_name": { "type": "string", "description": "Display name of the Android app, widget, micro-tool, or LSPosed module." },
                     "package_name": { "type": "string", "description": "Java/Android application package name (e.g. 'com.example.pomodoro')." },
                     "min_sdk": { "type": "integer", "description": "Optional minSdkVersion (default 29)." },
                     "target_sdk": { "type": "integer", "description": "Optional targetSdkVersion (default 35, max 37)." },
-                    "template": { "type": "string", "enum": ["app", "lsposed"], "default": "app", "description": "Project template: 'app' (standard Android app) or 'lsposed' (LSPosed/Xposed module with assets/xposed_init & HookEntry)." },
+                    "template": { "type": "string", "enum": ["app", "lsposed", "widget", "micro_tool"], "default": "app", "description": "Project template: 'app' (standard Android app), 'lsposed' (LSPosed/Xposed module with assets/xposed_init & HookEntry), 'widget' (AppWidgetProvider home-screen widget with RemoteViews, click refresh & config Activity), or 'micro_tool' (card-based HTTP GET probe & local device status micro-app)." },
                     "target_packages": { "type": "array", "items": { "type": "string" }, "description": "Optional list of target Android package names for xposedscope when template='lsposed'." },
-                    "description": { "type": "string", "description": "Optional module/app description (shown in LSPosed Manager for template='lsposed')." }
+                    "description": { "type": "string", "description": "Optional description (shown in LSPosed Manager for 'lsposed', default widget subtitle for 'widget', or app subtitle for 'micro_tool')." }
                 },
                 "required": ["project_id", "app_name", "package_name"]
             }),
@@ -2310,5 +2310,64 @@ mod tests {
 
         assert!(parse_tool_call("ssh_exec", r#"{"host_id":" ","command":"df"}"#).is_err());
         assert!(parse_tool_call("ssh_exec", r#"{"host_id":"nas","command":"  "}"#).is_err());
+    }
+
+    #[test]
+    fn m4_dev_init_project_schema_and_parser_support_widget_and_micro_tool() {
+        let tools = build_tools_for_profile(HarnessProfile::Full, true, true, true, true, true, true);
+        let init_tool = tools
+            .iter()
+            .find(|t| t.function.name == "dev_init_project")
+            .expect("dev_init_project tool schema");
+        let enum_vals: Vec<&str> = init_tool.function.parameters["properties"]["template"]["enum"]
+            .as_array()
+            .expect("template enum")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(enum_vals, vec!["app", "lsposed", "widget", "micro_tool"]);
+
+        let widget_act = parse_tool_call(
+            "dev_init_project",
+            r#"{"project_id":"bat_widget","app_name":"电量看板","package_name":"com.demo.widget","template":"widget","description":"电量监控"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            widget_act,
+            GuiAction::DevInitProject {
+                ref project_id,
+                template: Some(ref tpl),
+                description: Some(ref desc),
+                ..
+            } if project_id == "bat_widget" && tpl == "widget" && desc == "电量监控"
+        ));
+
+        let micro_act = parse_tool_call(
+            "dev_init_project",
+            r#"{"project_id":"net_probe","app_name":"接口探针","package_name":"com.demo.probe","template":"micro_tool"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            micro_act,
+            GuiAction::DevInitProject {
+                ref project_id,
+                template: Some(ref tpl),
+                ..
+            } if project_id == "net_probe" && tpl == "micro_tool"
+        ));
+
+        let default_act = parse_tool_call(
+            "dev_init_project",
+            r#"{"project_id":"basic_app","app_name":"基础工具","package_name":"com.demo.basic"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            default_act,
+            GuiAction::DevInitProject {
+                ref project_id,
+                template: None,
+                ..
+            } if project_id == "basic_app"
+        ));
     }
 }
